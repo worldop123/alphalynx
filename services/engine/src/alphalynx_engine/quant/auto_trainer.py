@@ -523,7 +523,8 @@ async def run_closed_loop_demo_training_and_benchmark(
 
     train_data = {k: v for k, v in data.items() if "@" not in k} or data
     try:
-        runtime, train_rep = train_moe_quant_model(
+        runtime, train_rep = await asyncio.to_thread(
+            train_moe_quant_model,
             train_data,
             horizon_bars=4,
             timeframe="1h",
