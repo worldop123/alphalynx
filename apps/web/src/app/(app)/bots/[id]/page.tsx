@@ -327,7 +327,15 @@ export default function BotDetailPage(): ReactElement {
     };
   }, [apiClient, botExchange, botSymbol, chartTimeframe]);
 
-  const statusNow = asStr(botStreamPayload?.status, liveBot?.status ?? "paused");
+  const streamBotStatusRaw =
+    botStreamPayload?.bot_status ??
+    (["running", "paused", "risk_paused", "stopped", "circuit_broken", "paper"].includes(
+      asStr(botStreamPayload?.status)
+    )
+      ? botStreamPayload?.status
+      : undefined);
+  const rawStatusNow = asStr(streamBotStatusRaw, liveBot?.status ?? "paused");
+  const statusNow = rawStatusNow === "paper" ? "running" : rawStatusNow;
   const allocatedUsdt = Number(liveBot?.allocated_equity_usdt ?? 500);
   const liveEquity = botStreamPayload?.equity_usdt
     ? Number(botStreamPayload.equity_usdt)
@@ -539,7 +547,11 @@ export default function BotDetailPage(): ReactElement {
             </Badge>
             <Badge variant="cyan">{botSymbol}</Badge>
             {liveBot?.environment && liveBot.environment !== "live" ? (
-              <Badge variant="purple">模拟体验 ({liveBot.environment.toUpperCase()})</Badge>
+              <Badge variant="purple">
+                {liveBot.environment === "shadow"
+                  ? "本地影子盘 (无API虚拟撮合)"
+                  : `${(liveBot.exchange ?? "okx").toUpperCase()} 官方模拟盘 (${liveBot.environment.toUpperCase()} API)`}
+              </Badge>
             ) : (
               <Badge variant="warning">实盘运行</Badge>
             )}
@@ -672,8 +684,8 @@ export default function BotDetailPage(): ReactElement {
           <div className="text-[11px] text-[var(--lynx-text-muted)]">
             风险档位：{liveBot?.trading_mode ?? "稳健"} ·{" "}
             {liveBot?.is_shadow
-              ? "🏠 本地影子盘"
-              : `📡 来自 ${(liveBot?.exchange ?? "okx").toUpperCase()} ${liveBot?.environment === "live" ? "实盘" : "模拟盘"}同步 (${liveBot?.exchange_ws_status ?? "connected"})`}
+              ? "🏠 本地影子盘（非交易所真实接口）"
+              : `📡 来自 ${(liveBot?.exchange ?? "okx").toUpperCase()} ${liveBot?.environment === "live" ? "实盘" : "官方模拟盘 (API实连)"}同步 (${liveBot?.exchange_ws_status ?? "connected"})`}
           </div>
         </div>
         <div className="lynx-glass rounded-2xl p-4">
