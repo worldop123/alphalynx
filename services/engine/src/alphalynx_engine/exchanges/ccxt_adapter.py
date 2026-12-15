@@ -7,6 +7,7 @@
 import asyncio
 import functools
 import hashlib
+import os
 import re
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
@@ -202,6 +203,15 @@ class CcxtAdapter(ExchangeAdapter):
             "timeout": int(self._timeout_seconds * 1000),
             "options": {},
         }
+        proxy_url = (
+            os.getenv("EXCHANGE_HTTP_PROXY")
+            or os.getenv("HTTPS_PROXY")
+            or os.getenv("https_proxy")
+            or ""
+        ).strip()
+        if proxy_url:
+            config["aiohttp_proxy"] = proxy_url
+            config["proxies"] = {"http": proxy_url, "https": proxy_url}
         if self._api_key:
             config["apiKey"] = self._api_key
         if self._api_secret:
@@ -444,11 +454,24 @@ class CcxtAdapter(ExchangeAdapter):
             "fetch_positions",
             lambda: self._client.fetch_positions(symbols),
         )
+        markets: dict[str, MarketInfo] = {}
+        try:
+            markets = await self.load_markets()
+        except Exception:
+            markets = dict(self._markets_cache)
         items: list[PositionItem] = []
         for pos in raw_list:
             contracts = _to_dec_req(pos.get("contracts"))
             if contracts == ZERO:
                 continue
+            sym_val = str(pos.get("symbol") or "")
+            raw_ct = _to_dec(pos.get("contractSize"))
+            mkt_ct = markets[sym_val].contract_size if sym_val in markets else None
+            ct_size = (
+                raw_ct
+                if (raw_ct is not None and raw_ct > ZERO)
+                else (mkt_ct if (mkt_ct is not None and mkt_ct > ZERO) else ONE)
+            )
             info_map = pos.get("info") if isinstance(pos.get("info"), dict) else {}
             raw_pos_val = _to_dec(
                 info_map.get("pos") or info_map.get("positionAmt") or info_map.get("size")
@@ -470,7 +493,7 @@ class CcxtAdapter(ExchangeAdapter):
             margin_mode = MarginMode.ISOLATED if mode_str == "isolated" else MarginMode.CROSS
             items.append(
                 PositionItem(
-                    symbol=str(pos.get("symbol") or ""),
+                    symbol=sym_val,
                     side=resolved_side,
                     contracts=abs(contracts),
                     notional=abs(_to_dec_req(pos.get("notional"))),
@@ -482,6 +505,7 @@ class CcxtAdapter(ExchangeAdapter):
                     unrealized_pnl=_to_dec_req(pos.get("unrealizedPnl")),
                     margin=_to_dec_req(pos.get("initialMargin") or pos.get("collateral")),
                     timestamp=_to_dt(pos.get("timestamp")),
+                    contract_size=ct_size,
                 )
             )
         return items

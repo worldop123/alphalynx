@@ -7,7 +7,7 @@ from enum import StrEnum
 from typing import Any
 
 from alphalynx_shared.enums import AccountEnvironment, MarketType, OrderSide
-from alphalynx_shared.types import ZERO
+from alphalynx_shared.types import ONE, ZERO
 
 
 class MarginMode(StrEnum):
@@ -113,6 +113,7 @@ class PositionItem:
     unrealized_pnl: Decimal
     timestamp: datetime
     margin: Decimal = ZERO
+    contract_size: Decimal = ONE
 
 
 @dataclass(slots=True, frozen=True)

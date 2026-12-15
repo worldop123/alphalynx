@@ -797,9 +797,27 @@ class PrivateStreamPoolManager:
             )
             return
 
+        payload_out = {**msg.payload, "data_source": data_source}
+        if msg.event_type == "position_update" and isinstance(msg.payload.get("positions"), list):
+            mkts_cache = getattr(adapter, "_markets_cache", None)
+            if isinstance(mkts_cache, dict) and mkts_cache:
+                by_key = {symbol_match_key(k): v for k, v in mkts_cache.items()}
+                enriched_pos: list[dict[str, Any]] = []
+                for p in msg.payload["positions"]:
+                    if not isinstance(p, dict):
+                        continue
+                    row = dict(p)
+                    pk = symbol_match_key(str(row.get("symbol") or ""))
+                    mkt = mkts_cache.get(str(row.get("symbol") or "")) or by_key.get(pk)
+                    if mkt is not None and mkt.contract_size > ZERO and "contract_size" not in row:
+                        row["contract_size"] = str(mkt.contract_size)
+                    if pk and row.get("symbol") != pk and mkt is not None:
+                        row["symbol"] = mkt.symbol
+                    enriched_pos.append(row)
+                payload_out["positions"] = enriched_pos
         section_map = {
-            "balance_update": ("balances", msg.payload.get("balances")),
-            "position_update": ("positions", msg.payload.get("positions")),
+            "balance_update": ("balances", payload_out.get("balances")),
+            "position_update": ("positions", payload_out.get("positions")),
         }
         sec_info = section_map.get(msg.event_type)
         await self._emit_and_notify(
@@ -807,7 +825,7 @@ class PrivateStreamPoolManager:
             event_type=msg.event_type,
             exchange_ts=msg.exchange_ts,
             symbol=msg.symbol,
-            payload={**msg.payload, "data_source": data_source},
+            payload=payload_out,
             snapshot_section=sec_info[0] if sec_info else None,
             snapshot_data=sec_info[1] if sec_info else None,
         )

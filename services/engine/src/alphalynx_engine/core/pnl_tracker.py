@@ -111,7 +111,18 @@ class BotPnlTracker:
             self._seen_trade_ids.add(fill.trade_id)
 
         book = self.positions.setdefault(fill.symbol, BotPositionBook(symbol=fill.symbol))
-        delta = fill.amount if fill.side == OrderSide.BUY else -fill.amount
+        effective_amt = fill.amount
+        # 现货买入若以基础币扣除手续费（如 OKX/Binance Spot 扣 ETH/SOL），需扣减到账净数量以免平仓余额不足
+        if (
+            fill.side == OrderSide.BUY
+            and fill.fee > ZERO
+            and fill.fee_currency
+            and ":" not in fill.symbol
+        ):
+            base_ccy = fill.symbol.split("/", 1)[0].split("-", 1)[0].strip().upper()
+            if fill.fee_currency.strip().upper() == base_ccy and effective_amt > abs(fill.fee):
+                effective_amt = effective_amt - abs(fill.fee)
+        delta = effective_amt if fill.side == OrderSide.BUY else -effective_amt
         prev_qty = book.signed_qty
         realized = fill.realized_pnl
 

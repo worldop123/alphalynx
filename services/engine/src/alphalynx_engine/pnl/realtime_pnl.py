@@ -230,7 +230,7 @@ class RealtimePnlService:
                 leverage=max(ONE, _d(p.get("leverage"), ONE)),
                 margin=_d(p.get("margin")),
                 bot_id=str(p["bot_id"]) if p.get("bot_id") else None,
-                contract_size=max(ONE, _d(p.get("contract_size"), ONE)),
+                contract_size=(lambda ct: ct if ct > ZERO else ONE)(_d(p.get("contract_size"), ONE)),
             )
         state.positions = next_positions
         self._dirty_accounts.add(account_id)

@@ -277,6 +277,7 @@ class BotExecutionGateway:
             canon_cid = build_bot_client_order_id(effective_intent.bot_id, suffix=raw_cid)
 
         order_amt = effective_intent.quantity
+        contract_size = ONE
         if (
             effective_intent.market_type != MarketType.SPOT
             and hasattr(self._adapter, "_client")
@@ -284,9 +285,11 @@ class BotExecutionGateway:
         ):
             try:
                 mkts = await self._adapter.load_markets()
-                mkt = mkts.get(effective_intent.symbol)
-                if mkt is not None and mkt.contract_size > ZERO and mkt.contract_size != ONE:
-                    order_amt = order_amt / mkt.contract_size
+                if isinstance(mkts, dict):
+                    mkt = mkts.get(effective_intent.symbol)
+                    if mkt is not None and mkt.contract_size > ZERO and mkt.contract_size != ONE:
+                        contract_size = mkt.contract_size
+                        order_amt = order_amt / contract_size
             except Exception:
                 pass
 
@@ -303,6 +306,10 @@ class BotExecutionGateway:
             params=dict(risk_res.stp_params),
         )
         created = await self._adapter.create_order(req)
+        # 交易所合约回报张数必须按 contract_size 还原为真实基础币数量，
+        # 避免 BTC(0.01)/ETH(0.1)/BNB(0.01)/XRP(100) 导致 PnL 与平仓数量出现百倍偏差
+        base_amount = created.amount * contract_size
+        base_filled = created.filled * contract_size
         ord_ev = OrderUpdateEvent(
             order_id=created.order_id,
             client_order_id=created.client_order_id or canon_cid,
@@ -310,8 +317,8 @@ class BotExecutionGateway:
             side=created.side,
             order_type=created.order_type,
             status=created.status,
-            amount=created.amount,
-            filled=created.filled,
+            amount=base_amount,
+            filled=base_filled,
             price=created.price,
             average_price=created.average_price,
             ts_ms=to_utc_ms(created.updated_at),
@@ -329,7 +336,7 @@ class BotExecutionGateway:
             if tid:
                 real_trade_id = str(tid)
 
-        if created.filled > ZERO and created.average_price is not None:
+        if base_filled > ZERO and created.average_price is not None:
             # 若交易所同步回包未附带 tradeId，则以确定性的 ordfill:{order_id} 临时占位于对账层去重，绝不生成随机假 ID
             fill_tid = real_trade_id or f"ordfill:{created.order_id}"
             live_fill_ev = FillEvent(
@@ -339,7 +346,7 @@ class BotExecutionGateway:
                 symbol=created.symbol,
                 side=created.side,
                 price=created.average_price,
-                amount=created.filled,
+                amount=base_filled,
                 fee=created.fee,
                 fee_currency=created.fee_currency,
                 realized_pnl=ZERO,

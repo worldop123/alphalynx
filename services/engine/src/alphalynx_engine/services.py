@@ -186,6 +186,7 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                 loop_tick = 0
                 trainer_task: asyncio.Task[Any] | None = None
                 last_train_ts = 0.0
+                last_closed_bar_ms_by_bot_sym: dict[tuple[str, str], int] = {}
 
                 async def _run_trainer_job() -> None:
                     try:
@@ -294,7 +295,11 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                                         http_client=aux_http,
                                     )
                                 tf = str((runtime.bot.strategy_params or {}).get("timeframe") or "1h")
-                                bot_syms = list(runtime.bot.symbols_json or [runtime.bot.symbol])[:4]
+                                bot_syms = list(
+                                    runtime.bot.symbols_json
+                                    or ([runtime.bot.symbol] if runtime.bot.symbol else ["BTC/USDT:USDT"])
+                                )[:4]
+                                bid_str = str(runtime.bot.id)
                                 for sym in bot_syms:
                                     ck = (runtime.bot.exchange, sym, tf)
                                     if ck not in kline_cache:
@@ -307,8 +312,9 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                                         )
                                     bars = kline_cache[ck]
                                     if bars:
+                                        closed_bars = bars[:-1] if len(bars) >= 2 else bars
                                         if len(runtime.ctx.get_klines(sym, limit=25)) < 25:
-                                            for kb in bars[:-1]:
+                                            for kb in closed_bars[:-1]:
                                                 runtime.ctx.ingest_bar(
                                                     BarEvent(
                                                         exchange=runtime.bot.exchange,
@@ -320,31 +326,38 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                                                         low=kb.low,
                                                         close=kb.close,
                                                         volume=kb.volume,
+                                                        is_closed=True,
                                                     )
                                                 )
-                                        last_kb = bars[-1]
-                                        bar_ts_ms = int(last_kb.timestamp.timestamp() * 1000)
+                                        closed_kb = closed_bars[-1]
+                                        closed_ts_ms = int(closed_kb.timestamp.timestamp() * 1000)
+                                        live_kb = bars[-1]
+                                        live_ts_ms = int(live_kb.timestamp.timestamp() * 1000)
                                         try:
-                                            await runtime.dispatch_event(
-                                                BarEvent(
-                                                    exchange=runtime.bot.exchange,
-                                                    symbol=sym,
-                                                    timeframe=tf,
-                                                    open_time_ms=bar_ts_ms,
-                                                    open=last_kb.open,
-                                                    high=last_kb.high,
-                                                    low=last_kb.low,
-                                                    close=last_kb.close,
-                                                    volume=last_kb.volume,
+                                            # 仅当真正有新的已闭合 K 线产生时才触发 on_bar，彻底消除盘中 30s 噪音重复喂数与频繁搓澡刷手续费
+                                            if last_closed_bar_ms_by_bot_sym.get((bid_str, sym)) != closed_ts_ms:
+                                                last_closed_bar_ms_by_bot_sym[(bid_str, sym)] = closed_ts_ms
+                                                await runtime.dispatch_event(
+                                                    BarEvent(
+                                                        exchange=runtime.bot.exchange,
+                                                        symbol=sym,
+                                                        timeframe=tf,
+                                                        open_time_ms=closed_ts_ms,
+                                                        open=closed_kb.open,
+                                                        high=closed_kb.high,
+                                                        low=closed_kb.low,
+                                                        close=closed_kb.close,
+                                                        volume=closed_kb.volume,
+                                                        is_closed=True,
+                                                    )
                                                 )
-                                            )
                                             await runtime.dispatch_event(
                                                 TickEvent(
                                                     exchange=runtime.bot.exchange,
                                                     symbol=sym,
-                                                    last=last_kb.close,
-                                                    volume_24h=last_kb.volume,
-                                                    ts_ms=bar_ts_ms,
+                                                    last=live_kb.close,
+                                                    volume_24h=live_kb.volume,
+                                                    ts_ms=int(time.time() * 1000),
                                                 )
                                             )
                                             # 为盘口做市/套利策略分发最新盘口事件，为费率套利分发资金费率事件
@@ -383,7 +396,7 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                                                                 symbol=sym,
                                                                 bids=bids,
                                                                 asks=asks,
-                                                                ts_ms=int(ob_doc.get("timestamp_ms") or bar_ts_ms),
+                                                                ts_ms=int(ob_doc.get("timestamp_ms") or live_ts_ms),
                                                             )
                                                 ob_cache[ob_key] = ob_event
                                             if ob_cache.get(ob_key) is not None:
@@ -398,20 +411,54 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                                                         exchange=runtime.bot.exchange,
                                                         symbol=sym,
                                                         funding_rate=Decimal(str(fr_val)),
-                                                        mark_price=last_kb.close,
-                                                        ts_ms=bar_ts_ms,
+                                                        mark_price=live_kb.close,
+                                                        ts_ms=live_ts_ms,
                                                     )
                                                 )
                                             await runtime.dispatch_event(
-                                                TimerEvent(timer_id=f"tick-{loop_tick}", ts_ms=bar_ts_ms)
+                                                TimerEvent(
+                                                    timer_id=f"tick-{loop_tick}",
+                                                    interval_seconds=30,
+                                                    fired_at_ms=int(time.time() * 1000),
+                                                )
                                             )
                                         except Exception as exc:  # noqa: BLE001
                                             logger.warning(
                                                 "engine_worker_dispatch_bar_failed",
-                                                bot_id=str(runtime.bot.id),
+                                                bot_id=bid_str,
                                                 symbol=sym,
                                                 error=str(exc),
                                             )
+                        elif loop_tick % 3 == 0 and manager._runtimes:
+                            # 高频（每6秒）用 Redis 最新盘口/Ticker 驱动实时 TickEvent，保障止损/止盈秒级触发
+                            for runtime in list(manager._runtimes.values()):
+                                if runtime.bot.status not in {"running", "paper"}:
+                                    continue
+                                bot_syms = list(
+                                    runtime.bot.symbols_json
+                                    or ([runtime.bot.symbol] if runtime.bot.symbol else [])
+                                )[:4]
+                                for sym in bot_syms:
+                                    with contextlib.suppress(Exception):
+                                        raw_tk = await redis_client.get(
+                                            redis_latest_key("ticker", runtime.bot.exchange, sym)
+                                        ) or await redis_client.get(
+                                            redis_latest_key("ticker", "okx", sym)
+                                        )
+                                        if raw_tk:
+                                            tk_doc = json.loads(
+                                                raw_tk.decode() if isinstance(raw_tk, bytes) else str(raw_tk)
+                                            )
+                                            last_px = tk_doc.get("last") or tk_doc.get("mark_price")
+                                            if last_px is not None:
+                                                await runtime.dispatch_event(
+                                                    TickEvent(
+                                                        exchange=runtime.bot.exchange,
+                                                        symbol=sym,
+                                                        last=Decimal(str(last_px)),
+                                                        ts_ms=int(tk_doc.get("timestamp_ms") or time.time() * 1000),
+                                                    )
+                                                )
 
                         # 每 30 轮 (~60s) 对所有实盘/官方模拟盘运行中机器人执行 SSOT 交易所对账（防假持仓/冲突拦截）
                         if loop_tick % 30 == 0 and manager._runtimes:

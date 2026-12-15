@@ -12,7 +12,7 @@ from alphalynx_shared.enums import MarketType, OrderSide, OrderType, TradingMode
 from alphalynx_shared.types import HUNDRED, ZERO
 from pydantic import BaseModel, Field
 
-from alphalynx_engine.core.events import BarEvent
+from alphalynx_engine.core.events import BarEvent, TickEvent
 from alphalynx_engine.core.strategy import BaseStrategy, StrategyMetadata
 from alphalynx_engine.quant.lightweight_model import (
     LightQuantModel,
@@ -73,6 +73,18 @@ class LightQuantAlphaParams(BaseModel):
         le=Decimal("60.0"),
         description="移动/目标止盈百分比%",
     )
+    min_hold_bars: int = Field(
+        default=2,
+        ge=0,
+        le=24,
+        description="概率反转平仓前最短持仓 K 线根数（抑制高频来回磨手续费）",
+    )
+    min_expected_edge_bps: Decimal = Field(
+        default=Decimal("15.0"),
+        ge=ZERO,
+        le=Decimal("200.0"),
+        description="开仓最低预期收益优势 (bps)",
+    )
     allow_short: bool = Field(
         default=True,
         description="合约市场信号转空时是否允许反向做空",
@@ -130,8 +142,25 @@ class LightQuantAlphaStrategy(BaseStrategy[LightQuantAlphaParams]):
         super().__init__(params)
         self._moe_runtime: MoEQuantRuntime | None = load_moe_runtime_if_exists()
         self._v1_model: LightQuantModel = load_or_default_model()
-        self._prev_features_by_symbol: dict[str, tuple[str, Any, float, float]] = {}
+        self._prev_features_by_symbol: dict[str, tuple[str, Any, float, float, int]] = {}
+        self._hold_bars_by_symbol: dict[str, int] = {}
         self.last_prediction_by_symbol: dict[str, LightQuantPrediction | MoEQuantPrediction] = {}
+
+    async def on_tick(self, event: TickEvent) -> None:
+        pos = self.ctx.get_position(event.symbol)
+        entry_price = self.ctx.get_avg_entry_price(event.symbol)
+        if pos == ZERO or entry_price <= ZERO or event.last <= ZERO:
+            return
+        sl_ratio = self.params.stop_loss_pct / HUNDRED
+        tp_ratio = self.params.take_profit_pct / HUNDRED
+        pnl_pct = (
+            (event.last - entry_price) / entry_price
+            if pos > ZERO
+            else (entry_price - event.last) / entry_price
+        )
+        if pnl_pct <= -sl_ratio or pnl_pct >= tp_ratio:
+            await self.ctx.close_position(event.symbol)
+            self._hold_bars_by_symbol[event.symbol] = 0
 
     async def on_bar(self, event: BarEvent) -> None:
         history = self.ctx.get_klines(event.symbol, limit=120)
@@ -172,9 +201,9 @@ class LightQuantAlphaStrategy(BaseStrategy[LightQuantAlphaParams]):
         cur_vol = float(vols[-1])
 
         prev_state = self._prev_features_by_symbol.get(event.symbol)
-        if self.params.online_learning and prev_state is not None:
-            prev_tag, prev_x, prev_close, prev_vol = prev_state
-            if prev_close > 0 and prev_tag == engine_tag:
+        if event.is_closed and self.params.online_learning and prev_state is not None:
+            prev_tag, prev_x, prev_close, prev_vol, prev_ts = prev_state
+            if prev_close > 0 and prev_tag == engine_tag and event.open_time_ms > prev_ts:
                 realized_ret = (cur_close / prev_close) - 1.0
                 realized_z = realized_ret / max(prev_vol, 0.0006)
                 if use_moe and self._moe_runtime is not None:
@@ -182,7 +211,14 @@ class LightQuantAlphaStrategy(BaseStrategy[LightQuantAlphaParams]):
                 else:
                     self._v1_model.online_update(prev_x, realized_z)
 
-        self._prev_features_by_symbol[event.symbol] = (engine_tag, cur_x, cur_close, cur_vol)
+        if event.is_closed:
+            self._prev_features_by_symbol[event.symbol] = (
+                engine_tag,
+                cur_x,
+                cur_close,
+                cur_vol,
+                event.open_time_ms,
+            )
         pred: LightQuantPrediction | MoEQuantPrediction = (
             self._moe_runtime.predict(cur_x, vol_est=cur_vol)
             if (use_moe and self._moe_runtime is not None)
@@ -211,18 +247,30 @@ class LightQuantAlphaStrategy(BaseStrategy[LightQuantAlphaParams]):
         min_score = float(self.params.min_signal_score)
         can_short = self.params.allow_short and self.ctx.market_type != MarketType.SPOT
 
-        if pos > ZERO and (pred.prob_up <= exit_p or pred.signal_score <= -min_score):
-            await self.ctx.close_position(event.symbol)
-            pos = ZERO
-        elif pos < ZERO and (pred.prob_up >= (1.0 - exit_p) or pred.signal_score >= min_score):
-            await self.ctx.close_position(event.symbol)
-            pos = ZERO
+        if pos != ZERO:
+            held = self._hold_bars_by_symbol.get(event.symbol, 0) + 1
+            self._hold_bars_by_symbol[event.symbol] = held
+            if held >= self.params.min_hold_bars:
+                if pos > ZERO and (pred.prob_up <= exit_p and pred.signal_score <= -min_score * 0.5):
+                    await self.ctx.close_position(event.symbol)
+                    pos = ZERO
+                    self._hold_bars_by_symbol[event.symbol] = 0
+                elif pos < ZERO and (pred.prob_up >= (1.0 - exit_p) and pred.signal_score >= min_score * 0.5):
+                    await self.ctx.close_position(event.symbol)
+                    pos = ZERO
+                    self._hold_bars_by_symbol[event.symbol] = 0
 
         if pos != ZERO:
             return
 
+        if abs(pred.expected_return_bps) < float(self.params.min_expected_edge_bps):
+            return
+
+        alloc_usdt = self.ctx.equity_usdt * self.params.position_pct / HUNDRED
+        if alloc_usdt < Decimal("6.0"):
+            return
         qty = _step_down(
-            (self.ctx.equity_usdt * self.params.position_pct / HUNDRED) / event.close,
+            alloc_usdt / event.close,
             self.params.qty_step,
         )
         if qty <= ZERO:
@@ -244,20 +292,24 @@ class LightQuantAlphaStrategy(BaseStrategy[LightQuantAlphaParams]):
             meta["recommended_strategies"] = pred.recommended_strategies
 
         if pred.prob_up >= entry_p and pred.signal_score >= min_score:
+            tp_px = (event.close * (Decimal("1") + tp_ratio)).quantize(Decimal("0.0001"))
+            self._hold_bars_by_symbol[event.symbol] = 0
             await self.ctx.submit_order(
                 symbol=event.symbol,
                 side=OrderSide.BUY,
                 order_type=OrderType.MARKET,
                 quantity=qty,
                 stop_loss_price=event.close * (Decimal("1") - sl_ratio),
-                metadata=meta,
+                metadata={**meta, "take_profit_price": str(tp_px)},
             )
         elif can_short and pred.prob_up <= (1.0 - entry_p) and pred.signal_score <= -min_score:
+            tp_px = (event.close * (Decimal("1") - tp_ratio)).quantize(Decimal("0.0001"))
+            self._hold_bars_by_symbol[event.symbol] = 0
             await self.ctx.submit_order(
                 symbol=event.symbol,
                 side=OrderSide.SELL,
                 order_type=OrderType.MARKET,
                 quantity=qty,
                 stop_loss_price=event.close * (Decimal("1") + sl_ratio),
-                metadata=meta,
+                metadata={**meta, "take_profit_price": str(tp_px)},
             )

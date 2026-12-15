@@ -43,6 +43,9 @@ class SpotGridParams(BaseModel):
     grid_range_pct: Decimal | None = Field(
         default=None, ge=Decimal("1"), le=Decimal("80"), description="可选自动网格宽度%"
     )
+    order_usdt: Decimal | None = Field(
+        default=None, gt=ZERO, description="每格固定下单金额 USDT（优先按实时价格自动折算数量）"
+    )
     qty_step: Decimal = Field(default=Decimal("0.0001"), gt=ZERO, description="下单数量步长")
     stop_loss_price: Decimal | None = Field(
         default=None, gt=ZERO, description="可选整体底部保护止损价"
@@ -95,11 +98,12 @@ class SpotGridStrategy(BaseStrategy[SpotGridParams]):
         self._active_lower = self.params.lower_price
         self._active_upper = self.params.upper_price
         self._needs_auto_bounds = (
-            self.params.grid_range_pct is not None
-            and "lower_price" not in raw_keys
-            and "upper_price" not in raw_keys
+            "lower_price" not in raw_keys and "upper_price" not in raw_keys
         )
-        self._needs_auto_qty = "order_qty" not in raw_keys and self._needs_auto_bounds
+        self._needs_auto_qty = (
+            self.params.order_usdt is not None
+            or ("order_qty" not in raw_keys and self._needs_auto_bounds)
+        )
         self._last_level: int | None = None
         self._infinite_anchor: Decimal | None = None
         self._stopped_out = False
@@ -141,7 +145,9 @@ class SpotGridStrategy(BaseStrategy[SpotGridParams]):
             return
 
         raw_qty = self.params.order_qty
-        if self._needs_auto_qty and event.close > ZERO:
+        if self.params.order_usdt is not None and event.close > ZERO:
+            raw_qty = self.params.order_usdt / event.close
+        elif self._needs_auto_qty and event.close > ZERO:
             per_grid_usdt = max(
                 Decimal("10"),
                 self.ctx.equity_usdt / Decimal(max(self.params.grid_count, 2)),
@@ -410,9 +416,15 @@ class SmartDcaParams(BaseModel):
     """智能定投参数 Schema（按时间 + 按跌幅 + 按 RSI 加码 + 止盈循环）。"""
 
     base_amount_usdt: Decimal = Field(
-        default=Decimal("50"), gt=ZERO, description="每期基础定投金额 (USDT)"
+        default=Decimal("20"), gt=ZERO, description="每期基础定投金额 (USDT)"
     )
-    interval_bars: int = Field(default=24, ge=1, le=720, description="定时定投间隔 K 线根数")
+    amount_per_order_usdt: Decimal | None = Field(
+        default=None, gt=ZERO, description="每期定投金额别名 (USDT)"
+    )
+    interval_bars: int = Field(default=12, ge=1, le=720, description="定时定投间隔 K 线根数")
+    interval_hours: Decimal | None = Field(
+        default=None, gt=ZERO, description="定投周期（小时，自动换算 K 线间隔）"
+    )
     dip_threshold_pct: Decimal = Field(
         default=Decimal("5"), ge=Decimal("1"), le=Decimal("50"), description="触发加码的回撤跌幅%"
     )
@@ -433,7 +445,7 @@ class SmartDcaParams(BaseModel):
         default=Decimal("2000"), gt=ZERO, description="单轮定投最大累计预算上限 (USDT)"
     )
     stop_loss_pct: Decimal = Field(
-        default=Decimal("25"), ge=Decimal("2"), le=Decimal("80"), description="单笔风控保护止损%"
+        default=Decimal("12"), ge=Decimal("2"), le=Decimal("80"), description="单笔风控保护止损%"
     )
     qty_step: Decimal = Field(default=Decimal("0.0001"), gt=ZERO, description="数量步长")
 
@@ -502,7 +514,10 @@ class SmartDcaStrategy(BaseStrategy[SmartDcaParams]):
                     self._cycle_completed = True
                 return
 
-        if self._bar_count % self.params.interval_bars != 0:
+        eff_interval = self.params.interval_bars
+        if self.params.interval_hours is not None:
+            eff_interval = max(1, int(float(self.params.interval_hours)))
+        if (self._bar_count - 1) % eff_interval != 0:
             return
         if self._cycle_spent_usdt >= self.params.max_cycle_budget_usdt:
             return
@@ -518,7 +533,8 @@ class SmartDcaStrategy(BaseStrategy[SmartDcaParams]):
             mult = max(mult, self.params.rsi_multiplier)
 
         budget_left = self.params.max_cycle_budget_usdt - self._cycle_spent_usdt
-        order_usdt = min(budget_left, self.params.base_amount_usdt * mult)
+        base_amt = self.params.amount_per_order_usdt or self.params.base_amount_usdt
+        order_usdt = min(budget_left, base_amt * mult)
         qty = _step_down(order_usdt / event.close, self.params.qty_step)
         if qty <= ZERO:
             return

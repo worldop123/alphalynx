@@ -146,6 +146,8 @@ class BotInstanceRuntime:
     _session_factory: async_sessionmaker[AsyncSession] | None = None
     _normalizer: EventNormalizer | None = None
     _pending_outcomes: list[GatewayDispatchOutcome] = field(default_factory=list)
+    _active_tp_sl: dict[str, tuple[Decimal | None, Decimal | None]] = field(default_factory=dict)
+    _closing_symbols: set[str] = field(default_factory=set)
 
     def build_risk_snapshot(self) -> AccountRiskSnapshot:
         """基于最新实时权益生成风控检查账户快照。"""
@@ -206,6 +208,14 @@ class BotInstanceRuntime:
 
         if outcome.order_event is not None:
             await self._persist_order_and_fill(outcome.order_event, outcome.fill_event)
+            if not intent.reduce_only and self.ctx.get_position(intent.symbol) != ZERO:
+                raw_tp = (intent.metadata or {}).get("take_profit_price")
+                tp_val = Decimal(str(raw_tp)) if raw_tp else None
+                sl_val = outcome.risk_result.adjusted_intent.stop_loss_price if outcome.risk_result.adjusted_intent else intent.stop_loss_price
+                if sl_val is not None or tp_val is not None:
+                    self._active_tp_sl[intent.symbol] = (sl_val, tp_val)
+            elif intent.reduce_only and self.ctx.get_position(intent.symbol) == ZERO:
+                self._active_tp_sl.pop(intent.symbol, None)
         return outcome
 
     @contextlib.asynccontextmanager
@@ -351,6 +361,30 @@ class BotInstanceRuntime:
                     for ord_ev, fill_ev in matched:
                         await self._persist_order_and_fill(ord_ev, fill_ev)
                 await self.strategy.on_tick(event)
+                # 运行时级硬止损/止盈巡检保护：覆盖未重写 on_tick 的全部策略，防止扛单扩大亏损
+                pos_qty = self.ctx.get_position(event.symbol)
+                tp_sl = self._active_tp_sl.get(event.symbol)
+                if pos_qty != ZERO and tp_sl is not None and event.last > ZERO and event.symbol not in self._closing_symbols:
+                    sl_px, tp_px = tp_sl
+                    hit_reason: str | None = None
+                    if pos_qty > ZERO:
+                        if sl_px is not None and sl_px > ZERO and event.last <= sl_px:
+                            hit_reason = f"触发多单实时止损 ({event.last} <= {sl_px})"
+                        elif tp_px is not None and tp_px > ZERO and event.last >= tp_px:
+                            hit_reason = f"触发多单实时止盈 ({event.last} >= {tp_px})"
+                    else:
+                        if sl_px is not None and sl_px > ZERO and event.last >= sl_px:
+                            hit_reason = f"触发空单实时止损 ({event.last} >= {sl_px})"
+                        elif tp_px is not None and tp_px > ZERO and event.last <= tp_px:
+                            hit_reason = f"触发空单实时止盈 ({event.last} <= {tp_px})"
+                    if hit_reason is not None:
+                        self._closing_symbols.add(event.symbol)
+                        try:
+                            await self.ctx.close_position(event.symbol)
+                            self._active_tp_sl.pop(event.symbol, None)
+                            await self._write_log("INFO", f"{event.symbol} {hit_reason}")
+                        finally:
+                            self._closing_symbols.discard(event.symbol)
 
             elif isinstance(event, OrderBookEvent):
                 self.ctx.ingest_orderbook(event)
@@ -534,7 +568,23 @@ class BotWorkerManager:
             runtime.adapter.fetch_my_trades(limit=100),
             fetch_account_bills_compat(runtime.adapter, limit=100),
         )
-        tracked_symbols = set(runtime.bot.symbols_json or [runtime.bot.symbol])
+        is_spot_bot = str(runtime.bot.market_type or "").strip().lower() == "spot"
+        markets_map: dict[str, Any] = {}
+        if not is_spot_bot and hasattr(runtime.adapter, "load_markets"):
+            with contextlib.suppress(Exception):
+                loaded = await runtime.adapter.load_markets()
+                if isinstance(loaded, dict):
+                    markets_map = loaded
+
+        def _ct_mult(sym: str) -> Decimal:
+            if is_spot_bot or not markets_map:
+                return ONE
+            mkt = markets_map.get(sym)
+            if mkt is not None and getattr(mkt, "contract_size", ONE) > ZERO:
+                return Decimal(str(mkt.contract_size))
+            return ONE
+
+        tracked_symbols = set(runtime.bot.symbols_json or ([runtime.bot.symbol] if runtime.bot.symbol else []))
         tracked_keys = {symbol_match_key(s) for s in tracked_symbols}
         bot_prefix = "".join(ch for ch in bot_id if ch.isalnum())[:10]
         bot_prefix_map = {bot_prefix: bot_id}
@@ -633,7 +683,7 @@ class BotWorkerManager:
                             symbol=tr.symbol,
                             side=tr.side,
                             price=tr.price,
-                            amount=tr.amount,
+                            amount=tr.amount * _ct_mult(tr.symbol),
                             fee=tr.fee,
                             fee_currency=tr.fee_currency,
                             realized_pnl=Decimal(str((tr.raw or {}).get("realizedPnl") or "0")),
@@ -671,16 +721,48 @@ class BotWorkerManager:
 
                 # 4. 检测外部手动操作持仓冲突（例如在交易所 App 手动平仓或反向开仓；仅适用于合约/衍生品仓位，Spot 持仓不走 fetch_positions 对账）
                 if not is_spot_bot:
-                    ex_pos_dicts = [
-                        {
-                            "symbol": pos.symbol,
-                            "side": pos.side,
-                            "contracts": pos.contracts,
-                            "entry_price": pos.entry_price,
-                        }
-                        for pos in ex_positions
-                        if symbol_match_key(pos.symbol) in tracked_keys
-                    ]
+                    # 同一账户（净持仓模式）下可能同时运行多个同币种机器人：先扣除兄弟机器人持仓再判断外部冲突
+                    sibling_pos_by_key: dict[str, Decimal] = {}
+                    my_acct_id = str(runtime.bot.exchange_account_id or "")
+                    for sib_id, sib_rt in self._runtimes.items():
+                        if sib_id == bot_id:
+                            continue
+                        if sib_rt.bot.status not in {BotStatus.RUNNING.value, BotStatus.PAPER.value}:
+                            continue
+                        if str(sib_rt.bot.exchange_account_id or "") != my_acct_id:
+                            continue
+                        for s_sym, s_bk in sib_rt.pnl_tracker.positions.items():
+                            if s_bk.signed_qty != ZERO:
+                                sk = symbol_match_key(s_sym)
+                                sibling_pos_by_key[sk] = sibling_pos_by_key.get(sk, ZERO) + s_bk.signed_qty
+
+                    ex_pos_dicts: list[dict[str, Any]] = []
+                    for pos in ex_positions:
+                        pk = symbol_match_key(pos.symbol)
+                        if pk not in tracked_keys:
+                            continue
+                        base_contracts = pos.contracts * _ct_mult(pos.symbol)
+                        signed_ex = base_contracts if pos.side.lower() in {"long", "buy"} else -base_contracts
+                        sib_qty = sibling_pos_by_key.get(pk, ZERO)
+                        effective_for_bot = signed_ex - sib_qty
+                        ex_pos_dicts.append(
+                            {
+                                "symbol": pos.symbol,
+                                "signed_qty": effective_for_bot,
+                            }
+                        )
+                    # 若兄弟机器人恰好净持仓抵消（交易所净值为0）也必须正确扣除兄弟持仓得出机器人理论真实敞口
+                    seen_ex_keys = {symbol_match_key(d["symbol"]) for d in ex_pos_dicts}
+                    for raw_sym in runtime.pnl_tracker.positions:
+                        rk = symbol_match_key(raw_sym)
+                        if rk in tracked_keys and rk not in seen_ex_keys and sibling_pos_by_key.get(rk, ZERO) != ZERO:
+                            ex_pos_dicts.append(
+                                {
+                                    "symbol": raw_sym,
+                                    "signed_qty": -sibling_pos_by_key[rk],
+                                }
+                            )
+
                     bot_pos_map = {
                         sym: bk.signed_qty
                         for sym, bk in runtime.pnl_tracker.positions.items()
@@ -745,19 +827,24 @@ class BotWorkerManager:
                             runtime.bot.status = target_bot.status
                             paused_for_conflict = True
 
-                # 5. 启动/接管幽灵仓位修复：若交易所存在追踪标的持仓而本地账本尚无持仓（崩溃前未落库），按真实持仓对齐（仅限合约/衍生品）
+                # 5. 启动/接管幽灵仓位修复：仅当同账户下没有任何兄弟机器人认领该仓位且本机器人空仓时才补齐
                 if not is_spot_bot and not paused_for_conflict:
                     ex_pos_map: dict[str, Decimal] = {}
                     ex_entry_map: dict[str, Decimal] = {}
                     for pos in ex_positions:
                         if symbol_match_key(pos.symbol) not in tracked_keys:
                             continue
+                        base_contracts = pos.contracts * _ct_mult(pos.symbol)
                         signed = (
-                            pos.contracts if pos.side.lower() in {"long", "buy"} else -pos.contracts
+                            base_contracts if pos.side.lower() in {"long", "buy"} else -base_contracts
                         )
                         ex_pos_map[pos.symbol] = ex_pos_map.get(pos.symbol, ZERO) + signed
                         ex_entry_map[pos.symbol] = pos.entry_price
                     for sym, ex_qty in ex_pos_map.items():
+                        pk = symbol_match_key(sym)
+                        sib_claimed = sibling_pos_by_key.get(pk, ZERO)
+                        if sib_claimed != ZERO:
+                            continue
                         local_book = runtime.pnl_tracker.positions.get(sym)
                         local_qty = local_book.signed_qty if local_book else ZERO
                         if local_qty == ZERO and ex_qty != ZERO:
@@ -967,11 +1054,19 @@ class BotWorkerManager:
             pnl_tracker.total_funding = bot.total_funding_usdt
             pnl_tracker.peak_equity = max(bot.peak_equity_usdt, bot.allocated_equity_usdt)
 
-            symbols = bot.symbols_json or [bot.symbol]
+            symbols = bot.symbols_json or ([bot.symbol] if bot.symbol else ["BTC/USDT:USDT"])
             runtime_holder: list[BotInstanceRuntime] = []
 
             async def _submit(intent: OrderIntent) -> GatewayDispatchOutcome:
                 return await runtime_holder[0].handle_submitted_intent(intent)
+
+            raw_lev = (bot.strategy_params or {}).get("leverage") if isinstance(bot.strategy_params, dict) else None
+            bot_lev = ONE
+            if MarketType(bot.market_type) != MarketType.SPOT and raw_lev is not None:
+                with contextlib.suppress(Exception):
+                    parsed_lev = Decimal(str(raw_lev))
+                    if ONE <= parsed_lev <= policy.max_leverage:
+                        bot_lev = parsed_lev
 
             ctx = CoreStrategyContext(
                 tenant_id=str(bot.tenant_id),
@@ -984,7 +1079,7 @@ class BotWorkerManager:
                 symbols=symbols,
                 strategy_key=bot.strategy_code,
                 allocated_capital=bot.allocated_equity_usdt,
-                leverage=ONE,
+                leverage=bot_lev,
                 submit_order_fn=_submit,
                 cancel_all_fn=gateway.cancel_all,
             )

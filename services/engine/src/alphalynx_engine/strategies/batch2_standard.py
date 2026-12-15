@@ -187,6 +187,13 @@ class MomentumBreakoutStrategy(BaseStrategy[MomentumBreakoutParams]):
         self._vols: deque[Decimal] = deque(maxlen=self.params.lookback_bars)
 
     async def on_bar(self, event: BarEvent) -> None:
+        if len(self._highs) < self.params.lookback_bars:
+            hist = self.ctx.get_klines(event.symbol, limit=self.params.lookback_bars + 1)
+            for hb in hist[:-1]:
+                if hb.open_time_ms < event.open_time_ms:
+                    self._highs.append(hb.high)
+                    self._vols.append(hb.volume)
+
         pos = self.ctx.get_position(event.symbol)
         avg_entry = self.ctx.get_avg_entry_price(event.symbol)
         if pos > ZERO and avg_entry > ZERO:

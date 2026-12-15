@@ -136,6 +136,7 @@ class CoreStrategyContext:
         self._orderbooks: dict[str, OrderBookEvent] = {}
         self._funding: dict[str, FundingEvent] = {}
         self._klines: dict[str, list[BarEvent]] = {}
+        self._last_ind_bar_ms: dict[str, int] = {}
         self._indicator_engines: dict[str, IncrementalIndicatorEngine] = {}
         self._latest_indicators: dict[str, dict[str, Any]] = {}
         self._submitted_intents: list[OrderIntent] = []
@@ -145,11 +146,23 @@ class CoreStrategyContext:
     # 运行时内部喂数接口（由 BotRunner / 回测引擎驱动）
     # ------------------------------------------------------------------
     def ingest_bar(self, bar: BarEvent) -> dict[str, Any]:
-        """更新 K 线缓存并 O(1) 增量刷新对应交易对全套技术指标。"""
+        """更新 K 线缓存并 O(1) 增量刷新对应交易对全套技术指标（同一 open_time_ms 原地刷新不重复追加）。"""
         history = self._klines.setdefault(bar.symbol, [])
-        history.append(bar)
-        if len(history) > 500:
-            del history[:-500]
+        last_ind_ts = self._last_ind_bar_ms.get(bar.symbol, -1)
+        if history and history[-1].open_time_ms == bar.open_time_ms:
+            history[-1] = bar
+            if not bar.is_closed or bar.open_time_ms <= last_ind_ts:
+                self._ticks[bar.symbol] = TickEvent(
+                    exchange=bar.exchange,
+                    symbol=bar.symbol,
+                    last=bar.close,
+                    ts_ms=bar.open_time_ms,
+                )
+                return dict(self._latest_indicators.get(bar.symbol, {}))
+        else:
+            history.append(bar)
+            if len(history) > 500:
+                del history[:-500]
         engine = self._indicator_engines.setdefault(bar.symbol, IncrementalIndicatorEngine())
         candle = OhlcvCandle(
             timestamp=from_utc_ms(bar.open_time_ms),
@@ -160,6 +173,7 @@ class CoreStrategyContext:
             volume=bar.volume,
         )
         snap = engine.update(candle)
+        self._last_ind_bar_ms[bar.symbol] = max(last_ind_ts, bar.open_time_ms)
         self._latest_indicators[bar.symbol] = snap
         self._ticks[bar.symbol] = TickEvent(
             exchange=bar.exchange,
