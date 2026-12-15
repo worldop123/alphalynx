@@ -512,54 +512,17 @@ class BotWorkerManager:
         self._ring = ConsistentHashRing([worker_id])
         self._runtimes: dict[str, BotInstanceRuntime] = {}
         self._locks: dict[str, RedisDistributedLock] = {}
-        self._symbol_owners: dict[tuple[str, str], str] = {}
         self._cmd_cursor = "0-0"
 
     @staticmethod
     def _account_scope_key(bot: Bot) -> str:
+        acct = getattr(bot, "exchange_account_id", None)
+        if acct is not None:
+            return f"acct:{acct}"
         cred = getattr(bot, "credential_id", None)
         if cred is not None:
             return f"cred:{cred}"
         return f"user:{bot.user_id}:{bot.exchange}:{bot.environment}"
-
-    @staticmethod
-    def _bot_symbol_keys(bot: Bot) -> list[str]:
-        raw_syms = list(bot.symbols_json or ([bot.symbol] if bot.symbol else ["BTC/USDT:USDT"]))
-        seen: list[str] = []
-        for sym in raw_syms:
-            key = symbol_match_key(sym)
-            if key and key not in seen:
-                seen.append(key)
-        return seen
-
-    def owns_active_symbol(self, runtime: BotInstanceRuntime, symbol: str) -> bool:
-        """非影子盘机器人同账户同交易对严格单活归属校验，防止两台机器人串仓抢单。"""
-        if runtime.environment == AccountEnvironment.SHADOW:
-            return True
-        scope = self._account_scope_key(runtime.bot)
-        key = symbol_match_key(symbol)
-        owner = self._symbol_owners.get((scope, key))
-        return owner is None or owner == str(runtime.bot.id)
-
-    def _claim_bot_symbols(self, bot: Bot, env: AccountEnvironment) -> None:
-        if env == AccountEnvironment.SHADOW:
-            return
-        bot_id = str(bot.id)
-        scope = self._account_scope_key(bot)
-        for key in self._bot_symbol_keys(bot):
-            existing = self._symbol_owners.get((scope, key))
-            if existing and existing != bot_id:
-                existing_rt = self._runtimes.get(existing)
-                if existing_rt is not None and existing_rt.bot.status in {"running", "paper"}:
-                    raise RuntimeError(
-                        f"交易对归属冲突: {key} 已被同账户活跃机器人 {existing} 独占"
-                    )
-            self._symbol_owners[(scope, key)] = bot_id
-
-    def _release_bot_symbols(self, bot_id: str) -> None:
-        stale_keys = [k for k, owner in self._symbol_owners.items() if owner == bot_id]
-        for k in stale_keys:
-            self._symbol_owners.pop(k, None)
 
     # ------------------------------------------------------------------
     # 心跳与崩溃接管
@@ -810,13 +773,13 @@ class BotWorkerManager:
                 if not is_spot_bot:
                     # 同一账户（净持仓模式）下可能同时运行多个同币种机器人：先扣除兄弟机器人持仓再判断外部冲突
                     sibling_pos_by_key: dict[str, Decimal] = {}
-                    my_acct_id = str(runtime.bot.exchange_account_id or "")
+                    my_acct_scope = self._account_scope_key(runtime.bot)
                     for sib_id, sib_rt in self._runtimes.items():
                         if sib_id == bot_id:
                             continue
                         if sib_rt.bot.status not in {BotStatus.RUNNING.value, BotStatus.PAPER.value}:
                             continue
-                        if str(sib_rt.bot.exchange_account_id or "") != my_acct_id:
+                        if self._account_scope_key(sib_rt.bot) != my_acct_scope:
                             continue
                         for s_sym, s_bk in sib_rt.pnl_tracker.positions.items():
                             if s_bk.signed_qty != ZERO:
@@ -1258,13 +1221,11 @@ class BotWorkerManager:
             elif BotStateMachine.can_transition(bot.status, target_status):
                 await BotStateMachine.transition(bot, target_status, reason=reason)
 
-            self._claim_bot_symbols(bot, env)
             await strategy.on_start()
             self._runtimes[bot_id] = runtime
             self._locks[bot_id] = lock
             return runtime
         except Exception:
-            self._release_bot_symbols(bot_id)
             if adapter is not None and self._adapter_override is None:
                 with contextlib.suppress(Exception):
                     await adapter.close()
@@ -1272,7 +1233,6 @@ class BotWorkerManager:
             raise
 
     async def stop_bot(self, bot_id: str, *, reason: str = "worker_stop") -> bool:
-        self._release_bot_symbols(bot_id)
         runtime = self._runtimes.pop(bot_id, None)
         lock = self._locks.pop(bot_id, None)
         if runtime is None:
@@ -1311,7 +1271,6 @@ class BotWorkerManager:
         runtime = self._runtimes.get(cmd.bot_id)
         if cmd.action == "start":
             if runtime is not None and runtime.bot.status == BotStatus.PAUSED.value:
-                self._claim_bot_symbols(runtime.bot, runtime.environment)
                 target_status = _resolve_active_status(runtime.bot, runtime.environment)
                 async with runtime._open_session() as session:
                     await BotStateMachine.transition(
@@ -1334,7 +1293,6 @@ class BotWorkerManager:
             return False
 
         if cmd.action == "pause":
-            self._release_bot_symbols(cmd.bot_id)
             async with runtime._open_session() as session:
                 await BotStateMachine.transition(
                     runtime.bot, BotStatus.PAUSED, reason=cmd.reason, session=session
@@ -1373,7 +1331,6 @@ class BotWorkerManager:
             if runtime.adapter is not None and self._adapter_override is None:
                 with contextlib.suppress(Exception):
                     await runtime.adapter.close()
-            self._release_bot_symbols(cmd.bot_id)
             lock = self._locks.pop(cmd.bot_id, None)
             self._runtimes.pop(cmd.bot_id, None)
             if lock is not None:

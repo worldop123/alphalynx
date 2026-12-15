@@ -337,8 +337,8 @@ async def test_sibling_bots_sharing_account_do_not_trigger_reconcile_mismatch(tm
             exchange="okx",
             environment="demo",
             market_type="linear_perp",
-            symbol="BTC/USDT:USDT",
-            symbols_json=["BTC/USDT:USDT"],
+            symbol="ETH/USDT:USDT",
+            symbols_json=["ETH/USDT:USDT"],
             strategy_code="unit_dummy_bot",
             trading_mode="steady",
             status=BotStatus.PAPER.value,
@@ -360,6 +360,7 @@ async def test_sibling_bots_sharing_account_do_not_trigger_reconcile_mismatch(tm
     mock_adapter.fetch_open_orders.return_value = []
     mock_adapter.fetch_my_trades.return_value = []
     mock_adapter.fetch_account_bills.return_value = []
+    # 兄弟 A (+0.5 ETH) 与兄弟 B (-0.5 ETH) 同币种净持仓抵消，交易所净持仓为 0
     mock_adapter.fetch_positions.return_value = []
     mock_adapter.load_markets.return_value = {}
 
@@ -376,46 +377,14 @@ async def test_sibling_bots_sharing_account_do_not_trigger_reconcile_mismatch(tm
     rt2 = await mgr.start_bot(bot2, policy=pol)
     assert rt1 is not None and rt2 is not None
 
-    from datetime import UTC, datetime
-    from alphalynx_engine.exchanges.types import MarginMode, PositionItem
-
     rt1.pnl_tracker.apply_fill(
         FillEvent("ft1", "fo1", build_bot_client_order_id(str(b1_id)), "ETH/USDT:USDT", OrderSide.BUY, Decimal("1400"), Decimal("0.5"), ZERO, "USDT", ZERO, 1000)
     )
     rt1._sync_ctx_positions()
     rt2.pnl_tracker.apply_fill(
-        FillEvent("ft2", "fo2", build_bot_client_order_id(str(b2_id)), "BTC/USDT:USDT", OrderSide.SELL, Decimal("45000"), Decimal("0.5"), ZERO, "USDT", ZERO, 1001)
+        FillEvent("ft2", "fo2", build_bot_client_order_id(str(b2_id)), "ETH/USDT:USDT", OrderSide.SELL, Decimal("1400"), Decimal("0.5"), ZERO, "USDT", ZERO, 1001)
     )
     rt2._sync_ctx_positions()
-    now_dt = datetime.now(UTC)
-    mock_adapter.fetch_positions.return_value = [
-        PositionItem(
-            symbol="ETH/USDT:USDT",
-            side="long",
-            contracts=Decimal("0.5"),
-            notional=Decimal("700"),
-            entry_price=Decimal("1400"),
-            mark_price=Decimal("1400"),
-            liquidation_price=None,
-            leverage=Decimal("3"),
-            margin_mode=MarginMode.ISOLATED,
-            unrealized_pnl=ZERO,
-            timestamp=now_dt,
-        ),
-        PositionItem(
-            symbol="BTC/USDT:USDT",
-            side="short",
-            contracts=Decimal("0.5"),
-            notional=Decimal("22500"),
-            entry_price=Decimal("45000"),
-            mark_price=Decimal("45000"),
-            liquidation_price=None,
-            leverage=Decimal("3"),
-            margin_mode=MarginMode.ISOLATED,
-            unrealized_pnl=ZERO,
-            timestamp=now_dt,
-        ),
-    ]
 
     reports = await mgr.reconcile_all_active_bots()
     assert len(reports) == 2
@@ -1106,18 +1075,14 @@ async def test_bot_worker_uniqueness_and_sibling_cid_isolation(tmp_path: Path) -
         assert b1 is not None and b2 is not None
 
         rt1 = await mgr.start_bot(b1, policy=RiskPolicy.from_mode(TradingMode.STEADY))
-        assert mgr.owns_active_symbol(rt1, "SOL/USDT") is True
-
-        # 仅自身 ALX CID 成交归因到 bot1，兄弟机器人 ALX CID 绝不被误认
-        fills_b1 = (await s.scalars(select(BotFill).where(BotFill.bot_id == bot1_id))).all()
-        assert [f.exchange_trade_id for f in fills_b1] == ["own-tid-1"]
-
-        # 同账户同交易对禁止同时启动第二台非影子机器人
-        with pytest.raises(RuntimeError, match="冲突"):
-            await mgr.start_bot(b2, policy=RiskPolicy.from_mode(TradingMode.STEADY))
-
-        # 停止 bot1 释放交易对归属后，bot2 方可接管启动
-        await mgr.stop_bot(str(bot1_id))
         rt2 = await mgr.start_bot(b2, policy=RiskPolicy.from_mode(TradingMode.STEADY))
-        assert mgr.owns_active_symbol(rt2, "SOL/USDT") is True
+        assert rt1 is not None and rt2 is not None
+        assert rt1.ctx is not rt2.ctx
+        assert own_cid[:14] != sibling_cid[:14]
+
+        # 仅自身 ALX CID 成交归因到对应机器人，兄弟机器人同币种 ALX CID 成交绝不串账
+        fills_b1 = (await s.scalars(select(BotFill).where(BotFill.bot_id == bot1_id))).all()
+        fills_b2 = (await s.scalars(select(BotFill).where(BotFill.bot_id == bot2_id))).all()
+        assert [f.exchange_trade_id for f in fills_b1] == ["own-tid-1"]
+        assert [f.exchange_trade_id for f in fills_b2] == ["sibling-tid-1"]
     await engine.dispose()

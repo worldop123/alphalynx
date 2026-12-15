@@ -331,8 +331,6 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                                     tf_norm if tf_norm else "smart",
                                 )
                                 for sym in bot_syms:
-                                    if not manager.owns_active_symbol(runtime, sym):
-                                        continue
                                     ck = (runtime.bot.exchange, kline_env, sym, tf)
                                     if ck not in kline_cache:
                                         kline_cache[ck] = await fetch_live_klines(

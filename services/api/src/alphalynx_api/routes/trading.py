@@ -36,7 +36,6 @@ from alphalynx_shared.enums import (
 )
 from alphalynx_shared.exceptions import (
     AlphaLynxError,
-    ConflictError,
     ErrorCode,
     NotFoundError,
     ValidationError,
@@ -200,37 +199,6 @@ async def _collect_active_account_symbols(
             if key and key not in taken:
                 taken[key] = other
     return taken
-
-
-async def _assert_no_active_symbol_collision(
-    session: AsyncSession,
-    *,
-    user_id: uuid.UUID,
-    credential_id: uuid.UUID | None,
-    exchange_account_id: uuid.UUID | None,
-    exchange: str,
-    environment: str,
-    symbols: list[str],
-    exclude_bot_id: uuid.UUID | None = None,
-) -> None:
-    """阻断同交易所真实/模拟账户下两台活跃机器人同时操作相同交易对。"""
-    taken = await _collect_active_account_symbols(
-        session,
-        user_id=user_id,
-        credential_id=credential_id,
-        exchange_account_id=exchange_account_id,
-        exchange=exchange,
-        environment=environment,
-        exclude_bot_id=exclude_bot_id,
-    )
-    for sym in symbols:
-        key = _normalize_symbol_key(sym)
-        if key in taken:
-            other = taken[key]
-            raise ConflictError(
-                f"同一交易所账户下已有活跃机器人「{other.name}」独占交易对 {sym}，"
-                "请先停止该机器人或更换其他未占用币对后再启动"
-            )
 
 
 async def ensure_trading_modes_seeded(session: AsyncSession) -> list[TradingModeConfig]:
@@ -1162,14 +1130,7 @@ async def launch_autopilot_bot(
         environment=eff_env,
     )
     unclaimed = [s for s in pool if _normalize_symbol_key(s) not in taken_map]
-    if not unclaimed:
-        if body.auto_start:
-            raise ConflictError(
-                "当前交易所账户的 AI 托管主流币对池均已被活跃机器人占用，请先停用冲突机器人或单独指定其他冷门币对"
-            )
-        top_symbols = pool[:3]
-    else:
-        top_symbols = unclaimed[:3]
+    top_symbols = unclaimed[:3] if unclaimed else pool[:3]
     primary_symbol = top_symbols[0]
     unique_autopilot_name = await _ensure_unique_bot_name(
         session,
@@ -1236,17 +1197,6 @@ async def start_bot(
         raise NotFoundError("机器人不存在")
     if bot.status == BotStatus.CIRCUIT_BROKEN.value:
         raise ValidationError("机器人已触发风控熔断，需重置风控后方可重新启动")
-    bot_syms = list(bot.symbols_json or ([bot.symbol] if bot.symbol else []))
-    await _assert_no_active_symbol_collision(
-        session,
-        user_id=ctx.user_id,
-        credential_id=bot.credential_id,
-        exchange_account_id=bot.exchange_account_id,
-        exchange=bot.exchange,
-        environment=bot.environment,
-        symbols=bot_syms,
-        exclude_bot_id=bot.id,
-    )
     bot.status = BotStatus.RUNNING.value
     kv = getattr(request.app.state, "redis", None)
     if kv is not None and hasattr(kv, "xadd"):
@@ -1413,7 +1363,15 @@ async def _load_bot_sync_meta(
                 open_orders = [
                     o
                     for o in rows
-                    if isinstance(o, dict) and (o.get("bot_id") == bid_str or o.get("symbol") == bot.symbol)
+                    if isinstance(o, dict)
+                    and (
+                        o.get("bot_id") == bid_str
+                        or (
+                            not o.get("bot_id")
+                            and o.get("source_kind") != "bot"
+                            and o.get("symbol") == bot.symbol
+                        )
+                    )
                 ]
     except Exception:
         pass
@@ -1520,17 +1478,6 @@ async def update_bot(
             f"智能收割与动态仓位（{mode_lbl}，{'开启' if normalized_dyn.get('enabled', True) else '关闭'}，立即生效）"
         )
     if body.symbols is not None:
-        if bot.status in _ACTIVE_BOT_STATUSES:
-            await _assert_no_active_symbol_collision(
-                session,
-                user_id=ctx.user_id,
-                credential_id=bot.credential_id,
-                exchange_account_id=bot.exchange_account_id,
-                exchange=bot.exchange,
-                environment=bot.environment,
-                symbols=body.symbols,
-                exclude_bot_id=bot.id,
-            )
         bot.symbols_json = body.symbols
         if body.symbols:
             bot.symbol = body.symbols[0]
@@ -1576,16 +1523,6 @@ async def clone_bot(
     new_sym = (body.symbol or src.symbol).strip()
     new_env = body.environment.value if body.environment is not None else src.environment
     clone_symbols = [new_sym] if body.symbol else list(src.symbols_json or [new_sym])
-    if body.start_immediately:
-        await _assert_no_active_symbol_collision(
-            session,
-            user_id=ctx.user_id,
-            credential_id=src.credential_id,
-            exchange_account_id=src.exchange_account_id,
-            exchange=src.exchange,
-            environment=new_env,
-            symbols=clone_symbols,
-        )
     clone_name = await _ensure_unique_bot_name(
         session,
         user_id=ctx.user_id,

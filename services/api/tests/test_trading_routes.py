@@ -203,9 +203,11 @@ async def test_trading_modes_bots_and_backtests_routes(tmp_path: Path) -> None:
         bot_b_id = bot_dup_b.json()["data"]["id"]
         # 名称自动去重防重名
         assert bot_dup_b.json()["data"]["name"] == "ETH 隔离测试 #2"
-        # 同账户已有活跃机器人占用 ETH/USDT:USDT 时禁止再启动第二台同币对机器人
-        collide_start = client.post(f"/api/v1/bots/{bot_b_id}/start", headers=headers)
-        assert collide_start.status_code == 409
+        # 允许同一交易对并发运行多台独立策略机器人，每台通过独立 bot_id 与 ALX_ CID 前缀彻底隔离
+        concurrent_start = client.post(f"/api/v1/bots/{bot_b_id}/start", headers=headers)
+        assert concurrent_start.status_code == 200
+        assert concurrent_start.json()["data"]["status"] == "running"
+        assert bot_a_id != bot_b_id
 
         # AI 全自动创建自动避开已占用的 ETH/USDT:USDT，且默认启用 smart 智能周期
         autopilot = client.post(
