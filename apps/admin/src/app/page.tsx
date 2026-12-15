@@ -45,10 +45,12 @@ export default function AdminDashboardPage(): ReactElement {
       backgroundColor: "transparent",
       tooltip: { trigger: "axis" },
       legend: {
+        top: 0,
+        right: 8,
         data: ["新增注册", "日活用户 DAU", "付费用户"],
         textStyle: { color: "#94A3B8", fontSize: 11 },
       },
-      grid: { left: 40, right: 20, top: 32, bottom: 26 },
+      grid: { left: 48, right: 20, top: 40, bottom: 28 },
       xAxis: {
         type: "category",
         data: ["D-6", "D-5", "D-4", "D-3", "D-2", "D-1", "今日"],

@@ -110,9 +110,15 @@ export default function AdminAiManagementPage(): ReactElement {
       const u = uRes.data as { total_calls?: number; cache_hits?: number; total_cost_usd?: string };
       const calls = u.total_calls ?? 0;
       const hits = u.cache_hits ?? 0;
+      const rawCost = Number(u.total_cost_usd ?? 0);
+      const formattedCost = Number.isFinite(rawCost)
+        ? rawCost > 0 && rawCost < 0.01
+          ? rawCost.toFixed(4)
+          : rawCost.toFixed(2)
+        : "0.00";
       setUsageStats({
         totalCalls: calls,
-        totalCostUsd: u.total_cost_usd ?? "0",
+        totalCostUsd: formattedCost,
         cacheRatePct: calls > 0 ? ((hits / calls) * 100).toFixed(1) : "0.0",
       });
 

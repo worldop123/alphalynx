@@ -18,6 +18,12 @@ import { MESSAGES } from "../../../i18n/messages";
 import { useConsoleRealtime } from "../../../lib/realtime/consoleContext";
 import { useAppStore } from "../../../store/useAppStore";
 
+function fmtMetric(v: unknown, decimals = 2, fallback = "--"): string {
+  if (v === null || v === undefined || v === "") return fallback;
+  const n = Number(v);
+  return Number.isFinite(n) ? n.toFixed(decimals) : fallback;
+}
+
 export default function DataHubOverviewPage(): ReactElement {
   const { apiClient } = useConsoleRealtime();
   const locale = useAppStore((s) => s.locale);
@@ -89,7 +95,7 @@ export default function DataHubOverviewPage(): ReactElement {
               <CardTitle className="text-xs text-[var(--lynx-text-muted)]">山寨季指数 (Altcoin Season)</CardTitle>
             </CardHeader>
             <CardContent className="lynx-mono-num text-2xl font-bold text-[#00E5FF]">
-              {asStr(latestIdx.altcoin_season_index, "--")}
+              {fmtMetric(latestIdx.altcoin_season_index, 1)}
             </CardContent>
           </Card>
           <Card>
@@ -97,7 +103,7 @@ export default function DataHubOverviewPage(): ReactElement {
               <CardTitle className="text-xs text-[var(--lynx-text-muted)]">期权 25D Skew</CardTitle>
             </CardHeader>
             <CardContent className="lynx-mono-num text-2xl font-bold text-amber-300">
-              {asStr(latestIdx.option_skew_25d, "--")}
+              {fmtMetric(latestIdx.option_skew_25d, 2)}
             </CardContent>
           </Card>
           <Card>
@@ -105,7 +111,7 @@ export default function DataHubOverviewPage(): ReactElement {
               <CardTitle className="text-xs text-[var(--lynx-text-muted)]">波动率风险溢价 (VRP)</CardTitle>
             </CardHeader>
             <CardContent className="lynx-mono-num text-2xl font-bold text-[#16C784]">
-              {asStr(latestIdx.vrp_pct, "--")}%
+              {fmtMetric(latestIdx.vrp_pct, 2)}%
             </CardContent>
           </Card>
           <Card>
@@ -168,7 +174,7 @@ export default function DataHubOverviewPage(): ReactElement {
                       {asStr(m.event_code)} · {asStr(m.asset_symbol ?? m.asset)}
                     </span>
                     <span className="lynx-mono-num text-amber-300">
-                      平均振幅 {asStr(m.avg_abs_move_pct)}%
+                      平均振幅 {fmtMetric(m.avg_abs_move_pct, 2)}%
                     </span>
                   </div>
                 ))}
