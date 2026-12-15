@@ -50,6 +50,7 @@ from alphalynx_engine.ssot import (
     classify_order_source,
     merge_open_orders_snapshot,
     normalize_fee_to_usdt,
+    symbol_match_key,
 )
 from alphalynx_engine.streams.binance_ws import (
     BinancePrivateStreamClient,
@@ -631,3 +632,145 @@ async def test_listen_key_expiry_reconnect_and_realtime_pnl_consumption(tmp_path
     assert st.realized_pnl_today_usdt == Decimal("12.0")
     assert st.total_fees_today_usdt == Decimal("1.5")
     assert st.total_funding_today_usdt == Decimal("0.5")
+
+
+async def test_spot_vs_swap_isolation_and_okx_net_side(tmp_path: Path) -> None:
+    """Spot 与 Swap 对账键严格隔离，Spot 机器人不误对合约持仓，OKX net 模式按正负解析多空。"""
+    # 1. symbol_match_key 隔离现货与永续，防止 SOL/USDT 误匹配 SOL-USDT-SWAP
+    assert symbol_match_key("SOL/USDT") == "SOL/USDT"
+    assert symbol_match_key("SOL-USDT-SWAP") == "SOL/USDT:USDT"
+    assert symbol_match_key("SOL/USDT:USDT") == "SOL/USDT:USDT"
+    assert symbol_match_key("SOL/USDT") != symbol_match_key("SOL/USDT:USDT")
+
+    # 2. okx_ws posSide="net" 按持仓正负解析 long/short，避免多头收益反向
+    msgs = parse_okx_private_event(
+        {
+            "arg": {"channel": "positions"},
+            "data": [
+                {"instId": "SOL-USDT-SWAP", "posSide": "net", "pos": "1.34", "avgPx": "55.29", "markPx": "55.45"},
+                {"instId": "BTC-USDT-SWAP", "posSide": "net", "pos": "-0.07", "avgPx": "45445", "markPx": "45366"},
+            ],
+        }
+    )
+    assert len(msgs) == 1
+    parsed_pos = msgs[0].payload["positions"]
+    assert parsed_pos[0]["side"] == "long" and parsed_pos[0]["contracts"] == Decimal("1.34")
+    assert parsed_pos[1]["side"] == "short" and parsed_pos[1]["contracts"] == Decimal("0.07")
+
+    # 3. Spot 机器人持仓在同账户存在同币种永续空单时不会被误判为 externally_closed/flipped
+    db_file = tmp_path / "spot_reconcile.db"
+    engine = create_async_db_engine(f"sqlite+aiosqlite:///{db_file}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    sf = create_session_factory(engine)
+    tid, uid, bot_id, cred_id, prof_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    async with sf() as s, s.begin():
+        s.add(Tenant(id=tid, name="t", slug=f"t-{tid.hex[:6]}"))
+        s.add(User(id=uid, tenant_id=tid, email=f"u-{uid.hex[:6]}@ex.com", display_name="Spot", password_hash="x", is_active=True))  # noqa: S106
+        s.add(
+            ExchangeCredential(
+                id=cred_id,
+                tenant_id=tid,
+                user_id=uid,
+                exchange="okx",
+                environment="demo",
+                label="OKX Demo",
+                masked_api_key="okx****1111",
+                key_fingerprint=f"fp-{cred_id.hex[:8]}",
+                encrypted_envelope={},
+            )
+        )
+        s.add(
+            TradingModeProfile(
+                id=prof_id,
+                tenant_id=tid,
+                user_id=uid,
+                name="steady",
+                mode="steady",
+                max_leverage=Decimal("3"),
+                risk_per_trade_pct=Decimal("1.5"),
+                daily_loss_limit_pct=Decimal("3"),
+                max_drawdown_limit_pct=Decimal("12"),
+                allowed_strategies=["ssot_dummy"],
+                is_circuit_breaker_enabled=True,
+                is_default=True,
+            )
+        )
+        spot_bot = Bot(
+            id=bot_id,
+            tenant_id=tid,
+            user_id=uid,
+            credential_id=cred_id,
+            profile_id=prof_id,
+            name="spot-eth",
+            exchange="okx",
+            environment="demo",
+            market_type="spot",
+            symbol="ETH/USDT",
+            strategy_code="ssot_dummy",
+            trading_mode="steady",
+            status=BotStatus.PAPER.value,
+            allocated_equity_usdt=Decimal("300"),
+            current_equity_usdt=Decimal("300"),
+            peak_equity_usdt=Decimal("300"),
+        )
+        s.add(spot_bot)
+
+    redis = _FakeRedis()
+    norm = EventNormalizer(
+        bus=RedisEventBus(redis),  # type: ignore[arg-type]
+        seq_tracker=ChannelSequenceTracker(),
+        snapshot_store=AccountStateSnapshotStore(redis),  # type: ignore[arg-type]
+    )
+    mock_adapter = AsyncMock()
+    mock_adapter.fetch_open_orders.return_value = []
+    mock_adapter.fetch_my_trades.return_value = []
+    mock_adapter.fetch_account_bills.return_value = []
+    mock_adapter.fetch_positions.return_value = [
+        PositionItem(
+            symbol="ETH/USDT:USDT",
+            side="short",
+            contracts=Decimal("0.48"),
+            notional=Decimal("660"),
+            entry_price=Decimal("1380"),
+            mark_price=Decimal("1382"),
+            liquidation_price=None,
+            leverage=Decimal("20"),
+            margin_mode=MarginMode.CROSS,
+            unrealized_pnl=Decimal("-0.96"),
+            timestamp=utc_now(),
+        )
+    ]
+
+    mgr = BotWorkerManager(
+        worker_id="w-spot",
+        redis_client=redis,  # type: ignore[arg-type]
+        session_factory=sf,
+        registry=StrategyRegistry_from_dummy(),
+        normalizer=norm,
+        adapter_override=mock_adapter,
+    )
+    rt = await mgr.start_bot(spot_bot, policy=RiskPolicy.from_mode(TradingMode.STEADY))
+    assert rt is not None
+    rt.pnl_tracker.apply_fill(
+        FillEvent(
+            trade_id="spot-t-1",
+            order_id="spot-o-1",
+            client_order_id=build_bot_client_order_id(str(bot_id)),
+            symbol="ETH/USDT",
+            side=OrderSide.BUY,
+            price=Decimal("1380"),
+            amount=Decimal("0.054"),
+            fee=Decimal("0.05"),
+            fee_currency="USDT",
+            realized_pnl=Decimal("0"),
+            ts_ms=1000,
+        )
+    )
+    rep = await mgr.reconcile_all_active_bots()
+    assert len(rep) == 1
+    assert rep[0].conflicts_detected == ()
+    assert rep[0].paused_for_conflict is False
+    assert rt.bot.status == BotStatus.PAPER.value
+    assert rt.pnl_tracker.positions["ETH/USDT"].signed_qty == Decimal("0.054")
+    await engine.dispose()

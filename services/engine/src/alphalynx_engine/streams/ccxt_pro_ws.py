@@ -101,24 +101,29 @@ class CcxtProPrivateStreamClient:
                 if not rows:
                     await asyncio.sleep(0.01)
                     continue
-                positions = [
-                    {
-                        "symbol": str(p.get("symbol") or ""),
-                        "side": str(p.get("side") or "net"),
-                        "contracts": abs(Decimal(str(p.get("contracts") or "0"))),
-                        "entry_price": Decimal(str(p.get("entryPrice") or "0")),
-                        "mark_price": Decimal(str(p.get("markPrice") or "0")),
-                        "liquidation_price": (
-                            Decimal(str(p["liquidationPrice"]))
-                            if p.get("liquidationPrice") is not None
-                            else None
-                        ),
-                        "leverage": Decimal(str(p.get("leverage") or "1")),
-                        "unrealized_pnl": Decimal(str(p.get("unrealizedPnl") or "0")),
-                        "margin_mode": str(p.get("marginMode") or "cross").lower(),
-                    }
-                    for p in rows
-                ]
+                positions = []
+                for p in rows:
+                    raw_side = str(p.get("side") or "").strip().lower()
+                    if raw_side not in {"long", "short"}:
+                        raw_pos = Decimal(str((p.get("info") or {}).get("pos") or p.get("contracts") or "0"))
+                        raw_side = "long" if raw_pos >= Decimal("0") else "short"
+                    positions.append(
+                        {
+                            "symbol": str(p.get("symbol") or ""),
+                            "side": raw_side,
+                            "contracts": abs(Decimal(str(p.get("contracts") or "0"))),
+                            "entry_price": Decimal(str(p.get("entryPrice") or "0")),
+                            "mark_price": Decimal(str(p.get("markPrice") or "0")),
+                            "liquidation_price": (
+                                Decimal(str(p["liquidationPrice"]))
+                                if p.get("liquidationPrice") is not None
+                                else None
+                            ),
+                            "leverage": Decimal(str(p.get("leverage") or "1")),
+                            "unrealized_pnl": Decimal(str(p.get("unrealizedPnl") or "0")),
+                            "margin_mode": str(p.get("marginMode") or "cross").lower(),
+                        }
+                    )
                 await queue.put(
                     ParsedPrivateMessage(
                         event_type="position_update",

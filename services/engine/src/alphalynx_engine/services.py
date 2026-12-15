@@ -251,6 +251,8 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
 
                             kline_cache: dict[tuple[str, str, str], list[Any]] = {}
                             for runtime in list(manager._runtimes.values()):
+                                if runtime.bot.status not in {"running", "paper"}:
+                                    continue
                                 if news_patch and runtime.bot.strategy_code == "ai_autopilot_trader":
                                     with contextlib.suppress(Exception):
                                         runtime.strategy.update_params(news_patch)

@@ -66,9 +66,8 @@ def normalize_symbol_key(symbol: str) -> str:
 
 
 def symbol_match_key(symbol: str) -> str:
-    """忽略永续后缀 `:USDT`，用于跨 Spot/Swap/REST/WS 归并定位交易对。"""
-    norm = normalize_symbol_key(symbol)
-    return norm.split(":", 1)[0]
+    """保留合约结算后缀（如 `:USDT`），隔离 Spot 与 Swap/Perp 的精确对账键。"""
+    return normalize_symbol_key(symbol)
 
 
 def build_bot_client_order_id(bot_id: str, suffix: str | None = None) -> str:

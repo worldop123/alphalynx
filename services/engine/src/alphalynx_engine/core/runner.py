@@ -318,6 +318,8 @@ class BotInstanceRuntime:
 
     async def dispatch_event(self, event: StrategyEvent) -> list[GatewayDispatchOutcome]:
         """将 8 类标准事件分发至策略生命周期与影子盘撮合器。"""
+        if self.bot.status not in {BotStatus.RUNNING.value, BotStatus.PAPER.value}:
+            return []
         self._pending_outcomes.clear()
         with bind_log_context(user_id=str(self.bot.user_id), bot_id=str(self.bot.id)):
             if isinstance(event, BarEvent):
@@ -665,99 +667,105 @@ class BotWorkerManager:
                     ):
                         bills_applied += 1
 
-                # 4. 检测外部手动操作持仓冲突（例如在交易所 App 手动平仓或反向开仓）
-                ex_pos_dicts = [
-                    {
-                        "symbol": pos.symbol,
-                        "side": pos.side,
-                        "contracts": pos.contracts,
-                        "entry_price": pos.entry_price,
+                is_spot_bot = str(runtime.bot.market_type or "").strip().lower() == "spot"
+
+                # 4. 检测外部手动操作持仓冲突（例如在交易所 App 手动平仓或反向开仓；仅适用于合约/衍生品仓位，Spot 持仓不走 fetch_positions 对账）
+                if not is_spot_bot:
+                    ex_pos_dicts = [
+                        {
+                            "symbol": pos.symbol,
+                            "side": pos.side,
+                            "contracts": pos.contracts,
+                            "entry_price": pos.entry_price,
+                        }
+                        for pos in ex_positions
+                        if symbol_match_key(pos.symbol) in tracked_keys
+                    ]
+                    bot_pos_map = {
+                        sym: bk.signed_qty
+                        for sym, bk in runtime.pnl_tracker.positions.items()
+                        if symbol_match_key(sym) in tracked_keys
                     }
-                    for pos in ex_positions
-                    if symbol_match_key(pos.symbol) in tracked_keys
-                ]
-                bot_pos_map = {
-                    sym: bk.signed_qty for sym, bk in runtime.pnl_tracker.positions.items()
-                }
-                conflicts = detect_bot_external_conflicts(
-                    bot_id=bot_id,
-                    bot_positions=bot_pos_map,
-                    exchange_positions=ex_pos_dicts,
-                )
-                for cf in conflicts:
-                    conflicts_found.append(cf.symbol)
-                    ghosts.append(cf.symbol)
-                    repaired_pos += 1
-                    book = runtime.pnl_tracker.positions.get(cf.symbol)
-                    if book is not None:
-                        book.signed_qty = cf.clamped_signed_qty
-                        if cf.clamped_signed_qty == ZERO:
-                            book.avg_entry_price = ZERO
-                    session.add(
-                        RiskEvent(
-                            tenant_id=runtime.bot.tenant_id,
-                            user_id=runtime.bot.user_id,
-                            bot_id=runtime.bot.id,
-                            symbol=cf.symbol,
-                            action="pause",
-                            rule_code="reconciliation_mismatch",
-                            decision="paused",
-                            severity="critical",
-                            reason=cf.reason,
-                            context_json={
-                                "conflict_kind": cf.conflict_kind,
-                                "expected_qty": str(cf.expected_signed_qty),
-                                "exchange_qty": str(cf.exchange_signed_qty),
-                            },
-                            occurred_at=utc_now(),
-                        )
+                    conflicts = detect_bot_external_conflicts(
+                        bot_id=bot_id,
+                        bot_positions=bot_pos_map,
+                        exchange_positions=ex_pos_dicts,
                     )
-                    session.add(
-                        NotificationRecord(
-                            tenant_id=runtime.bot.tenant_id,
-                            user_id=runtime.bot.user_id,
-                            channel="web_push",
-                            event_type="reconciliation_mismatch",
-                            title=f"外部手动操作导致持仓冲突 · {cf.symbol}",
-                            body=f"{cf.reason}。系统已依据交易所真实仓位重算机器人状态并采取保护性措施。",
-                            dedup_key=f"reconcile_mismatch:{runtime.bot.id}:{cf.symbol}",
-                            sent_at=utc_now(),
-                        )
-                    )
-
-                if conflicts and pause_on_conflict:
-                    db_bot = await session.scalar(select(Bot).where(Bot.id == runtime.bot.id))
-                    target_bot = db_bot or runtime.bot
-                    if BotStateMachine.can_transition(target_bot.status, BotStatus.PAUSED):
-                        await BotStateMachine.transition(
-                            target_bot,
-                            BotStatus.PAUSED,
-                            reason="reconciliation_mismatch: 检测到外部手动平仓或持仓冲突，已保护性暂停",
-                            session=session,
-                        )
-                        runtime.bot.status = target_bot.status
-                        paused_for_conflict = True
-
-                # 5. 启动/接管幽灵仓位修复：若交易所存在追踪标的持仓而本地账本尚无持仓（崩溃前未落库），按真实持仓对齐
-                ex_pos_map: dict[str, Decimal] = {}
-                ex_entry_map: dict[str, Decimal] = {}
-                for pos in ex_positions:
-                    if symbol_match_key(pos.symbol) not in tracked_keys:
-                        continue
-                    signed = (
-                        pos.contracts if pos.side.lower() in {"long", "buy"} else -pos.contracts
-                    )
-                    ex_pos_map[pos.symbol] = ex_pos_map.get(pos.symbol, ZERO) + signed
-                    ex_entry_map[pos.symbol] = pos.entry_price
-                for sym, ex_qty in ex_pos_map.items():
-                    local_book = runtime.pnl_tracker.positions.get(sym)
-                    local_qty = local_book.signed_qty if local_book else ZERO
-                    if local_qty == ZERO and ex_qty != ZERO:
-                        ghosts.append(sym)
+                    for cf in conflicts:
+                        conflicts_found.append(cf.symbol)
+                        ghosts.append(cf.symbol)
                         repaired_pos += 1
-                        book = runtime.pnl_tracker.positions.setdefault(sym, _make_book(sym))
-                        book.signed_qty = ex_qty
-                        book.avg_entry_price = ex_entry_map.get(sym, book.avg_entry_price)
+                        book = runtime.pnl_tracker.positions.get(cf.symbol)
+                        if book is not None:
+                            book.signed_qty = cf.clamped_signed_qty
+                            if cf.clamped_signed_qty == ZERO:
+                                book.avg_entry_price = ZERO
+                        session.add(
+                            RiskEvent(
+                                tenant_id=runtime.bot.tenant_id,
+                                user_id=runtime.bot.user_id,
+                                bot_id=runtime.bot.id,
+                                symbol=cf.symbol,
+                                action="pause",
+                                rule_code="reconciliation_mismatch",
+                                decision="paused",
+                                severity="critical",
+                                reason=cf.reason,
+                                context_json={
+                                    "conflict_kind": cf.conflict_kind,
+                                    "expected_qty": str(cf.expected_signed_qty),
+                                    "exchange_qty": str(cf.exchange_signed_qty),
+                                },
+                                occurred_at=utc_now(),
+                            )
+                        )
+                        session.add(
+                            NotificationRecord(
+                                tenant_id=runtime.bot.tenant_id,
+                                user_id=runtime.bot.user_id,
+                                channel="web_push",
+                                event_type="reconciliation_mismatch",
+                                title=f"外部手动操作导致持仓冲突 · {cf.symbol}",
+                                body=f"{cf.reason}。系统已依据交易所真实仓位重算机器人状态并采取保护性措施。",
+                                dedup_key=f"reconcile_mismatch:{runtime.bot.id}:{cf.symbol}",
+                                sent_at=utc_now(),
+                            )
+                        )
+
+                    if conflicts and pause_on_conflict:
+                        db_bot = await session.scalar(select(Bot).where(Bot.id == runtime.bot.id))
+                        target_bot = db_bot or runtime.bot
+                        if BotStateMachine.can_transition(target_bot.status, BotStatus.PAUSED):
+                            await BotStateMachine.transition(
+                                target_bot,
+                                BotStatus.PAUSED,
+                                reason="reconciliation_mismatch: 检测到外部手动平仓或持仓冲突，已保护性暂停",
+                                session=session,
+                            )
+                            runtime.bot.status = target_bot.status
+                            paused_for_conflict = True
+
+                # 5. 启动/接管幽灵仓位修复：若交易所存在追踪标的持仓而本地账本尚无持仓（崩溃前未落库），按真实持仓对齐（仅限合约/衍生品）
+                if not is_spot_bot and not paused_for_conflict:
+                    ex_pos_map: dict[str, Decimal] = {}
+                    ex_entry_map: dict[str, Decimal] = {}
+                    for pos in ex_positions:
+                        if symbol_match_key(pos.symbol) not in tracked_keys:
+                            continue
+                        signed = (
+                            pos.contracts if pos.side.lower() in {"long", "buy"} else -pos.contracts
+                        )
+                        ex_pos_map[pos.symbol] = ex_pos_map.get(pos.symbol, ZERO) + signed
+                        ex_entry_map[pos.symbol] = pos.entry_price
+                    for sym, ex_qty in ex_pos_map.items():
+                        local_book = runtime.pnl_tracker.positions.get(sym)
+                        local_qty = local_book.signed_qty if local_book else ZERO
+                        if local_qty == ZERO and ex_qty != ZERO:
+                            ghosts.append(sym)
+                            repaired_pos += 1
+                            book = runtime.pnl_tracker.positions.setdefault(sym, _make_book(sym))
+                            book.signed_qty = ex_qty
+                            book.avg_entry_price = ex_entry_map.get(sym, book.avg_entry_price)
 
                 await runtime.pnl_tracker.persist_snapshot_and_bot_stats(session)
 
@@ -844,9 +852,17 @@ class BotWorkerManager:
         for runtime in list(self._runtimes.values()):
             if runtime.environment == AccountEnvironment.SHADOW or runtime.adapter is None:
                 continue
-            reports.append(
-                await self._reconcile_single_bot_truth(runtime, pause_on_conflict=True)
-            )
+            if runtime.bot.status not in {BotStatus.RUNNING.value, BotStatus.PAPER.value}:
+                continue
+            rep = await self._reconcile_single_bot_truth(runtime, pause_on_conflict=True)
+            reports.append(rep)
+            if rep.paused_for_conflict:
+                bid = str(runtime.bot.id)
+                self._runtimes.pop(bid, None)
+                lock = self._locks.pop(bid, None)
+                if lock is not None:
+                    with contextlib.suppress(Exception):
+                        await lock.release()
         return reports
 
     # ------------------------------------------------------------------

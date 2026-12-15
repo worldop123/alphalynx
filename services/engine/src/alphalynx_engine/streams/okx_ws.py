@@ -56,10 +56,12 @@ def parse_okx_private_event(raw: dict[str, Any]) -> list[ParsedPrivateMessage]:
                 )
             for p in item.get("posData") or []:
                 pos_qty = Decimal(str(p.get("pos") or "0"))
+                raw_side = str(p.get("posSide") or "").strip().lower()
+                resolved_side = raw_side if raw_side in {"long", "short"} else ("long" if pos_qty >= ZERO else "short")
                 positions.append(
                     {
                         "symbol": str(p.get("instId") or ""),
-                        "side": str(p.get("posSide") or ("long" if pos_qty >= ZERO else "short")),
+                        "side": resolved_side,
                         "contracts": abs(pos_qty),
                         "entry_price": Decimal(str(p.get("avgPx") or "0")),
                         "unrealized_pnl": Decimal(str(p.get("upl") or "0")),
@@ -89,10 +91,12 @@ def parse_okx_private_event(raw: dict[str, Any]) -> list[ParsedPrivateMessage]:
         for p in rows:
             latest_ts = int(p.get("uTime") or now_ms)
             pos_qty = Decimal(str(p.get("pos") or "0"))
+            raw_side = str(p.get("posSide") or "").strip().lower()
+            resolved_side = raw_side if raw_side in {"long", "short"} else ("long" if pos_qty >= ZERO else "short")
             positions_list.append(
                 {
                     "symbol": str(p.get("instId") or ""),
-                    "side": str(p.get("posSide") or ("long" if pos_qty >= ZERO else "short")),
+                    "side": resolved_side,
                     "contracts": abs(pos_qty),
                     "entry_price": Decimal(str(p.get("avgPx") or "0")),
                     "mark_price": Decimal(str(p.get("markPx") or "0")),
