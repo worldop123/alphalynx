@@ -334,6 +334,7 @@ function CreateBotWizardInner(): ReactElement {
   const [marginMode, setMarginMode] = useState<"isolated" | "cross">("isolated");
   const [postOnly, setPostOnly] = useState<boolean>(true);
   const [atrMult, setAtrMult] = useState<string>("2.2");
+  const [timeframe, setTimeframe] = useState<string>("smart");
   const [dynamicHarvest, setDynamicHarvest] = useState<DynamicPositionConfigDto>(
     DEFAULT_DYNAMIC_HARVEST_CONFIG
   );
@@ -1038,14 +1039,18 @@ function CreateBotWizardInner(): ReactElement {
           margin_mode: marginMode,
           post_only: postOnly,
           atr_multiplier: Number(atrMult) || 2.2,
+          timeframe,
         };
         const allowedKeys = selectedStrategyMeta?.params_schema?.properties
           ? new Set(Object.keys(selectedStrategyMeta.params_schema.properties))
           : null;
         const filteredStratParams = allowedKeys
-          ? Object.fromEntries(
-              Object.entries(rawStratParams).filter(([k]) => allowedKeys.has(k))
-            )
+          ? {
+              ...Object.fromEntries(
+                Object.entries(rawStratParams).filter(([k]) => allowedKeys.has(k))
+              ),
+              timeframe,
+            }
           : rawStratParams;
 
         const created = await apiClient.createBot({
@@ -1736,6 +1741,32 @@ function CreateBotWizardInner(): ReactElement {
                   {dynamicHarvest.enabled ? "已开启" : "已关闭"}
                 </button>
               </div>
+            </div>
+
+            {/* 智能 K 线周期配置 */}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#00E5FF]/35 bg-[#00E5FF]/10 p-3 text-xs">
+              <div>
+                <div className="font-bold text-[#00E5FF]">🧠 K 线决策周期（支持智能自适应）</div>
+                <div className="text-[11px] text-[var(--lynx-text-muted)]">
+                  默认由引擎根据策略类型、风控档位与实时 ATR 波动率自动匹配最佳 K 线周期，避免单周期钝化或频繁磨损
+                </div>
+              </div>
+              <select
+                value={timeframe}
+                onChange={(e) => {
+                  setTimeframe(e.target.value);
+                }}
+                aria-label="K 线决策周期"
+                className="min-h-[38px] rounded-xl border border-[var(--lynx-glass-border)] bg-[var(--lynx-surface)] px-3 py-1.5 text-xs font-semibold text-[var(--lynx-text)]"
+              >
+                <option value="smart">🧠 智能自适应周期 (Smart · 推荐)</option>
+                <option value="5m">5 分钟 (短线高频)</option>
+                <option value="15m">15 分钟 (日内波段)</option>
+                <option value="30m">30 分钟 (平滑噪音)</option>
+                <option value="1h">1 小时 (趋势主线)</option>
+                <option value="4h">4 小时 (中长线波段)</option>
+                <option value="1d">1 天 (宏观趋势)</option>
+              </select>
             </div>
           </div>
 

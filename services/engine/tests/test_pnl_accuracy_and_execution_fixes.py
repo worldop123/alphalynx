@@ -337,8 +337,8 @@ async def test_sibling_bots_sharing_account_do_not_trigger_reconcile_mismatch(tm
             exchange="okx",
             environment="demo",
             market_type="linear_perp",
-            symbol="ETH/USDT:USDT",
-            symbols_json=["ETH/USDT:USDT"],
+            symbol="BTC/USDT:USDT",
+            symbols_json=["BTC/USDT:USDT"],
             strategy_code="unit_dummy_bot",
             trading_mode="steady",
             status=BotStatus.PAPER.value,
@@ -360,7 +360,6 @@ async def test_sibling_bots_sharing_account_do_not_trigger_reconcile_mismatch(tm
     mock_adapter.fetch_open_orders.return_value = []
     mock_adapter.fetch_my_trades.return_value = []
     mock_adapter.fetch_account_bills.return_value = []
-    # 兄弟 A (+0.5) 与 兄弟 B (-0.5) 抵消，交易所净持仓返回空列表（0）
     mock_adapter.fetch_positions.return_value = []
     mock_adapter.load_markets.return_value = {}
 
@@ -377,14 +376,46 @@ async def test_sibling_bots_sharing_account_do_not_trigger_reconcile_mismatch(tm
     rt2 = await mgr.start_bot(bot2, policy=pol)
     assert rt1 is not None and rt2 is not None
 
+    from datetime import UTC, datetime
+    from alphalynx_engine.exchanges.types import MarginMode, PositionItem
+
     rt1.pnl_tracker.apply_fill(
         FillEvent("ft1", "fo1", build_bot_client_order_id(str(b1_id)), "ETH/USDT:USDT", OrderSide.BUY, Decimal("1400"), Decimal("0.5"), ZERO, "USDT", ZERO, 1000)
     )
     rt1._sync_ctx_positions()
     rt2.pnl_tracker.apply_fill(
-        FillEvent("ft2", "fo2", build_bot_client_order_id(str(b2_id)), "ETH/USDT:USDT", OrderSide.SELL, Decimal("1400"), Decimal("0.5"), ZERO, "USDT", ZERO, 1001)
+        FillEvent("ft2", "fo2", build_bot_client_order_id(str(b2_id)), "BTC/USDT:USDT", OrderSide.SELL, Decimal("45000"), Decimal("0.5"), ZERO, "USDT", ZERO, 1001)
     )
     rt2._sync_ctx_positions()
+    now_dt = datetime.now(UTC)
+    mock_adapter.fetch_positions.return_value = [
+        PositionItem(
+            symbol="ETH/USDT:USDT",
+            side="long",
+            contracts=Decimal("0.5"),
+            notional=Decimal("700"),
+            entry_price=Decimal("1400"),
+            mark_price=Decimal("1400"),
+            liquidation_price=None,
+            leverage=Decimal("3"),
+            margin_mode=MarginMode.ISOLATED,
+            unrealized_pnl=ZERO,
+            timestamp=now_dt,
+        ),
+        PositionItem(
+            symbol="BTC/USDT:USDT",
+            side="short",
+            contracts=Decimal("0.5"),
+            notional=Decimal("22500"),
+            entry_price=Decimal("45000"),
+            mark_price=Decimal("45000"),
+            liquidation_price=None,
+            leverage=Decimal("3"),
+            margin_mode=MarginMode.ISOLATED,
+            unrealized_pnl=ZERO,
+            timestamp=now_dt,
+        ),
+    ]
 
     reports = await mgr.reconcile_all_active_bots()
     assert len(reports) == 2
@@ -820,3 +851,273 @@ def test_causal_trend_filter_and_effective_gate() -> None:
         min_expected_edge_bps=5.0,
     )
     assert p >= 0.54 and sig >= 10.0 and edge >= 18.0
+
+
+def test_smart_timeframe_router_and_context_tf_isolation() -> None:
+    """验证智能 K 线周期自适应路由器与 CoreStrategyContext 按 (symbol, timeframe) 隔离存储。"""
+    from dataclasses import dataclass
+
+    from alphalynx_engine.core.events import BarEvent
+    from alphalynx_engine.core.strategy import CoreStrategyContext
+    from alphalynx_engine.core.timeframe import resolve_configured_timeframe, resolve_smart_timeframe
+    from alphalynx_shared.enums import AccountEnvironment, ExchangeId, MarketType
+
+    @dataclass
+    class _Bar:
+        open: float
+        high: float
+        low: float
+        close: float
+
+    calm_bars = [_Bar(100.0, 100.3, 99.7, 100.0 + (i % 2) * 0.1) for i in range(30)]
+    wild_bars = [_Bar(100.0, 104.0, 96.0, 100.0 + ((-1) ** i) * 2.8) for i in range(30)]
+
+    tf_grid_calm, _ = resolve_smart_timeframe("spot_grid", calm_bars, trading_mode="steady")
+    tf_grid_wild, _ = resolve_smart_timeframe("spot_grid", wild_bars, trading_mode="steady")
+    assert tf_grid_calm == "15m"
+    assert tf_grid_wild == "30m"
+
+    tf_ai_wild, _ = resolve_smart_timeframe("ai_autopilot_trader", wild_bars, trading_mode="steady")
+    assert tf_ai_wild == "4h"
+
+    trend_bars = [_Bar(100.0 + i * 0.7, 100.9 + i * 0.7, 99.9 + i * 0.7, 100.7 + i * 0.7) for i in range(30)]
+    tf_fast, _, is_smart = resolve_configured_timeframe(
+        "smart", "trend_ema", trend_bars, trading_mode="aggressive"
+    )
+    assert tf_fast == "15m" and is_smart is True
+    tf_fixed, _, is_smart_fixed = resolve_configured_timeframe("4h", "trend_ema", calm_bars)
+    assert tf_fixed == "4h" and is_smart_fixed is False
+
+    ctx = CoreStrategyContext(
+        tenant_id="t1",
+        user_id="u1",
+        bot_id="b1",
+        credential_id="c1",
+        exchange=ExchangeId.OKX,
+        environment=AccountEnvironment.DEMO,
+        market_type=MarketType.LINEAR_PERP,
+        symbols=["BTC/USDT:USDT"],
+        strategy_key="ai_autopilot_trader",
+        allocated_capital=Decimal("500"),
+    )
+    ctx.ingest_bar(
+        BarEvent(
+            exchange="okx",
+            symbol="BTC/USDT:USDT",
+            timeframe="15m",
+            open_time_ms=1000,
+            open=Decimal("100"),
+            high=Decimal("102"),
+            low=Decimal("99"),
+            close=Decimal("101"),
+            volume=Decimal("10"),
+        )
+    )
+    ctx.ingest_bar(
+        BarEvent(
+            exchange="okx",
+            symbol="BTC/USDT:USDT",
+            timeframe="1h",
+            open_time_ms=2000,
+            open=Decimal("110"),
+            high=Decimal("112"),
+            low=Decimal("109"),
+            close=Decimal("111"),
+            volume=Decimal("20"),
+        )
+    )
+    assert ctx.get_active_timeframe("BTC/USDT:USDT") == "1h"
+    assert len(ctx.get_klines("BTC/USDT:USDT", timeframe="15m")) == 1
+    assert ctx.get_klines("BTC/USDT:USDT", timeframe="15m")[0].close == Decimal("101")
+    assert len(ctx.get_klines("BTC/USDT:USDT", timeframe="1h")) == 1
+    assert ctx.get_klines("BTC/USDT:USDT")[0].close == Decimal("111")
+
+
+async def test_bot_worker_uniqueness_and_sibling_cid_isolation(tmp_path: Path) -> None:
+    """验证同账户同币种双活跃机器人碰撞拦截、停止后释放归属、以及严禁误吞兄弟机器人成交。"""
+    import pytest
+    from datetime import UTC, datetime
+    from sqlalchemy import select
+    from alphalynx_engine.exchanges.types import TradeFill
+    from alphalynx_engine.risk.models import RiskPolicy
+    from alphalynx_engine.ssot import build_bot_client_order_id
+    from alphalynx_shared.db.base import Base, create_async_db_engine, create_session_factory
+    from alphalynx_shared.db.models import (
+        Bot,
+        BotFill,
+        ExchangeCredential,
+        Tenant,
+        TradingModeProfile,
+        User,
+    )
+
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'bot_isolation.db'}"
+    engine = create_async_db_engine(db_url)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    sf = create_session_factory(engine)
+
+    t_id = uuid.uuid4()
+    u_id = uuid.uuid4()
+    cred_id = uuid.uuid4()
+    prof_id = uuid.uuid4()
+    acc_id = uuid.uuid4()
+    bot1_id = uuid.uuid4()
+    bot2_id = uuid.uuid4()
+
+    async with sf() as s, s.begin():
+        s.add(Tenant(id=t_id, name="IsoT", slug=f"iso-{uuid.uuid4().hex[:6]}"))
+        s.add(
+            User(
+                id=u_id,
+                tenant_id=t_id,
+                email=f"iso-{uuid.uuid4().hex[:6]}@example.com",
+                display_name="Iso",
+                password_hash="x",  # noqa: S106
+            )
+        )
+        s.add(
+            ExchangeCredential(
+                id=cred_id,
+                tenant_id=t_id,
+                user_id=u_id,
+                exchange="okx",
+                environment="demo",
+                label="OKX Iso",
+                masked_api_key="okx****iso",
+                key_fingerprint=f"fp-iso-{uuid.uuid4().hex[:6]}",
+                encrypted_envelope={},
+            )
+        )
+        s.add(
+            TradingModeProfile(
+                id=prof_id,
+                tenant_id=t_id,
+                user_id=u_id,
+                name="SteadyIso",
+                mode="steady",
+                max_leverage=Decimal("3"),
+                risk_per_trade_pct=Decimal("1.5"),
+                daily_loss_limit_pct=Decimal("3"),
+                max_drawdown_limit_pct=Decimal("12"),
+                allowed_strategies=["unit_dummy_bot"],
+                is_circuit_breaker_enabled=True,
+                is_default=True,
+            )
+        )
+        bot1 = Bot(
+            id=bot1_id,
+            tenant_id=t_id,
+            user_id=u_id,
+            credential_id=cred_id,
+            profile_id=prof_id,
+            exchange_account_id=acc_id,
+            name="Iso-1",
+            exchange="okx",
+            environment="demo",
+            market_type="spot",
+            symbol="SOL/USDT",
+            symbols_json=["SOL/USDT"],
+            strategy_code="unit_dummy_bot",
+            trading_mode="steady",
+            status=BotStatus.DRAFT.value,
+            allocated_equity_usdt=Decimal("200"),
+            current_equity_usdt=Decimal("200"),
+            peak_equity_usdt=Decimal("200"),
+        )
+        bot2 = Bot(
+            id=bot2_id,
+            tenant_id=t_id,
+            user_id=u_id,
+            credential_id=cred_id,
+            profile_id=prof_id,
+            exchange_account_id=acc_id,
+            name="Iso-2",
+            exchange="okx",
+            environment="demo",
+            market_type="spot",
+            symbol="SOL/USDT",
+            symbols_json=["SOL/USDT"],
+            strategy_code="unit_dummy_bot",
+            trading_mode="steady",
+            status=BotStatus.DRAFT.value,
+            allocated_equity_usdt=Decimal("200"),
+            current_equity_usdt=Decimal("200"),
+            peak_equity_usdt=Decimal("200"),
+        )
+        s.add_all([bot1, bot2])
+
+    reg = StrategyRegistry()
+    reg.register(_DummyBotStrategy)
+    redis = _FakeRedis()
+    norm = EventNormalizer(
+        bus=RedisEventBus(redis),  # type: ignore[arg-type]
+        seq_tracker=ChannelSequenceTracker(),
+        snapshot_store=AccountStateSnapshotStore(redis),  # type: ignore[arg-type]
+    )
+    sibling_cid = build_bot_client_order_id(str(bot2_id))
+    own_cid = build_bot_client_order_id(str(bot1_id))
+    mock_adapter = AsyncMock()
+    mock_adapter.fetch_open_orders.return_value = []
+    mock_adapter.fetch_positions.return_value = []
+    mock_adapter.fetch_account_bills.return_value = []
+    mock_adapter.fetch_my_trades.return_value = [
+        TradeFill(
+            trade_id="sibling-tid-1",
+            order_id="ex-sib-1",
+            symbol="SOL/USDT",
+            side=OrderSide.BUY,
+            price=Decimal("150"),
+            amount=Decimal("0.2"),
+            cost=Decimal("30"),
+            fee=Decimal("0"),
+            fee_currency="USDT",
+            taker_or_maker="taker",
+            timestamp=datetime.now(UTC),
+            raw={"clientOrderId": sibling_cid},
+        ),
+        TradeFill(
+            trade_id="own-tid-1",
+            order_id="ex-own-1",
+            symbol="SOL/USDT",
+            side=OrderSide.BUY,
+            price=Decimal("150"),
+            amount=Decimal("0.2"),
+            cost=Decimal("30"),
+            fee=Decimal("0"),
+            fee_currency="USDT",
+            taker_or_maker="taker",
+            timestamp=datetime.now(UTC),
+            raw={"clientOrderId": own_cid},
+        ),
+    ]
+
+    mgr = BotWorkerManager(
+        worker_id="w-iso",
+        redis_client=redis,  # type: ignore[arg-type]
+        session_factory=sf,
+        registry=reg,
+        normalizer=norm,
+        adapter_override=mock_adapter,
+    )
+    async with sf() as s:
+        b1 = await s.get(Bot, bot1_id)
+        b2 = await s.get(Bot, bot2_id)
+        assert b1 is not None and b2 is not None
+
+        rt1 = await mgr.start_bot(b1, policy=RiskPolicy.from_mode(TradingMode.STEADY))
+        assert mgr.owns_active_symbol(rt1, "SOL/USDT") is True
+
+        # 仅自身 ALX CID 成交归因到 bot1，兄弟机器人 ALX CID 绝不被误认
+        fills_b1 = (await s.scalars(select(BotFill).where(BotFill.bot_id == bot1_id))).all()
+        assert [f.exchange_trade_id for f in fills_b1] == ["own-tid-1"]
+
+        # 同账户同交易对禁止同时启动第二台非影子机器人
+        with pytest.raises(RuntimeError, match="冲突"):
+            await mgr.start_bot(b2, policy=RiskPolicy.from_mode(TradingMode.STEADY))
+
+        # 停止 bot1 释放交易对归属后，bot2 方可接管启动
+        await mgr.stop_bot(str(bot1_id))
+        rt2 = await mgr.start_bot(b2, policy=RiskPolicy.from_mode(TradingMode.STEADY))
+        assert mgr.owns_active_symbol(rt2, "SOL/USDT") is True
+    await engine.dispose()

@@ -121,6 +121,7 @@ export default function BotDetailPage(): ReactElement {
   const [editTakeProfitPct, setEditTakeProfitPct] = useState("10");
   const [editAllocatedUsdt, setEditAllocatedUsdt] = useState("500");
   const [editMaxDailyTrades, setEditMaxDailyTrades] = useState("20");
+  const [editTimeframe, setEditTimeframe] = useState("smart");
   const [hotUpdating, setHotUpdating] = useState(false);
 
   const [emergencyOpen, setEmergencyOpen] = useState(false);
@@ -223,16 +224,22 @@ export default function BotDetailPage(): ReactElement {
 
   const botSymbol = liveBot?.symbol ?? "BTC/USDT:USDT";
   const botExchange = liveBot?.exchange ?? "okx";
+  const configuredTimeframe = asStr(liveBot?.strategy_params?.timeframe, "smart").toLowerCase();
+  const chartTimeframe = ["1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "12h", "1d"].includes(
+    configuredTimeframe
+  )
+    ? configuredTimeframe
+    : "15m";
   const sanitizedBotSym = useMemo(() => botSymbol.replace(/[/:]/g, "-"), [botSymbol]);
   const liveTickerStream = useConsoleChannel<{ last?: number }>(
-    `public:ticker.okx.${sanitizedBotSym}`
+    `public:ticker.${botExchange}.${sanitizedBotSym}`
   );
   const liveTradesStream = useConsoleChannel<{
     trades?: Array<{ id?: string; price: number; size?: number; amount?: number; side: "buy" | "sell"; timeLabel?: string }>;
-  }>(`public:trades.okx.${sanitizedBotSym}`);
+  }>(`public:trades.${botExchange}.${sanitizedBotSym}`);
   const liveKlineStream = useConsoleChannel<{
     bars?: Array<{ open_time_ms?: number; open?: number; high?: number; low?: number; close?: number }>;
-  }>(`public:kline.okx.${sanitizedBotSym}.15m`);
+  }>(`public:kline.${botExchange}.${sanitizedBotSym}.${chartTimeframe}`);
 
   useEffect(() => {
     const incoming = liveTradesStream.data?.trades;
@@ -289,7 +296,7 @@ export default function BotDetailPage(): ReactElement {
   useEffect(() => {
     let cancelled = false;
     void Promise.allSettled([
-      apiClient.getMarketKlines(botExchange, botSymbol, "15m", 48),
+      apiClient.getMarketKlines(botExchange, botSymbol, chartTimeframe, 48),
       apiClient.getMarketTrades(botExchange, botSymbol, 12),
     ]).then(([kRes, tRes]) => {
       if (cancelled) {
@@ -318,7 +325,7 @@ export default function BotDetailPage(): ReactElement {
     return () => {
       cancelled = true;
     };
-  }, [apiClient, botExchange, botSymbol]);
+  }, [apiClient, botExchange, botSymbol, chartTimeframe]);
 
   const statusNow = asStr(botStreamPayload?.status, liveBot?.status ?? "paused");
   const allocatedUsdt = Number(liveBot?.allocated_equity_usdt ?? 500);
@@ -390,6 +397,7 @@ export default function BotDetailPage(): ReactElement {
     setEditTakeProfitPct(asStr(sp.take_profit_pct, "10"));
     setAtrMult(asStr(sp.atr_multiplier ?? sp.atr_stop_mult, "2.2"));
     setEditMaxDailyTrades(asStr(sp.max_daily_trades, "20"));
+    setEditTimeframe(asStr(sp.timeframe, "smart"));
     if (eq) setEditAllocatedUsdt(eq);
   }
 
@@ -759,6 +767,11 @@ export default function BotDetailPage(): ReactElement {
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="font-bold">{botSymbol} 真实行情与防线预演</span>
             <div className="flex flex-wrap gap-1.5">
+              <Badge variant="info">
+                {configuredTimeframe === "smart" || configuredTimeframe === "auto"
+                  ? `🧠 智能自适应 (${chartTimeframe} 实时图)`
+                  : `K线周期 ${chartTimeframe}`}
+              </Badge>
               {tpPrice ? <Badge variant="profit">预估止盈线 {tpPrice.toFixed(2)}</Badge> : null}
               {slPrice ? <Badge variant="warning">自动止损线 {slPrice.toFixed(2)}</Badge> : null}
             </div>
@@ -945,6 +958,24 @@ export default function BotDetailPage(): ReactElement {
                   className="lynx-mono-num min-h-[38px] w-full rounded-lg border border-[var(--lynx-glass-border)] bg-[var(--lynx-surface)] px-2 text-[var(--lynx-text)]"
                 />
               </label>
+              <label className="col-span-2 space-y-1">
+                <span className="text-[11px] text-[var(--lynx-text-muted)]">K 线分析周期</span>
+                <select
+                  value={editTimeframe}
+                  onChange={(e) => {
+                    setEditTimeframe(e.target.value);
+                  }}
+                  className="min-h-[38px] w-full rounded-lg border border-[var(--lynx-glass-border)] bg-[var(--lynx-surface)] px-2 text-[var(--lynx-text)]"
+                >
+                  <option value="smart">🧠 智能自适应周期 (Smart · 推荐)</option>
+                  <option value="5m">5m (短线)</option>
+                  <option value="15m">15m (日内)</option>
+                  <option value="30m">30m (平滑)</option>
+                  <option value="1h">1h (趋势)</option>
+                  <option value="4h">4h (波段)</option>
+                  <option value="1d">1d (大周期)</option>
+                </select>
+              </label>
             </div>
           </div>
 
@@ -970,6 +1001,7 @@ export default function BotDetailPage(): ReactElement {
                   take_profit_pct: Number(editTakeProfitPct) || 10,
                   atr_multiplier: Number(atrMult) || 2.2,
                   max_daily_trades: Number(editMaxDailyTrades) || 20,
+                  timeframe: editTimeframe || "smart",
                 };
                 if (accessToken) {
                   void apiClient

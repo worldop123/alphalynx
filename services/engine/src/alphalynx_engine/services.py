@@ -25,6 +25,7 @@ from redis.asyncio import Redis
 from sqlalchemy import select
 
 from alphalynx_engine.core.runner import BotWorkerManager
+from alphalynx_engine.core.timeframe import resolve_configured_timeframe
 from alphalynx_engine.exchanges.credentials import EngineAccountDecryptor
 from alphalynx_engine.market_data.storage import MarketDataStore
 from alphalynx_engine.market_data.ws_collector import CcxtProMarketCollector
@@ -186,7 +187,7 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                 loop_tick = 0
                 trainer_task: asyncio.Task[Any] | None = None
                 last_train_ts = 0.0
-                last_closed_bar_ms_by_bot_sym: dict[tuple[str, str], int] = {}
+                last_closed_bar_ms_by_bot_sym: dict[tuple[str, str, str], int] = {}
 
                 async def _run_trainer_job() -> None:
                     try:
@@ -294,7 +295,7 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                                         ),
                                         http_client=aux_http,
                                     )
-                                tf = str((runtime.bot.strategy_params or {}).get("timeframe") or "1h")
+                                raw_tf = (runtime.bot.strategy_params or {}).get("timeframe")
                                 raw_env = str(runtime.bot.environment or "live").strip().lower()
                                 kline_env = raw_env if raw_env in {"demo", "testnet"} else "live"
                                 bot_syms = list(
@@ -302,7 +303,36 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                                     or ([runtime.bot.symbol] if runtime.bot.symbol else ["BTC/USDT:USDT"])
                                 )[:4]
                                 bid_str = str(runtime.bot.id)
+                                bars_1h: list[Any] | None = None
+                                tf_norm = str(raw_tf or "smart").strip().lower()
+                                if tf_norm in {"", "smart", "auto"} and bot_syms:
+                                    ck_1h = (runtime.bot.exchange, kline_env, bot_syms[0], "1h")
+                                    if ck_1h not in kline_cache:
+                                        kline_cache[ck_1h] = await fetch_live_klines(
+                                            exchange=runtime.bot.exchange,
+                                            symbol=bot_syms[0],
+                                            timeframe="1h",
+                                            limit=80,
+                                            env=kline_env,
+                                            http_client=aux_http,
+                                        )
+                                    bars_1h = kline_cache[ck_1h]
+                                tf, tf_reason, tf_is_smart = resolve_configured_timeframe(
+                                    raw_tf,
+                                    runtime.bot.strategy_code,
+                                    bars_1h=bars_1h,
+                                    trading_mode=str(runtime.bot.trading_mode or "steady"),
+                                )
+                                runtime.ctx.set_auxiliary_data("smart_timeframe", tf)
+                                runtime.ctx.set_auxiliary_data("smart_timeframe_reason", tf_reason)
+                                runtime.ctx.set_auxiliary_data("smart_timeframe_auto", tf_is_smart)
+                                runtime.ctx.set_auxiliary_data(
+                                    "configured_timeframe",
+                                    tf_norm if tf_norm else "smart",
+                                )
                                 for sym in bot_syms:
+                                    if not manager.owns_active_symbol(runtime, sym):
+                                        continue
                                     ck = (runtime.bot.exchange, kline_env, sym, tf)
                                     if ck not in kline_cache:
                                         kline_cache[ck] = await fetch_live_klines(
@@ -316,7 +346,7 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                                     bars = kline_cache[ck]
                                     if bars:
                                         closed_bars = bars[:-1] if len(bars) >= 2 else bars
-                                        if len(runtime.ctx.get_klines(sym, limit=25)) < 25:
+                                        if len(runtime.ctx.get_klines(sym, limit=65, timeframe=tf)) < 65:
                                             for kb in closed_bars[:-1]:
                                                 runtime.ctx.ingest_bar(
                                                     BarEvent(
@@ -338,8 +368,8 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                                         live_ts_ms = int(live_kb.timestamp.timestamp() * 1000)
                                         try:
                                             # 仅当真正有新的已闭合 K 线产生时才触发 on_bar，彻底消除盘中 30s 噪音重复喂数与频繁搓澡刷手续费
-                                            if last_closed_bar_ms_by_bot_sym.get((bid_str, sym)) != closed_ts_ms:
-                                                last_closed_bar_ms_by_bot_sym[(bid_str, sym)] = closed_ts_ms
+                                            if last_closed_bar_ms_by_bot_sym.get((bid_str, sym, tf)) != closed_ts_ms:
+                                                last_closed_bar_ms_by_bot_sym[(bid_str, sym, tf)] = closed_ts_ms
                                                 await runtime.dispatch_event(
                                                     BarEvent(
                                                         exchange=runtime.bot.exchange,

@@ -161,5 +161,67 @@ async def test_trading_modes_bots_and_backtests_routes(tmp_path: Path) -> None:
         fetched = client.get(f"/api/v1/backtests/{job_id}", headers=headers)
         assert fetched.status_code == 200
         assert fetched.json()["data"]["is_simulated"] is True
+
+        # 5. 验证同账户同交易对活跃机器人隔离 + 自动去重命名 + AI 全自动选币错开 + 智能周期默认
+        bot_dup_a = client.post(
+            "/api/v1/bots",
+            headers=headers,
+            json={
+                "name": "ETH 隔离测试",
+                "credential_id": str(cred_id),
+                "profile_id": profile_id,
+                "exchange": "okx",
+                "environment": "demo",
+                "market_type": "linear_perp",
+                "symbol": "ETH/USDT:USDT",
+                "strategy_code": "trend_ema",
+                "allocated_equity_usdt": "500",
+                "strategy_params": {"timeframe": "smart"},
+            },
+        )
+        assert bot_dup_a.status_code == 201
+        bot_a_id = bot_dup_a.json()["data"]["id"]
+        assert bot_dup_a.json()["data"]["name"] == "ETH 隔离测试"
+        assert client.post(f"/api/v1/bots/{bot_a_id}/start", headers=headers).status_code == 200
+
+        bot_dup_b = client.post(
+            "/api/v1/bots",
+            headers=headers,
+            json={
+                "name": "ETH 隔离测试",
+                "credential_id": str(cred_id),
+                "profile_id": profile_id,
+                "exchange": "okx",
+                "environment": "demo",
+                "market_type": "linear_perp",
+                "symbol": "ETH/USDT:USDT",
+                "strategy_code": "trend_ema",
+                "allocated_equity_usdt": "500",
+            },
+        )
+        assert bot_dup_b.status_code == 201
+        bot_b_id = bot_dup_b.json()["data"]["id"]
+        # 名称自动去重防重名
+        assert bot_dup_b.json()["data"]["name"] == "ETH 隔离测试 #2"
+        # 同账户已有活跃机器人占用 ETH/USDT:USDT 时禁止再启动第二台同币对机器人
+        collide_start = client.post(f"/api/v1/bots/{bot_b_id}/start", headers=headers)
+        assert collide_start.status_code == 409
+
+        # AI 全自动创建自动避开已占用的 ETH/USDT:USDT，且默认启用 smart 智能周期
+        autopilot = client.post(
+            "/api/v1/bots/autopilot",
+            headers=headers,
+            json={
+                "credential_id": str(cred_id),
+                "market_type": "linear_perp",
+                "trading_mode": "steady",
+                "allocated_equity_usdt": "200",
+                "auto_start": True,
+            },
+        )
+        assert autopilot.status_code == 200
+        auto_data = autopilot.json()["data"]
+        assert auto_data["strategy_params"]["timeframe"] == "smart"
+        assert "ETH/USDT:USDT" not in auto_data["symbols"]
     finally:
         await engine.dispose()

@@ -36,6 +36,7 @@ from alphalynx_shared.enums import (
 )
 from alphalynx_shared.exceptions import (
     AlphaLynxError,
+    ConflictError,
     ErrorCode,
     NotFoundError,
     ValidationError,
@@ -80,6 +81,156 @@ def _merge_registry_strategies(current: list[str] | None, allowed: list[str]) ->
     if not missing and cur:
         return None
     return sorted(set(cur) | set(allowed))
+
+
+_VALID_TIMEFRAMES = frozenset(
+    {"smart", "auto", "1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "12h", "1d"}
+)
+_ACTIVE_BOT_STATUSES = frozenset({BotStatus.RUNNING.value, BotStatus.PAPER.value})
+_AUTOPILOT_POOL_SPOT = [
+    "BTC/USDT",
+    "ETH/USDT",
+    "SOL/USDT",
+    "BNB/USDT",
+    "XRP/USDT",
+    "DOGE/USDT",
+    "AVAX/USDT",
+    "LINK/USDT",
+]
+_AUTOPILOT_POOL_DERIV = [
+    "BTC/USDT:USDT",
+    "ETH/USDT:USDT",
+    "SOL/USDT:USDT",
+    "BNB/USDT:USDT",
+    "XRP/USDT:USDT",
+    "DOGE/USDT:USDT",
+    "AVAX/USDT:USDT",
+    "LINK/USDT:USDT",
+]
+
+
+def _normalize_symbol_key(symbol: str) -> str:
+    """将 BTC/USDT:USDT、BTC-USDT-SWAP、BTCUSDT 归一化为可比较标的键。"""
+    s = (symbol or "").strip().upper()
+    if "/" in s:
+        base, rest = s.split("/", 1)
+        quote = rest.split(":", 1)[0]
+        return f"{base}{quote}".replace("-", "").replace("_", "")
+    cleaned = s.replace("-", "").replace("_", "")
+    for suffix in ("SWAP", "PERP"):
+        if cleaned.endswith(suffix):
+            cleaned = cleaned[: -len(suffix)]
+    return cleaned
+
+
+def _validate_timeframe_param(strategy_params: dict[str, Any] | None) -> None:
+    """校验可选 K 线周期参数（支持 smart/auto 智能自适应周期及标准 1m-1d 周期）。"""
+    if not isinstance(strategy_params, dict):
+        return
+    raw_tf = strategy_params.get("timeframe")
+    if raw_tf is None or str(raw_tf).strip() == "":
+        return
+    tf = str(raw_tf).strip().lower()
+    if tf not in _VALID_TIMEFRAMES:
+        raise ValidationError(
+            f"不支持的 K 线周期 {raw_tf!r}，可选值：{', '.join(sorted(_VALID_TIMEFRAMES))}"
+        )
+
+
+async def _ensure_unique_bot_name(
+    session: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    desired_name: str,
+    exclude_bot_id: uuid.UUID | None = None,
+) -> str:
+    """确保同一用户的机器人名称互不重复，自动追加序号后缀。"""
+    base = (desired_name or "AlphaLynx Bot").strip()[:112] or "AlphaLynx Bot"
+    rows = (
+        await session.scalars(select(Bot.id, Bot.name).where(Bot.user_id == user_id))
+    ).all()
+    stmt = select(Bot).where(Bot.user_id == user_id)
+    if exclude_bot_id is not None:
+        stmt = stmt.where(Bot.id != exclude_bot_id)
+    existing_names = {(b.name or "").strip().lower() for b in (await session.scalars(stmt)).all()}
+    _ = rows
+    if base.lower() not in existing_names:
+        return base
+    for idx in range(2, 200):
+        candidate = f"{base[:110]} #{idx}"
+        if candidate.lower() not in existing_names:
+            return candidate
+    return f"{base[:104]}-{uuid.uuid4().hex[:6]}"
+
+
+async def _collect_active_account_symbols(
+    session: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    credential_id: uuid.UUID | None,
+    exchange_account_id: uuid.UUID | None,
+    exchange: str,
+    environment: str,
+    exclude_bot_id: uuid.UUID | None = None,
+) -> dict[str, Bot]:
+    """收集同一交易所账户下已处于运行/模拟运行中的全部占坑交易对映射。"""
+    if str(environment or "").strip().lower() == AccountEnvironment.SHADOW.value:
+        return {}
+    stmt = select(Bot).where(
+        Bot.user_id == user_id,
+        Bot.exchange == exchange,
+        Bot.environment == environment,
+        Bot.status.in_(list(_ACTIVE_BOT_STATUSES)),
+    )
+    if exclude_bot_id is not None:
+        stmt = stmt.where(Bot.id != exclude_bot_id)
+    rows = (await session.scalars(stmt)).all()
+    taken: dict[str, Bot] = {}
+    for other in rows:
+        same_scope = False
+        if exchange_account_id is not None and other.exchange_account_id is not None:
+            same_scope = other.exchange_account_id == exchange_account_id
+        elif credential_id is not None:
+            same_scope = other.credential_id == credential_id
+        if not same_scope:
+            continue
+        other_syms = list(other.symbols_json or ([other.symbol] if other.symbol else []))
+        for sym in other_syms:
+            key = _normalize_symbol_key(sym)
+            if key and key not in taken:
+                taken[key] = other
+    return taken
+
+
+async def _assert_no_active_symbol_collision(
+    session: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    credential_id: uuid.UUID | None,
+    exchange_account_id: uuid.UUID | None,
+    exchange: str,
+    environment: str,
+    symbols: list[str],
+    exclude_bot_id: uuid.UUID | None = None,
+) -> None:
+    """阻断同交易所真实/模拟账户下两台活跃机器人同时操作相同交易对。"""
+    taken = await _collect_active_account_symbols(
+        session,
+        user_id=user_id,
+        credential_id=credential_id,
+        exchange_account_id=exchange_account_id,
+        exchange=exchange,
+        environment=environment,
+        exclude_bot_id=exclude_bot_id,
+    )
+    for sym in symbols:
+        key = _normalize_symbol_key(sym)
+        if key in taken:
+            other = taken[key]
+            raise ConflictError(
+                f"同一交易所账户下已有活跃机器人「{other.name}」独占交易对 {sym}，"
+                "请先停止该机器人或更换其他未占用币对后再启动"
+            )
 
 
 async def ensure_trading_modes_seeded(session: AsyncSession) -> list[TradingModeConfig]:
@@ -534,6 +685,7 @@ async def create_bot(
 
     registry = _get_engine_registry()
     registry_keys = {s["key"] for s in registry.list_strategies()}
+    _validate_timeframe_param(body.strategy_params)
     if strategy_code in registry_keys:
         strategy_cls = registry.get_strategy_class(strategy_code)
         mode_enum = TradingMode(profile.mode)
@@ -591,13 +743,16 @@ async def create_bot(
         strategy_code=strategy_code,
     )
 
+    unique_name = await _ensure_unique_bot_name(
+        session, user_id=ctx.user_id, desired_name=body.name
+    )
     bot = Bot(
         tenant_id=ctx.tenant_id,
         user_id=ctx.user_id,
         credential_id=cred.id,
         exchange_account_id=linked_acc.id if linked_acc is not None else None,
         profile_id=profile.id,
-        name=body.name.strip(),
+        name=unique_name,
         exchange=body.exchange.value,
         environment=body.environment.value,
         market_type=body.market_type.value,
@@ -832,13 +987,18 @@ async def quick_shadow_demo_bot(
         await session.flush()
 
     alloc = max(Decimal("20"), min(Decimal("10000"), to_decimal(body.allocated_equity_usdt)))
+    shadow_name = await _ensure_unique_bot_name(
+        session,
+        user_id=ctx.user_id,
+        desired_name=f"影子盘体验 · {body.symbol.replace(':USDT', '')}",
+    )
     bot = Bot(
         tenant_id=ctx.tenant_id,
         user_id=ctx.user_id,
         credential_id=cred.id,
-        exchange_account_id=linked_acc.id if linked_acc is not None else None,
+        exchange_account_id=None,
         profile_id=profile.id,
-        name=f"影子盘体验 · {body.symbol.replace(':USDT', '')}",
+        name=shadow_name,
         exchange=ExchangeId.OKX.value,
         environment=AccountEnvironment.SHADOW.value,
         market_type=body.market_type.value,
@@ -988,11 +1148,33 @@ async def launch_autopilot_bot(
         await session.flush()
 
     alloc = max(Decimal("50"), to_decimal(body.allocated_equity_usdt))
-    primary_symbol = "BTC/USDT" if body.market_type == MarketType.SPOT else "BTC/USDT:USDT"
-    top_symbols = (
-        ["BTC/USDT", "ETH/USDT", "SOL/USDT"]
+    pool = (
+        list(_AUTOPILOT_POOL_SPOT)
         if body.market_type == MarketType.SPOT
-        else ["BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT"]
+        else list(_AUTOPILOT_POOL_DERIV)
+    )
+    taken_map = await _collect_active_account_symbols(
+        session,
+        user_id=ctx.user_id,
+        credential_id=cred.id,
+        exchange_account_id=linked_acc.id if linked_acc is not None else None,
+        exchange=eff_exchange,
+        environment=eff_env,
+    )
+    unclaimed = [s for s in pool if _normalize_symbol_key(s) not in taken_map]
+    if not unclaimed:
+        if body.auto_start:
+            raise ConflictError(
+                "当前交易所账户的 AI 托管主流币对池均已被活跃机器人占用，请先停用冲突机器人或单独指定其他冷门币对"
+            )
+        top_symbols = pool[:3]
+    else:
+        top_symbols = unclaimed[:3]
+    primary_symbol = top_symbols[0]
+    unique_autopilot_name = await _ensure_unique_bot_name(
+        session,
+        user_id=ctx.user_id,
+        desired_name=f"灵犀 AI 全自动托管 ({eff_exchange.upper()}/{eff_env})",
     )
     bot = Bot(
         tenant_id=ctx.tenant_id,
@@ -1000,7 +1182,7 @@ async def launch_autopilot_bot(
         credential_id=cred.id,
         exchange_account_id=linked_acc.id if linked_acc is not None else None,
         profile_id=profile.id,
-        name=f"灵犀 AI 全自动托管 ({eff_exchange.upper()}/{eff_env})",
+        name=unique_autopilot_name,
         exchange=eff_exchange,
         environment=eff_env,
         market_type=body.market_type.value,
@@ -1009,6 +1191,7 @@ async def launch_autopilot_bot(
         trading_mode=profile.mode,
         status=BotStatus.RUNNING.value if body.auto_start else BotStatus.DRAFT.value,
         strategy_params={
+            "timeframe": "smart",
             "auto_rotate_universe": True,
             "online_learning": True,
             "news_turbulence_guard": True,
@@ -1053,6 +1236,17 @@ async def start_bot(
         raise NotFoundError("机器人不存在")
     if bot.status == BotStatus.CIRCUIT_BROKEN.value:
         raise ValidationError("机器人已触发风控熔断，需重置风控后方可重新启动")
+    bot_syms = list(bot.symbols_json or ([bot.symbol] if bot.symbol else []))
+    await _assert_no_active_symbol_collision(
+        session,
+        user_id=ctx.user_id,
+        credential_id=bot.credential_id,
+        exchange_account_id=bot.exchange_account_id,
+        exchange=bot.exchange,
+        environment=bot.environment,
+        symbols=bot_syms,
+        exclude_bot_id=bot.id,
+    )
     bot.status = BotStatus.RUNNING.value
     kv = getattr(request.app.state, "redis", None)
     if kv is not None and hasattr(kv, "xadd"):
@@ -1277,7 +1471,12 @@ async def update_bot(
     next_order_effects: list[str] = []
 
     if body.name is not None:
-        bot.name = body.name.strip()
+        bot.name = await _ensure_unique_bot_name(
+            session,
+            user_id=ctx.user_id,
+            desired_name=body.name,
+            exclude_bot_id=bot.id,
+        )
     if body.tags is not None:
         bot.tags_json = list(dict.fromkeys([t.strip() for t in body.tags if t.strip()]))
         immediate_effects.append("分组标签（立即生效）")
@@ -1290,6 +1489,7 @@ async def update_bot(
             f"通知模式切换为 {'智能汇总' if body.notification_mode == 'smart_summary' else '全量实时'}（立即生效）"
         )
     if body.strategy_params is not None:
+        _validate_timeframe_param(body.strategy_params)
         old_params = dict(bot.strategy_params or {})
         merged = {**old_params, **body.strategy_params}
         for k, v in body.strategy_params.items():
@@ -1320,6 +1520,17 @@ async def update_bot(
             f"智能收割与动态仓位（{mode_lbl}，{'开启' if normalized_dyn.get('enabled', True) else '关闭'}，立即生效）"
         )
     if body.symbols is not None:
+        if bot.status in _ACTIVE_BOT_STATUSES:
+            await _assert_no_active_symbol_collision(
+                session,
+                user_id=ctx.user_id,
+                credential_id=bot.credential_id,
+                exchange_account_id=bot.exchange_account_id,
+                exchange=bot.exchange,
+                environment=bot.environment,
+                symbols=body.symbols,
+                exclude_bot_id=bot.id,
+            )
         bot.symbols_json = body.symbols
         if body.symbols:
             bot.symbol = body.symbols[0]
@@ -1364,17 +1575,34 @@ async def clone_bot(
     )
     new_sym = (body.symbol or src.symbol).strip()
     new_env = body.environment.value if body.environment is not None else src.environment
+    clone_symbols = [new_sym] if body.symbol else list(src.symbols_json or [new_sym])
+    if body.start_immediately:
+        await _assert_no_active_symbol_collision(
+            session,
+            user_id=ctx.user_id,
+            credential_id=src.credential_id,
+            exchange_account_id=src.exchange_account_id,
+            exchange=src.exchange,
+            environment=new_env,
+            symbols=clone_symbols,
+        )
+    clone_name = await _ensure_unique_bot_name(
+        session,
+        user_id=ctx.user_id,
+        desired_name=(body.name or f"{src.name} (副本)"),
+    )
     cloned = Bot(
         tenant_id=ctx.tenant_id,
         user_id=ctx.user_id,
         credential_id=src.credential_id,
+        exchange_account_id=src.exchange_account_id,
         profile_id=src.profile_id,
-        name=(body.name or f"{src.name} (副本)").strip()[:120],
+        name=clone_name,
         exchange=src.exchange,
         environment=new_env,
         market_type=src.market_type,
         symbol=new_sym,
-        symbols_json=[new_sym] if body.symbol else list(src.symbols_json or [new_sym]),
+        symbols_json=clone_symbols,
         strategy_code=src.strategy_code,
         trading_mode=src.trading_mode,
         status=BotStatus.RUNNING.value if body.start_immediately else BotStatus.DRAFT.value,

@@ -136,9 +136,14 @@ class CoreStrategyContext:
         self._orderbooks: dict[str, OrderBookEvent] = {}
         self._funding: dict[str, FundingEvent] = {}
         self._klines: dict[str, list[BarEvent]] = {}
+        self._klines_by_tf: dict[tuple[str, str], list[BarEvent]] = {}
+        self._active_tf_by_symbol: dict[str, str] = {}
         self._last_ind_bar_ms: dict[str, int] = {}
+        self._last_ind_bar_ms_by_tf: dict[tuple[str, str], int] = {}
         self._indicator_engines: dict[str, IncrementalIndicatorEngine] = {}
+        self._indicator_engines_by_tf: dict[tuple[str, str], IncrementalIndicatorEngine] = {}
         self._latest_indicators: dict[str, dict[str, Any]] = {}
+        self._latest_indicators_by_tf: dict[tuple[str, str], dict[str, Any]] = {}
         self._submitted_intents: list[OrderIntent] = []
         self._aux_state: dict[str, Any] = {}
 
@@ -146,9 +151,12 @@ class CoreStrategyContext:
     # 运行时内部喂数接口（由 BotRunner / 回测引擎驱动）
     # ------------------------------------------------------------------
     def ingest_bar(self, bar: BarEvent) -> dict[str, Any]:
-        """更新 K 线缓存并 O(1) 增量刷新对应交易对全套技术指标（同一 open_time_ms 原地刷新不重复追加）。"""
-        history = self._klines.setdefault(bar.symbol, [])
-        last_ind_ts = self._last_ind_bar_ms.get(bar.symbol, -1)
+        """更新 K 线缓存并 O(1) 增量刷新对应交易对+周期全套技术指标（按 timeframe 严格隔离不混线）。"""
+        tf_key = (bar.symbol, str(bar.timeframe or "1h").strip().lower())
+        self._active_tf_by_symbol[bar.symbol] = tf_key[1]
+        history = self._klines_by_tf.setdefault(tf_key, [])
+        self._klines[bar.symbol] = history
+        last_ind_ts = self._last_ind_bar_ms_by_tf.get(tf_key, -1)
         if history and history[-1].open_time_ms == bar.open_time_ms:
             history[-1] = bar
             if not bar.is_closed or bar.open_time_ms <= last_ind_ts:
@@ -158,12 +166,19 @@ class CoreStrategyContext:
                     last=bar.close,
                     ts_ms=bar.open_time_ms,
                 )
-                return dict(self._latest_indicators.get(bar.symbol, {}))
+                snap_cur = dict(self._latest_indicators_by_tf.get(tf_key, {}))
+                self._latest_indicators[bar.symbol] = snap_cur
+                return snap_cur
+        elif history and bar.open_time_ms < history[-1].open_time_ms:
+            snap_cur = dict(self._latest_indicators_by_tf.get(tf_key, {}))
+            self._latest_indicators[bar.symbol] = snap_cur
+            return snap_cur
         else:
             history.append(bar)
             if len(history) > 500:
                 del history[:-500]
-        engine = self._indicator_engines.setdefault(bar.symbol, IncrementalIndicatorEngine())
+        engine = self._indicator_engines_by_tf.setdefault(tf_key, IncrementalIndicatorEngine())
+        self._indicator_engines[bar.symbol] = engine
         candle = OhlcvCandle(
             timestamp=from_utc_ms(bar.open_time_ms),
             open=bar.open,
@@ -173,7 +188,10 @@ class CoreStrategyContext:
             volume=bar.volume,
         )
         snap = engine.update(candle)
-        self._last_ind_bar_ms[bar.symbol] = max(last_ind_ts, bar.open_time_ms)
+        new_ind_ts = max(last_ind_ts, bar.open_time_ms)
+        self._last_ind_bar_ms_by_tf[tf_key] = new_ind_ts
+        self._last_ind_bar_ms[bar.symbol] = new_ind_ts
+        self._latest_indicators_by_tf[tf_key] = snap
         self._latest_indicators[bar.symbol] = snap
         self._ticks[bar.symbol] = TickEvent(
             exchange=bar.exchange,
@@ -226,8 +244,14 @@ class CoreStrategyContext:
     def get_funding(self, symbol: str) -> FundingEvent | None:
         return self._funding.get(symbol)
 
-    def get_klines(self, symbol: str, limit: int = 100) -> list[BarEvent]:
+    def get_klines(self, symbol: str, limit: int = 100, *, timeframe: str | None = None) -> list[BarEvent]:
+        tf = (timeframe or self._active_tf_by_symbol.get(symbol) or "").strip().lower()
+        if tf and (symbol, tf) in self._klines_by_tf:
+            return list(self._klines_by_tf[(symbol, tf)][-limit:])
         return list(self._klines.get(symbol, [])[-limit:])
+
+    def get_active_timeframe(self, symbol: str) -> str | None:
+        return self._active_tf_by_symbol.get(symbol)
 
     def get_indicators(self, symbol: str) -> dict[str, Any]:
         return dict(self._latest_indicators.get(symbol, {}))
