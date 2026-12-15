@@ -276,11 +276,25 @@ class BotExecutionGateway:
         else:
             canon_cid = build_bot_client_order_id(effective_intent.bot_id, suffix=raw_cid)
 
+        order_amt = effective_intent.quantity
+        if (
+            effective_intent.market_type != MarketType.SPOT
+            and hasattr(self._adapter, "_client")
+            and hasattr(self._adapter, "load_markets")
+        ):
+            try:
+                mkts = await self._adapter.load_markets()
+                mkt = mkts.get(effective_intent.symbol)
+                if mkt is not None and mkt.contract_size > ZERO and mkt.contract_size != ONE:
+                    order_amt = order_amt / mkt.contract_size
+            except Exception:
+                pass
+
         req = OrderRequest(
             symbol=effective_intent.symbol,
             side=effective_intent.side,
             order_type=self._to_trigger_type(effective_intent.order_type),
-            amount=effective_intent.quantity,
+            amount=order_amt,
             price=effective_intent.price,
             stop_price=effective_intent.stop_loss_price,
             post_only=(effective_intent.order_type == OrderType.POST_ONLY),

@@ -73,8 +73,21 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
         shard_id = os.getenv("ALPHALYNX_SHARD_ID", "0")
         worker_id = f"{role}-{shard_id}"
         redis_client: Redis | None = None
+        default_admin_url = (
+            "postgresql+asyncpg://alphalynx_admin:change_me_admin_password@localhost:5432/alphalynx"
+        )
+        effective_db_url = (
+            cfg.database_admin_url
+            if (
+                settings is None
+                and cfg.database_admin_url
+                and cfg.database_admin_url != default_admin_url
+                and "sqlite" not in cfg.database_url
+            )
+            else cfg.database_url
+        )
         db_engine = create_async_db_engine(
-            cfg.database_url,
+            effective_db_url,
             pool_size=cfg.db_pool_size,
             max_overflow=cfg.db_max_overflow,
         )
@@ -197,12 +210,20 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                             for abot in active_bots:
                                 bid = str(abot.id)
                                 if bid not in manager._runtimes and manager.owns_bot(bid):
-                                    with contextlib.suppress(Exception):
+                                    try:
                                         pol = RiskPolicy.from_mode(
                                             TradingMode(abot.trading_mode or "steady")
                                         )
                                         await manager.start_bot(
                                             abot, policy=pol, reason="worker_auto_sync"
+                                        )
+                                    except Exception as exc:  # noqa: BLE001
+                                        logger.warning(
+                                            "engine_worker_start_bot_failed",
+                                            bot_id=bid,
+                                            exchange=abot.exchange,
+                                            env=abot.environment,
+                                            error=str(exc),
                                         )
 
                         # 每 30 秒读取新闻动荡度 + 最新 K 线喂给全部运行中机器人（真实驱动托管策略下单）
@@ -228,50 +249,61 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                                         ),
                                     }
 
-                            kline_cache: dict[str, list[Any]] = {}
+                            kline_cache: dict[tuple[str, str, str], list[Any]] = {}
                             for runtime in list(manager._runtimes.values()):
                                 if news_patch and runtime.bot.strategy_code == "ai_autopilot_trader":
                                     with contextlib.suppress(Exception):
                                         runtime.strategy.update_params(news_patch)
-                                sym = runtime.bot.symbol
-                                if sym not in kline_cache:
-                                    kline_cache[sym] = await fetch_live_klines(
-                                        exchange=runtime.bot.exchange,
-                                        symbol=sym,
-                                        timeframe="1h",
-                                        limit=80,
-                                    )
-                                bars = kline_cache[sym]
-                                if bars:
-                                    if len(runtime.ctx.get_klines(sym, limit=25)) < 25:
-                                        for kb in bars[:-1]:
-                                            runtime.ctx.ingest_bar(
+                                tf = str((runtime.bot.strategy_params or {}).get("timeframe") or "1h")
+                                bot_syms = list(runtime.bot.symbols_json or [runtime.bot.symbol])[:4]
+                                for sym in bot_syms:
+                                    ck = (runtime.bot.exchange, sym, tf)
+                                    if ck not in kline_cache:
+                                        kline_cache[ck] = await fetch_live_klines(
+                                            exchange=runtime.bot.exchange,
+                                            symbol=sym,
+                                            timeframe=tf,
+                                            limit=80,
+                                        )
+                                    bars = kline_cache[ck]
+                                    if bars:
+                                        if len(runtime.ctx.get_klines(sym, limit=25)) < 25:
+                                            for kb in bars[:-1]:
+                                                runtime.ctx.ingest_bar(
+                                                    BarEvent(
+                                                        exchange=runtime.bot.exchange,
+                                                        symbol=sym,
+                                                        timeframe=tf,
+                                                        open_time_ms=int(kb.timestamp.timestamp() * 1000),
+                                                        open=kb.open,
+                                                        high=kb.high,
+                                                        low=kb.low,
+                                                        close=kb.close,
+                                                        volume=kb.volume,
+                                                    )
+                                                )
+                                        last_kb = bars[-1]
+                                        try:
+                                            await runtime.dispatch_event(
                                                 BarEvent(
                                                     exchange=runtime.bot.exchange,
                                                     symbol=sym,
-                                                    timeframe="1h",
-                                                    open_time_ms=int(kb.timestamp.timestamp() * 1000),
-                                                    open=kb.open,
-                                                    high=kb.high,
-                                                    low=kb.low,
-                                                    close=kb.close,
-                                                    volume=kb.volume,
+                                                    timeframe=tf,
+                                                    open_time_ms=int(last_kb.timestamp.timestamp() * 1000),
+                                                    open=last_kb.open,
+                                                    high=last_kb.high,
+                                                    low=last_kb.low,
+                                                    close=last_kb.close,
+                                                    volume=last_kb.volume,
                                                 )
                                             )
-                                    last_kb = bars[-1]
-                                    await runtime.dispatch_event(
-                                        BarEvent(
-                                            exchange=runtime.bot.exchange,
-                                            symbol=sym,
-                                            timeframe="1h",
-                                            open_time_ms=int(last_kb.timestamp.timestamp() * 1000),
-                                            open=last_kb.open,
-                                            high=last_kb.high,
-                                            low=last_kb.low,
-                                            close=last_kb.close,
-                                            volume=last_kb.volume,
-                                        )
-                                    )
+                                        except Exception as exc:  # noqa: BLE001
+                                            logger.warning(
+                                                "engine_worker_dispatch_bar_failed",
+                                                bot_id=str(runtime.bot.id),
+                                                symbol=sym,
+                                                error=str(exc),
+                                            )
 
                         # 每 30 轮 (~60s) 对所有实盘/官方模拟盘运行中机器人执行 SSOT 交易所对账（防假持仓/冲突拦截）
                         if loop_tick % 30 == 0 and manager._runtimes:

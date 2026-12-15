@@ -17,6 +17,7 @@ from alphalynx_shared.db.models import (
     BotLog,
     BotOrder,
     ExchangeAccount,
+    ExchangeCredential,
     NotificationRecord,
     RiskEvent,
     TerminalOrderRecord,
@@ -886,14 +887,43 @@ class BotWorkerManager:
             elif (
                 adapter is None
                 and self._decryptor is not None
-                and bot.exchange_account_id
                 and self._session_factory is not None
             ):
-                async with self._session_factory() as session:
-                    acc = await session.scalar(
-                        select(ExchangeAccount).where(ExchangeAccount.id == bot.exchange_account_id)
-                    )
+                async with self._session_factory() as session, session.begin():
+                    acc = None
+                    if bot.exchange_account_id:
+                        acc = await session.scalar(
+                            select(ExchangeAccount).where(
+                                ExchangeAccount.id == bot.exchange_account_id
+                            )
+                        )
+                    if acc is None and bot.credential_id:
+                        cred_row = await session.scalar(
+                            select(ExchangeCredential).where(
+                                ExchangeCredential.id == bot.credential_id
+                            )
+                        )
+                        if cred_row is not None and cred_row.key_fingerprint.startswith("acct:"):
+                            with contextlib.suppress(Exception):
+                                aid = uuid.UUID(cred_row.key_fingerprint.split("acct:", 1)[1])
+                                acc = await session.scalar(
+                                    select(ExchangeAccount).where(ExchangeAccount.id == aid)
+                                )
+                    if acc is None:
+                        acc = await session.scalar(
+                            select(ExchangeAccount).where(
+                                ExchangeAccount.user_id == bot.user_id,
+                                ExchangeAccount.exchange == bot.exchange,
+                                ExchangeAccount.env == bot.environment,
+                                ExchangeAccount.status == "active",
+                            )
+                        )
                     if acc is not None:
+                        if bot.exchange_account_id != acc.id:
+                            db_bot = await session.scalar(select(Bot).where(Bot.id == bot.id))
+                            if db_bot is not None:
+                                db_bot.exchange_account_id = acc.id
+                            bot.exchange_account_id = acc.id
                         adapter = await ExchangeAdapterFactory.from_encrypted_account(
                             acc, decryptor=self._decryptor, bot_id=bot_id
                         )

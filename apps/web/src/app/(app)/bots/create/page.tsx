@@ -875,13 +875,8 @@ function CreateBotWizardInner(): ReactElement {
         const pickedAcc = accountsList.find((a) => a.id === parsed.data.accountId);
         const isShadow = !pickedAcc || pickedAcc.env === "shadow" || parsed.data.accountId === SHADOW_ACCOUNT_ID;
 
-        const [credsRes, profilesRes] = await Promise.all([
-          apiClient.listCredentials(),
-          apiClient.listTradingModeProfiles(),
-        ]);
-        const matchedCredId = isShadow
-          ? SHADOW_ACCOUNT_ID
-          : (credsRes.data[0]?.id ?? parsed.data.accountId);
+        const profilesRes = await apiClient.listTradingModeProfiles();
+        const matchedCredId = isShadow ? SHADOW_ACCOUNT_ID : parsed.data.accountId;
 
         let profileId = profilesRes.data.find((p) => p.mode === parsed.data.tradingMode)?.id;
         if (!profileId) {
@@ -970,8 +965,7 @@ function CreateBotWizardInner(): ReactElement {
       const isShadow = !pickedAcc || pickedAcc.env === "shadow" || accountId === SHADOW_ACCOUNT_ID;
       let credId: string | undefined;
       if (!isShadow && accessToken) {
-        const credsRes = await apiClient.listCredentials();
-        credId = credsRes.data.find((c) => c.id === accountId)?.id ?? credsRes.data[0]?.id;
+        credId = accountId;
       }
       const res = await apiClient.launchAutopilotBot({
         ...(credId ? { credential_id: credId } : {}),

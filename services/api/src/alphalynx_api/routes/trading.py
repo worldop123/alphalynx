@@ -448,20 +448,42 @@ async def create_bot(
     session: AsyncSession = Depends(get_rls_session),  # noqa: B008
 ) -> ApiResponse[dict[str, Any]]:
     """创建量化交易机器人（绑定风控模式与交易所账户环境）。"""
+    linked_acc = await session.scalar(
+        select(ExchangeAccount).where(
+            ExchangeAccount.id == body.credential_id,
+            ExchangeAccount.user_id == ctx.user_id,
+        )
+    )
     cred = await session.scalar(
         select(ExchangeCredential).where(
             ExchangeCredential.id == body.credential_id,
             ExchangeCredential.user_id == ctx.user_id,
         )
     )
-    if cred is None:
-        # 兼容前端选择 ExchangeAccount 或影子盘零门槛体验模式
-        acc = await session.scalar(
+    if linked_acc is None and cred is not None and cred.key_fingerprint.startswith("acct:"):
+        raw_acc_id = cred.key_fingerprint.split("acct:", 1)[1].strip()
+        try:
+            linked_acc = await session.scalar(
+                select(ExchangeAccount).where(
+                    ExchangeAccount.id == uuid.UUID(raw_acc_id),
+                    ExchangeAccount.user_id == ctx.user_id,
+                )
+            )
+        except Exception:
+            linked_acc = None
+    if linked_acc is None and body.environment != AccountEnvironment.SHADOW:
+        linked_acc = await session.scalar(
             select(ExchangeAccount).where(
-                ExchangeAccount.id == body.credential_id,
                 ExchangeAccount.user_id == ctx.user_id,
+                ExchangeAccount.exchange == body.exchange.value,
+                ExchangeAccount.env == body.environment.value,
+                ExchangeAccount.status == "active",
             )
         )
+
+    if cred is None:
+        # 兼容前端选择 ExchangeAccount 或影子盘零门槛体验模式
+        acc = linked_acc
         cred_ex = acc.exchange if acc is not None else body.exchange.value
         cred_env = acc.env if acc is not None else body.environment.value
         cred_label = acc.label if acc is not None else f"{cred_ex.upper()} 模拟体验账户"
@@ -487,7 +509,7 @@ async def create_bot(
                 label=cred_label,
                 masked_api_key=acc.masked_api_key if acc is not None else "shdw****demo",
                 key_fingerprint=cred_fp,
-                encrypted_envelope={"provider": "shadow_link"},
+                encrypted_envelope={"provider": "acct_link" if acc is not None else "shadow_link"},
                 permissions={"read": True, "trade": True, "withdraw": False},
                 has_withdraw_permission=False,
                 ws_status="connected",
@@ -573,6 +595,7 @@ async def create_bot(
         tenant_id=ctx.tenant_id,
         user_id=ctx.user_id,
         credential_id=cred.id,
+        exchange_account_id=linked_acc.id if linked_acc is not None else None,
         profile_id=profile.id,
         name=body.name.strip(),
         exchange=body.exchange.value,
@@ -813,6 +836,7 @@ async def quick_shadow_demo_bot(
         tenant_id=ctx.tenant_id,
         user_id=ctx.user_id,
         credential_id=cred.id,
+        exchange_account_id=linked_acc.id if linked_acc is not None else None,
         profile_id=profile.id,
         name=f"影子盘体验 · {body.symbol.replace(':USDT', '')}",
         exchange=ExchangeId.OKX.value,
@@ -854,49 +878,61 @@ async def launch_autopilot_bot(
 ) -> ApiResponse[dict[str, Any]]:
     """一站式创建并启动「灵犀 AI 全自动智能托管机器人」：自动选币、自动策略切换与新闻动荡保护。"""
     cred: ExchangeCredential | None = None
+    linked_acc: ExchangeAccount | None = None
     eff_exchange = ExchangeId.OKX.value
     eff_env = AccountEnvironment.SHADOW.value
 
     if body.credential_id is not None:
+        linked_acc = await session.scalar(
+            select(ExchangeAccount).where(
+                ExchangeAccount.id == body.credential_id,
+                ExchangeAccount.user_id == ctx.user_id,
+            )
+        )
         cred = await session.scalar(
             select(ExchangeCredential).where(
                 ExchangeCredential.id == body.credential_id,
                 ExchangeCredential.user_id == ctx.user_id,
             )
         )
-        if cred is None:
-            acc = await session.scalar(
-                select(ExchangeAccount).where(
-                    ExchangeAccount.id == body.credential_id,
-                    ExchangeAccount.user_id == ctx.user_id,
+        if linked_acc is None and cred is not None and cred.key_fingerprint.startswith("acct:"):
+            raw_aid = cred.key_fingerprint.split("acct:", 1)[1].strip()
+            try:
+                linked_acc = await session.scalar(
+                    select(ExchangeAccount).where(
+                        ExchangeAccount.id == uuid.UUID(raw_aid),
+                        ExchangeAccount.user_id == ctx.user_id,
+                    )
+                )
+            except Exception:
+                linked_acc = None
+        if cred is None and linked_acc is not None:
+            acc = linked_acc
+            eff_exchange = acc.exchange
+            eff_env = acc.env
+            cred_fp = f"acct:{acc.id}"
+            cred = await session.scalar(
+                select(ExchangeCredential).where(
+                    ExchangeCredential.tenant_id == ctx.tenant_id,
+                    ExchangeCredential.key_fingerprint == cred_fp,
                 )
             )
-            if acc is not None:
-                eff_exchange = acc.exchange
-                eff_env = acc.env
-                cred_fp = f"acct:{acc.id}"
-                cred = await session.scalar(
-                    select(ExchangeCredential).where(
-                        ExchangeCredential.tenant_id == ctx.tenant_id,
-                        ExchangeCredential.key_fingerprint == cred_fp,
-                    )
+            if cred is None:
+                cred = ExchangeCredential(
+                    tenant_id=ctx.tenant_id,
+                    user_id=ctx.user_id,
+                    exchange=acc.exchange,
+                    environment=acc.env,
+                    label=acc.label,
+                    masked_api_key=acc.masked_api_key,
+                    key_fingerprint=cred_fp,
+                    encrypted_envelope={"provider": "acct_link"},
+                    permissions={"read": True, "trade": True, "withdraw": False},
+                    has_withdraw_permission=False,
+                    ws_status="connected",
                 )
-                if cred is None:
-                    cred = ExchangeCredential(
-                        tenant_id=ctx.tenant_id,
-                        user_id=ctx.user_id,
-                        exchange=acc.exchange,
-                        environment=acc.env,
-                        label=acc.label,
-                        masked_api_key=acc.masked_api_key,
-                        key_fingerprint=cred_fp,
-                        encrypted_envelope={"provider": "acct_link"},
-                        permissions={"read": True, "trade": True, "withdraw": False},
-                        has_withdraw_permission=False,
-                        ws_status="connected",
-                    )
-                    session.add(cred)
-                    await session.flush()
+                session.add(cred)
+                await session.flush()
 
     if cred is None:
         cred_fp = f"shadow_10k:{ctx.user_id}"
@@ -962,6 +998,7 @@ async def launch_autopilot_bot(
         tenant_id=ctx.tenant_id,
         user_id=ctx.user_id,
         credential_id=cred.id,
+        exchange_account_id=linked_acc.id if linked_acc is not None else None,
         profile_id=profile.id,
         name=f"灵犀 AI 全自动托管 ({eff_exchange.upper()}/{eff_env})",
         exchange=eff_exchange,
@@ -1007,6 +1044,7 @@ async def launch_autopilot_bot(
 @bots_router.post("/{bot_id}/start", response_model=ApiResponse[dict[str, Any]])
 async def start_bot(
     bot_id: uuid.UUID,
+    request: Request,
     ctx: TenantUserContext = Depends(get_current_user),  # noqa: B008
     session: AsyncSession = Depends(get_rls_session),  # noqa: B008
 ) -> ApiResponse[dict[str, Any]]:
@@ -1016,6 +1054,18 @@ async def start_bot(
     if bot.status == BotStatus.CIRCUIT_BROKEN.value:
         raise ValidationError("机器人已触发风控熔断，需重置风控后方可重新启动")
     bot.status = BotStatus.RUNNING.value
+    kv = getattr(request.app.state, "redis", None)
+    if kv is not None and hasattr(kv, "xadd"):
+        import json
+
+        cmd = json.dumps(
+            {"bot_id": str(bot.id), "action": "start", "reason": "api_start_bot"},
+            separators=(",", ":"),
+        )
+        try:
+            await kv.xadd("alphalynx:bot:commands", {"command": cmd}, maxlen=20000, approximate=True)
+        except Exception:
+            pass
     return success_response(_bot_to_dict(bot))
 
 

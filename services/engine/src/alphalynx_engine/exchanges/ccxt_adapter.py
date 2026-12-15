@@ -210,10 +210,16 @@ class CcxtAdapter(ExchangeAdapter):
         if self._endpoint.headers:
             config["headers"] = dict(self._endpoint.headers)
 
+        if self.exchange == "okx":
+            config["options"]["createMarketBuyOrderRequiresPrice"] = False
+            config["options"]["fetchCurrencies"] = False
+
         client = ccxt_cls(config)
 
         # 对模拟盘 / 测试网映射 CCXT sandbox 或官方覆盖 URL
         if self.env in {AccountEnvironment.DEMO, AccountEnvironment.TESTNET}:
+            if self.exchange == "okx" and hasattr(client, "set_sandbox_mode"):
+                client.set_sandbox_mode(True)
             if self._endpoint.rest_url and hasattr(client, "urls"):
                 api_urls = client.urls.get("api")
                 if isinstance(api_urls, dict):
@@ -379,12 +385,23 @@ class CcxtAdapter(ExchangeAdapter):
             contracts = _to_dec_req(pos.get("contracts"))
             if contracts == ZERO:
                 continue
+            info_map = pos.get("info") if isinstance(pos.get("info"), dict) else {}
+            raw_pos_val = _to_dec(info_map.get("pos")) if info_map else None
+            side_raw = str(pos.get("side") or "").strip().lower()
+            if side_raw in {"long", "short"}:
+                resolved_side = side_raw
+            elif raw_pos_val is not None and raw_pos_val != ZERO:
+                resolved_side = "long" if raw_pos_val > ZERO else "short"
+            elif contracts < ZERO:
+                resolved_side = "short"
+            else:
+                resolved_side = "long"
             mode_str = str(pos.get("marginMode") or "cross").lower()
             margin_mode = MarginMode.ISOLATED if mode_str == "isolated" else MarginMode.CROSS
             items.append(
                 PositionItem(
                     symbol=str(pos.get("symbol") or ""),
-                    side=str(pos.get("side") or "net"),
+                    side=resolved_side,
                     contracts=abs(contracts),
                     notional=abs(_to_dec_req(pos.get("notional"))),
                     entry_price=_to_dec_req(pos.get("entryPrice")),
@@ -538,8 +555,15 @@ class CcxtAdapter(ExchangeAdapter):
                 params["clientOrderId"] = f"x-{self._broker_tag}-{request.client_order_id}"[:36]
             else:
                 params["clientOrderId"] = request.client_order_id
-        if self.exchange == "okx" and self._broker_tag:
-            params.setdefault("tag", self._broker_tag)
+        if self.exchange == "okx":
+            if self._broker_tag:
+                params.setdefault("tag", self._broker_tag)
+            if (
+                ccxt_type == "market"
+                and request.side == OrderSide.BUY
+                and market.market_type == MarketType.SPOT
+            ):
+                params.setdefault("tgtCcy", "base_ccy")
         if request.margin_mode is not None:
             params["marginMode"] = request.margin_mode.value
         if request.position_side is not None:
@@ -549,7 +573,10 @@ class CcxtAdapter(ExchangeAdapter):
                 params["stopLossPrice"] = str(fmt_trigger)
             elif request.order_type == OrderTriggerType.TAKE_PROFIT:
                 params["takeProfitPrice"] = str(fmt_trigger)
-            else:
+            elif (
+                request.order_type == OrderTriggerType.CONDITIONAL
+                or request.trigger_price is not None
+            ):
                 params["triggerPrice"] = str(fmt_trigger)
 
         amount_str = str(fmt_amount)
@@ -565,7 +592,20 @@ class CcxtAdapter(ExchangeAdapter):
                 params,
             ),
         )
-        return self._parse_order(raw)
+        parsed = self._parse_order(raw)
+        if ccxt_type == "market" and parsed.filled == ZERO and parsed.order_id:
+            try:
+                await asyncio.sleep(0.2)
+                settled = await self.fetch_order(
+                    parsed.order_id,
+                    request.symbol,
+                    client_order_id=parsed.client_order_id,
+                )
+                if settled.filled > ZERO or settled.average_price is not None:
+                    return settled
+            except Exception:
+                pass
+        return parsed
 
     async def cancel_order(
         self,

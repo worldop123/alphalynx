@@ -40,6 +40,9 @@ class SpotGridParams(BaseModel):
     infinite_step_pct: Decimal = Field(
         default=Decimal("1.5"), ge=Decimal("0.2"), le=Decimal("15"), description="无限网格等比步长%"
     )
+    grid_range_pct: Decimal | None = Field(
+        default=None, ge=Decimal("1"), le=Decimal("80"), description="可选自动网格宽度%"
+    )
     qty_step: Decimal = Field(default=Decimal("0.0001"), gt=ZERO, description="下单数量步长")
     stop_loss_price: Decimal | None = Field(
         default=None, gt=ZERO, description="可选整体底部保护止损价"
@@ -87,9 +90,16 @@ class SpotGridStrategy(BaseStrategy[SpotGridParams]):
     )
 
     def __init__(self, params: dict[str, Any] | SpotGridParams | None = None) -> None:
+        raw_keys = set(params.keys()) if isinstance(params, dict) else set()
         super().__init__(params)
         self._active_lower = self.params.lower_price
         self._active_upper = self.params.upper_price
+        self._needs_auto_bounds = (
+            self.params.grid_range_pct is not None
+            and "lower_price" not in raw_keys
+            and "upper_price" not in raw_keys
+        )
+        self._needs_auto_qty = "order_qty" not in raw_keys and self._needs_auto_bounds
         self._last_level: int | None = None
         self._infinite_anchor: Decimal | None = None
         self._stopped_out = False
@@ -119,12 +129,25 @@ class SpotGridStrategy(BaseStrategy[SpotGridParams]):
     async def on_bar(self, event: BarEvent) -> None:
         if self._stopped_out:
             return
+        if self._needs_auto_bounds and event.close > ZERO:
+            half_pct = (self.params.grid_range_pct or Decimal("8")) / Decimal("200")
+            self._active_lower = (event.close * (ONE - half_pct)).quantize(Decimal("0.0001"))
+            self._active_upper = (event.close * (ONE + half_pct)).quantize(Decimal("0.0001"))
+            self._needs_auto_bounds = False
+
         if self.params.stop_loss_price is not None and event.close <= self.params.stop_loss_price:
             await self.ctx.close_position(event.symbol)
             self._stopped_out = True
             return
 
-        qty = _step_down(self.params.order_qty, self.params.qty_step)
+        raw_qty = self.params.order_qty
+        if self._needs_auto_qty and event.close > ZERO:
+            per_grid_usdt = max(
+                Decimal("10"),
+                self.ctx.equity_usdt / Decimal(max(self.params.grid_count, 2)),
+            )
+            raw_qty = per_grid_usdt / event.close
+        qty = _step_down(raw_qty, self.params.qty_step)
         if qty <= ZERO:
             return
 

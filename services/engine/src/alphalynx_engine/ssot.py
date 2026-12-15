@@ -10,8 +10,8 @@ from typing import Any
 
 from alphalynx_shared.types import ZERO, to_utc_ms, utc_now
 
-BOT_CID_PREFIX = "ALX_"
-TERMINAL_CID_PREFIX = "ALXT_"
+BOT_CID_PREFIX = "ALX"
+TERMINAL_CID_PREFIX = "ALXT"
 
 _BROKER_PREFIX_RE = re.compile(r"^x-[a-zA-Z0-9]+-")
 
@@ -72,17 +72,17 @@ def symbol_match_key(symbol: str) -> str:
 
 
 def build_bot_client_order_id(bot_id: str, suffix: str | None = None) -> str:
-    """生成符合 OKX(<=32) 与 Binance Broker(x-tag- + <=36) 长度约束的机器人订单 ID。"""
-    short_bot = re.sub(r"[^a-zA-Z0-9]", "", bot_id)[:10] or "bot0000000"
-    rand = re.sub(r"[^a-zA-Z0-9]", "", suffix or uuid.uuid4().hex)[:8]
-    return f"{BOT_CID_PREFIX}{short_bot}_{rand}"
+    """生成符合 OKX(<=32 纯字母数字) 与 Binance Broker(x-tag- + <=36) 约束的机器人订单 ID。"""
+    short_bot = (re.sub(r"[^a-zA-Z0-9]", "", bot_id)[:10] or "bot0000000").ljust(10, "0")
+    rand = (re.sub(r"[^a-zA-Z0-9]", "", suffix or uuid.uuid4().hex)[:8] or uuid.uuid4().hex[:8])
+    return f"{BOT_CID_PREFIX}{short_bot}{rand}"
 
 
 def build_terminal_client_order_id(account_id: str, suffix: str | None = None) -> str:
-    """生成交易终端专用规范 client_order_id。"""
-    short_acc = re.sub(r"[^a-zA-Z0-9]", "", account_id)[:8] or "acct0000"
-    rand = re.sub(r"[^a-zA-Z0-9]", "", suffix or uuid.uuid4().hex)[:8]
-    return f"{TERMINAL_CID_PREFIX}{short_acc}_{rand}"
+    """生成交易终端专用规范 client_order_id（纯字母数字兼容 OKX/Binance）。"""
+    short_acc = (re.sub(r"[^a-zA-Z0-9]", "", account_id)[:8] or "acct0000").ljust(8, "0")
+    rand = (re.sub(r"[^a-zA-Z0-9]", "", suffix or uuid.uuid4().hex)[:8] or uuid.uuid4().hex[:8])
+    return f"{TERMINAL_CID_PREFIX}{short_acc}{rand}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,9 +113,16 @@ def classify_order_source(
     raw_cid = (client_order_id or "").strip()
     clean_cid = strip_broker_prefix(raw_cid)
 
-    if clean_cid.startswith(BOT_CID_PREFIX):
-        rest = clean_cid[len(BOT_CID_PREFIX) :]
-        prefix = rest.split("_", 1)[0]
+    if clean_cid.startswith(("ALXT_", "ALXT", "term-")):
+        return OrderAttribution(
+            source_kind="terminal",
+            is_manual=False,
+            source_label="⚡ 交易终端",
+        )
+
+    if clean_cid.startswith(("ALX_", "ALX")):
+        rest = clean_cid[4:] if clean_cid.startswith("ALX_") else clean_cid[3:]
+        prefix = rest.split("_", 1)[0] if "_" in rest else rest[:10]
         matched_bot_id = (bot_id_by_prefix or {}).get(prefix)
         return OrderAttribution(
             source_kind="bot",
@@ -123,13 +130,6 @@ def classify_order_source(
             source_label="🤖 机器人",
             bot_id=matched_bot_id,
             bot_prefix=prefix,
-        )
-
-    if clean_cid.startswith(TERMINAL_CID_PREFIX) or clean_cid.startswith("term-"):
-        return OrderAttribution(
-            source_kind="terminal",
-            is_manual=False,
-            source_label="⚡ 交易终端",
         )
 
     if registered_engine_ids and (

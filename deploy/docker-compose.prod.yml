@@ -165,6 +165,7 @@ services:
     <<: *python-base
     networks:
       - backend_internal
+      - frontend_edge
     command: ["python", "-m", "alphalynx_engine.services", "engine-worker", "--port", "8090"]
     deploy:
       replicas: 2
@@ -204,6 +205,7 @@ services:
     <<: *python-base
     networks:
       - backend_internal
+      - frontend_edge
     command: ["python", "-m", "alphalynx_engine.services", "market-data", "--port", "8091"]
     environment:
       ALPHALYNX_ENV: production
@@ -232,6 +234,7 @@ services:
     <<: *python-base
     networks:
       - backend_internal
+      - frontend_edge
     command: ["python", "-m", "alphalynx_engine.services", "streams", "--port", "8092"]
     deploy:
       replicas: 2
@@ -269,6 +272,7 @@ services:
     <<: *python-base
     networks:
       - backend_internal
+      - frontend_edge
     command: ["python", "-m", "alphalynx_engine.services", "pnl", "--port", "8093"]
     environment:
       ALPHALYNX_ENV: production
@@ -297,6 +301,7 @@ services:
     <<: *python-base
     networks:
       - backend_internal
+      - frontend_edge
     command: ["python", "-m", "alphalynx_engine.services", "radar", "--port", "8094"]
     environment:
       ALPHALYNX_ENV: production
@@ -354,6 +359,7 @@ services:
     <<: *python-base
     networks:
       - backend_internal
+      - frontend_edge
     command: ["arq", "alphalynx_engine.backtest.worker.WorkerSettings"]
     environment:
       ALPHALYNX_ENV: production

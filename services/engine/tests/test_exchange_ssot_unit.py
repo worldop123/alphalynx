@@ -268,7 +268,7 @@ async def test_manual_app_order_partial_fill_cancel_and_okx_algo_sync() -> None:
     """区分 ALX_ 机器人单与外部手动单，实时合入 pending open_orders 并秒级撤销清理。"""
     bot_id = "bot-11223344-5566"
     bot_cid = build_bot_client_order_id(bot_id)
-    assert bot_cid.startswith("ALX_")
+    assert bot_cid.startswith("ALX") and bot_cid.isalnum() and len(bot_cid) <= 32
     # 兼容 Binance 自动拼接 Broker Tag (x-alphalynx-...)
     attr_bot = classify_order_source(f"x-alphalynx-{bot_cid}", bot_id_by_prefix={"bot1122334": bot_id})
     assert attr_bot.source_kind == "bot"
