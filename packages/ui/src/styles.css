@@ -1,0 +1,136 @@
+/* AlphaLynx · 灵犀 全局设计系统 CSS 变量、深浅双主题背景纹理与实时动效 */
+
+:root,
+html.dark {
+  --lynx-bg: #0a0b0f;
+  --lynx-surface: #12141c;
+  --lynx-surface-elevated: #181b26;
+  --lynx-glass-bg: rgba(18, 20, 28, 0.88);
+  --lynx-glass-border: rgba(148, 163, 184, 0.16);
+  --lynx-border-strong: rgba(148, 163, 184, 0.28);
+  --lynx-text: #f8fafc;
+  --lynx-text-muted: #94a3b8;
+  --lynx-cyan: #00e5ff;
+  --lynx-purple: #7c3aed;
+  --lynx-profit: #16c784;
+  --lynx-loss: #ea3943;
+  --lynx-up: #16c784;
+  --lynx-down: #ea3943;
+  --lynx-up-rgb: 22, 199, 132;
+  --lynx-down-rgb: 234, 57, 67;
+  --lynx-warning: #f59e0b;
+  --lynx-info: #38bdf8;
+  --lynx-grid-line: rgba(148, 163, 184, 0.045);
+  color-scheme: dark;
+}
+
+html.light {
+  --lynx-bg: #f6f8fc;
+  --lynx-surface: #ffffff;
+  --lynx-surface-elevated: #eef2f8;
+  --lynx-glass-bg: rgba(255, 255, 255, 0.92);
+  --lynx-glass-border: rgba(15, 23, 42, 0.14);
+  --lynx-border-strong: rgba(15, 23, 42, 0.24);
+  --lynx-text: #0f172a;
+  --lynx-text-muted: #475569;
+  --lynx-cyan: #0284c7;
+  --lynx-purple: #6d28d9;
+  --lynx-profit: #059669;
+  --lynx-loss: #dc2626;
+  --lynx-up: #059669;
+  --lynx-down: #dc2626;
+  --lynx-up-rgb: 5, 150, 105;
+  --lynx-down-rgb: 220, 38, 38;
+  --lynx-warning: #d97706;
+  --lynx-info: #0284c7;
+  --lynx-grid-line: rgba(15, 23, 42, 0.045);
+  color-scheme: light;
+}
+
+html.color-red-up {
+  --lynx-profit: #ea3943;
+  --lynx-loss: #16c784;
+  --lynx-up: #ea3943;
+  --lynx-down: #16c784;
+  --lynx-up-rgb: 234, 57, 67;
+  --lynx-down-rgb: 22, 199, 132;
+}
+
+html.light.color-red-up {
+  --lynx-profit: #dc2626;
+  --lynx-loss: #059669;
+  --lynx-up: #dc2626;
+  --lynx-down: #059669;
+  --lynx-up-rgb: 220, 38, 38;
+  --lynx-down-rgb: 5, 150, 105;
+}
+
+body.lynx-canvas,
+.lynx-canvas {
+  background-color: var(--lynx-bg);
+  color: var(--lynx-text);
+  font-family: var(--font-inter, "Inter"), "PingFang SC", system-ui, sans-serif;
+  background-image:
+    radial-gradient(800px circle at 12% 0%, rgba(0, 229, 255, 0.09), transparent 55%),
+    radial-gradient(760px circle at 88% 8%, rgba(124, 58, 237, 0.11), transparent 55%),
+    linear-gradient(to right, var(--lynx-grid-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--lynx-grid-line) 1px, transparent 1px);
+  background-size:
+    100% 100%,
+    100% 100%,
+    28px 28px,
+    28px 28px;
+}
+
+.lynx-noise-overlay {
+  background-image: radial-gradient(rgba(255, 255, 255, 0.03) 1px, transparent 0);
+  background-size: 16px 16px;
+}
+
+.lynx-glass {
+  background-color: var(--lynx-glass-bg);
+  border: 1px solid var(--lynx-glass-border);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+
+.lynx-mono-num {
+  font-family:
+    var(--font-jetbrains-mono, "JetBrains Mono"), ui-monospace, SFMono-Regular, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes lynx-flash-up {
+  0% {
+    background-color: rgba(var(--lynx-up-rgb), 0.32);
+    color: var(--lynx-up);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+@keyframes lynx-flash-down {
+  0% {
+    background-color: rgba(var(--lynx-down-rgb), 0.32);
+    color: var(--lynx-down);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+.lynx-flash-up {
+  animation: lynx-flash-up 300ms ease-out;
+}
+
+.lynx-flash-down {
+  animation: lynx-flash-down 300ms ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lynx-flash-up,
+  .lynx-flash-down {
+    animation: none !important;
+  }
+}

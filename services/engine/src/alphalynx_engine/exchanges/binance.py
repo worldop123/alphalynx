@@ -1,0 +1,605 @@
+"""Binance 交易所适配器（Spot / USD-M / COIN-M / 欧式期权 /eapi / 统一账户 /papi）。
+
+使用原生签名 REST 补齐 CCXT 在 Binance 统一账户 Portfolio Margin (`/papi`)、
+欧式期权 (`/eapi` 与 `/eapi/v1/mark` Greeks)、API 权限检测 (`/sapi/v1/account/apiRestrictions`)
+及 live / demo / testnet 官方多环境路由上的缺口。
+"""
+
+import hashlib
+import hmac
+import time
+from decimal import Decimal
+from typing import Any
+from urllib.parse import urlencode
+
+import httpx
+from alphalynx_shared.enums import AccountEnvironment, MarketType
+from alphalynx_shared.types import HUNDRED, ONE, ZERO, from_utc_ms, utc_now
+
+from alphalynx_engine.exchanges.ccxt_adapter import CcxtAdapter, _to_dec, _to_dec_req, _to_dt
+from alphalynx_engine.exchanges.endpoints import resolve_endpoints
+from alphalynx_engine.exchanges.exceptions import ExchangeAuthError, map_exchange_exception
+from alphalynx_engine.exchanges.precision import validate_and_format_order
+from alphalynx_engine.exchanges.types import (
+    AccountConfigInfo,
+    ApiPermissionsResult,
+    BalanceItem,
+    MarginMode,
+    OptionContractInfo,
+    OptionGreeks,
+    OrderInfo,
+    OrderRequest,
+    OrderTriggerType,
+    PositionItem,
+    PositionMode,
+    UnifiedMarginSnapshot,
+)
+
+
+class BinanceAdapter(CcxtAdapter):
+    """Binance 全业务线适配器（spot / usdm / coinm / eapi / papi 与多环境）。"""
+
+    def __init__(
+        self,
+        *,
+        env: AccountEnvironment | str = AccountEnvironment.TESTNET,
+        account_scope: str = "spot",
+        use_papi: bool = False,
+        api_key: str | None = None,
+        api_secret: str | None = None,
+        http_client: httpx.AsyncClient | None = None,
+        **kwargs: Any,
+    ) -> None:
+        effective_scope = "papi" if use_papi else account_scope.strip().lower()
+        super().__init__(
+            exchange="binance",
+            env=env,
+            api_key=api_key,
+            api_secret=api_secret,
+            account_scope=effective_scope,
+            **kwargs,
+        )
+        self.use_papi = use_papi or effective_scope == "papi"
+        self._recv_window = int(kwargs.get("recv_window", 5000))
+        self._time_offset_ms = 0
+        self._owns_http_client = http_client is None
+        self._http_client = http_client or httpx.AsyncClient(timeout=self._timeout_seconds)
+
+    def _sign_query(self, params: dict[str, Any]) -> str:
+        if not self._api_secret:
+            raise ExchangeAuthError(
+                "缺少 Binance api_secret，无法生成 HMAC 签名", exchange="binance"
+            )
+        signed_params = dict(params)
+        signed_params.setdefault("recvWindow", self._recv_window)
+        signed_params.setdefault("timestamp", int(time.time() * 1000) + self._time_offset_ms)
+        query = urlencode(signed_params)
+        signature = hmac.new(
+            self._api_secret.encode("utf-8"),
+            query.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        return f"{query}&signature={signature}"
+
+    async def sync_server_time(self, business_line: str = "spot") -> int:
+        """同步 Binance 服务器时间偏移，防止本地时钟漂移导致 -1021 签名拒单。"""
+        time_path = "/fapi/v1/time" if business_line in {"usdm", "papi"} else "/api/v3/time"
+        if business_line == "coinm":
+            time_path = "/dapi/v1/time"
+        endpoint = resolve_endpoints("binance", self.env, business_line=business_line)
+        resp = await self._http_client.request("GET", f"{endpoint.rest_url}{time_path}")
+        if resp.status_code == 200:
+            payload = resp.json()
+            server_ms = int(payload.get("serverTime") or 0)
+            if server_ms > 0:
+                self._time_offset_ms = server_ms - int(time.time() * 1000)
+        return self._time_offset_ms
+
+    async def _binance_request(
+        self,
+        business_line: str,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        signed: bool = True,
+    ) -> Any:
+        endpoint = resolve_endpoints("binance", self.env, business_line=business_line)
+        query_params = dict(params or {})
+        headers: dict[str, str] = {}
+        if signed:
+            if not self._api_key:
+                raise ExchangeAuthError("Binance 私有接口需要提供 API Key", exchange="binance")
+            headers["X-MBX-APIKEY"] = self._api_key
+            query_str = self._sign_query(query_params)
+        else:
+            query_str = urlencode(query_params)
+
+        url = f"{endpoint.rest_url}{path}"
+        if query_str:
+            url = f"{url}?{query_str}"
+
+        async def _call() -> Any:
+            req_url = url
+            resp = await self._http_client.request(
+                method=method.upper(),
+                url=req_url,
+                headers=headers,
+            )
+            payload: Any = resp.json() if resp.text else {}
+            if signed and isinstance(payload, dict) and str(payload.get("code")) == "-1021":
+                await self.sync_server_time(business_line)
+                resigned = self._sign_query(query_params)
+                resp = await self._http_client.request(
+                    method=method.upper(),
+                    url=f"{endpoint.rest_url}{path}?{resigned}",
+                    headers=headers,
+                )
+                payload = resp.json() if resp.text else {}
+            if resp.status_code >= 400:
+                code = (
+                    str(payload.get("code")) if isinstance(payload, dict) else str(resp.status_code)
+                )
+                msg = str(payload.get("msg")) if isinstance(payload, dict) else resp.text
+                raise map_exchange_exception(
+                    RuntimeError(msg),
+                    exchange="binance",
+                    raw_code=code,
+                    raw_message=msg,
+                )
+            if (
+                isinstance(payload, dict)
+                and isinstance(payload.get("code"), int)
+                and payload["code"] < 0
+            ):
+                raise map_exchange_exception(
+                    RuntimeError(str(payload.get("msg") or "Binance 接口错误")),
+                    exchange="binance",
+                    raw_code=str(payload["code"]),
+                    raw_message=str(payload.get("msg") or ""),
+                )
+            return payload
+
+        return await self._execute(f"binance:{business_line}:{method}:{path}", _call)
+
+    def _to_binance_symbol(self, symbol: str) -> str:
+        return symbol.split(":")[0].replace("/", "").upper()
+
+    # ------------------------------------------------------------------
+    # 权限检测与账户配置 (含 SAPI 与 PAPI 统一账户)
+    # ------------------------------------------------------------------
+    async def check_api_permissions(self) -> ApiPermissionsResult:
+        if self.env == AccountEnvironment.LIVE:
+            data = await self._binance_request(
+                "spot",
+                "GET",
+                "/sapi/v1/account/apiRestrictions",
+                signed=True,
+            )
+            can_read = bool(data.get("enableReading", False))
+            can_trade = bool(
+                data.get("enableSpotAndMarginTrading")
+                or data.get("enableFutures")
+                or data.get("enableMargin")
+            )
+            can_withdraw = bool(data.get("enableWithdrawals", False))
+            return ApiPermissionsResult(
+                read=can_read,
+                trade=can_trade,
+                withdraw=can_withdraw,
+                ip_restricted=bool(data.get("ipRestrict", False)),
+                raw=dict(data),
+            )
+
+        # Demo / Testnet 无 /sapi/v1/account/apiRestrictions，改用账户接口校验连通与交易权限
+        if self.account_scope in {"usdm", "papi"}:
+            data = await self._binance_request("usdm", "GET", "/fapi/v2/account", signed=True)
+            can_trade = bool(data.get("canTrade", True))
+        else:
+            data = await self._binance_request("spot", "GET", "/api/v3/account", signed=True)
+            can_trade = bool(data.get("canTrade", True))
+        return ApiPermissionsResult(
+            read=True,
+            trade=can_trade,
+            withdraw=False,
+            ip_restricted=False,
+            raw=dict(data),
+        )
+
+    async def fetch_account_config(self) -> AccountConfigInfo:
+        if self.use_papi:
+            acct = await self._binance_request("papi", "GET", "/papi/v1/account", signed=True)
+            dual = await self._binance_request(
+                "papi", "GET", "/papi/v1/um/positionSide/dual", signed=True
+            )
+            pos_mode = (
+                PositionMode.HEDGE if bool(dual.get("dualSidePosition")) else PositionMode.ONE_WAY
+            )
+            return AccountConfigInfo(
+                exchange="binance",
+                env=self.env,
+                account_mode="portfolio_margin",
+                position_mode=pos_mode,
+                margin_mode=MarginMode.CROSS,
+                raw=dict(acct),
+            )
+
+        if self.account_scope == "usdm":
+            dual = await self._binance_request(
+                "usdm", "GET", "/fapi/v1/positionSide/dual", signed=True
+            )
+            pos_mode = (
+                PositionMode.HEDGE if bool(dual.get("dualSidePosition")) else PositionMode.ONE_WAY
+            )
+            return AccountConfigInfo(
+                exchange="binance",
+                env=self.env,
+                account_mode="usdm_futures",
+                position_mode=pos_mode,
+                margin_mode=MarginMode.CROSS,
+                raw=dict(dual),
+            )
+
+        return AccountConfigInfo(
+            exchange="binance",
+            env=self.env,
+            account_mode=self.account_scope,
+            position_mode=PositionMode.ONE_WAY,
+            margin_mode=MarginMode.CROSS,
+        )
+
+    async def fetch_balance(self, account_type: str | None = None) -> dict[str, BalanceItem]:
+        if not self.use_papi and account_type != "papi":
+            return await super().fetch_balance(account_type)
+
+        rows = await self._binance_request("papi", "GET", "/papi/v1/balance", signed=True)
+        result: dict[str, BalanceItem] = {}
+        for row in rows:
+            ccy = str(row.get("asset") or "")
+            if not ccy:
+                continue
+            free = _to_dec_req(row.get("crossMarginFree") or row.get("totalWalletBalance"))
+            used = _to_dec_req(row.get("crossMarginLocked"))
+            total = _to_dec_req(row.get("totalWalletBalance"), free + used)
+            upnl = _to_dec_req(row.get("umUnrealizedPNL")) + _to_dec_req(row.get("cmUnrealizedPNL"))
+            result[ccy] = BalanceItem(
+                currency=ccy,
+                free=free,
+                used=used,
+                total=total,
+                equity=total + upnl,
+                unrealized_pnl=upnl,
+            )
+        return result
+
+    async def set_leverage(
+        self,
+        symbol: str,
+        leverage: int,
+        *,
+        margin_mode: MarginMode | None = None,
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        _ = margin_mode
+        if not self.use_papi and self.account_scope not in {"usdm", "coinm"}:
+            return await super().set_leverage(
+                symbol, leverage, margin_mode=margin_mode, params=params
+            )
+
+        line = "papi" if self.use_papi else self.account_scope
+        path = (
+            "/papi/v1/um/leverage"
+            if self.use_papi
+            else ("/dapi/v1/leverage" if self.account_scope == "coinm" else "/fapi/v1/leverage")
+        )
+        req_params: dict[str, Any] = {
+            "symbol": self._to_binance_symbol(symbol),
+            "leverage": leverage,
+        }
+        if params:
+            req_params.update(params)
+        res = await self._binance_request(line, "POST", path, params=req_params, signed=True)
+        return dict(res) if isinstance(res, dict) else {"result": res}
+
+    async def set_margin_mode(
+        self,
+        symbol: str,
+        margin_mode: MarginMode,
+        *,
+        leverage: int | None = None,
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        _ = leverage
+        if self.account_scope in {"usdm", "coinm"}:
+            path = "/dapi/v1/marginType" if self.account_scope == "coinm" else "/fapi/v1/marginType"
+            req_params: dict[str, Any] = {
+                "symbol": self._to_binance_symbol(symbol),
+                "marginType": "ISOLATED" if margin_mode == MarginMode.ISOLATED else "CROSSED",
+            }
+            if params:
+                req_params.update(params)
+            res = await self._binance_request(
+                self.account_scope, "POST", path, params=req_params, signed=True
+            )
+            return dict(res) if isinstance(res, dict) else {"result": res}
+        return await super().set_margin_mode(symbol, margin_mode, leverage=leverage, params=params)
+
+    async def set_position_mode(
+        self,
+        mode: PositionMode,
+        *,
+        market_type: MarketType | None = None,
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        _ = market_type
+        dual = "true" if mode == PositionMode.HEDGE else "false"
+        line = "papi" if self.use_papi else "usdm"
+        path = "/papi/v1/um/positionSide/dual" if self.use_papi else "/fapi/v1/positionSide/dual"
+        req_params: dict[str, Any] = {"dualSidePosition": dual}
+        if params:
+            req_params.update(params)
+        res = await self._binance_request(line, "POST", path, params=req_params, signed=True)
+        return dict(res) if isinstance(res, dict) else {"dualSidePosition": dual}
+
+    # ------------------------------------------------------------------
+    # PAPI / EAPI 下单与持仓扩展
+    # ------------------------------------------------------------------
+    async def fetch_positions(self, symbols: list[str] | None = None) -> list[PositionItem]:
+        if self.account_scope == "eapi":
+            rows = await self._binance_request("eapi", "GET", "/eapi/v1/position", signed=True)
+            items: list[PositionItem] = []
+            for pos in rows:
+                qty = _to_dec_req(pos.get("quantity"))
+                if qty == ZERO:
+                    continue
+                sym = str(pos.get("symbol") or "")
+                if symbols and sym not in symbols:
+                    continue
+                items.append(
+                    PositionItem(
+                        symbol=sym,
+                        side="long" if str(pos.get("side") or "").upper() == "LONG" else "short",
+                        contracts=abs(qty),
+                        notional=abs(qty * _to_dec_req(pos.get("markValue"))),
+                        entry_price=_to_dec_req(pos.get("entryPrice")),
+                        mark_price=_to_dec_req(pos.get("markPrice")),
+                        liquidation_price=None,
+                        leverage=ONE,
+                        margin_mode=MarginMode.CROSS,
+                        unrealized_pnl=_to_dec_req(pos.get("unrealizedPNL")),
+                        timestamp=utc_now(),
+                    )
+                )
+            return items
+        return await super().fetch_positions(symbols)
+
+    async def create_order(self, request: OrderRequest) -> OrderInfo:
+        if not self.use_papi and self.account_scope != "eapi":
+            return await super().create_order(request)
+
+        market = await self._require_market(request.symbol)
+        fmt_amount, fmt_price, fmt_trigger = validate_and_format_order(
+            request,
+            market,
+            exchange="binance",
+        )
+        if self.account_scope == "eapi":
+            line = "eapi"
+            path = "/eapi/v1/order"
+        else:
+            line = "papi"
+            path = (
+                "/papi/v1/cm/order"
+                if market.market_type == MarketType.INVERSE_PERP
+                else "/papi/v1/um/order"
+            )
+
+        ord_type = "LIMIT" if request.order_type == OrderTriggerType.LIMIT else "MARKET"
+        if request.order_type == OrderTriggerType.STOP_LOSS:
+            ord_type = "STOP" if fmt_price is not None else "STOP_MARKET"
+        elif request.order_type == OrderTriggerType.TAKE_PROFIT:
+            ord_type = "TAKE_PROFIT" if fmt_price is not None else "TAKE_PROFIT_MARKET"
+
+        params: dict[str, Any] = {
+            "symbol": market.exchange_symbol,
+            "side": request.side.value.upper(),
+            "type": ord_type,
+            "quantity": str(fmt_amount),
+        }
+        if fmt_price is not None:
+            params["price"] = str(fmt_price)
+            params["timeInForce"] = "GTX" if request.post_only else request.time_in_force.value
+        if fmt_trigger is not None:
+            params["stopPrice"] = str(fmt_trigger)
+        if request.reduce_only and line != "eapi":
+            params["reduceOnly"] = "true"
+        if request.client_order_id:
+            cid = (
+                f"x-{self._broker_tag}-{request.client_order_id}"[:36]
+                if self._broker_tag and not request.client_order_id.startswith("x-")
+                else request.client_order_id
+            )
+            params["newClientOrderId" if line != "eapi" else "clientOrderId"] = cid
+
+        raw = await self._binance_request(line, "POST", path, params=params, signed=True)
+        now = utc_now()
+        return OrderInfo(
+            order_id=str(raw.get("orderId") or ""),
+            client_order_id=raw.get("clientOrderId"),
+            symbol=request.symbol,
+            side=request.side,
+            order_type=ord_type.lower(),
+            status=str(raw.get("status") or "NEW").lower(),
+            amount=fmt_amount,
+            filled=_to_dec_req(raw.get("executedQty")),
+            remaining=fmt_amount - _to_dec_req(raw.get("executedQty")),
+            price=fmt_price,
+            average_price=_to_dec(raw.get("avgPrice")),
+            stop_price=fmt_trigger,
+            created_at=_to_dt(raw.get("updateTime")) if raw.get("updateTime") else now,
+            updated_at=now,
+            post_only=request.post_only,
+            reduce_only=request.reduce_only,
+            raw=dict(raw),
+        )
+
+    async def cancel_all(self, symbol: str | None = None) -> list[OrderInfo]:
+        if symbol is None:
+            return await super().cancel_all(None)
+
+        norm_sym = self._to_binance_symbol(symbol)
+        if self.use_papi:
+            await self._binance_request(
+                "papi",
+                "DELETE",
+                "/papi/v1/um/allOpenOrders",
+                params={"symbol": norm_sym},
+                signed=True,
+            )
+            return []
+        if self.account_scope == "eapi":
+            await self._binance_request(
+                "eapi",
+                "DELETE",
+                "/eapi/v1/allOpenOrders",
+                params={"symbol": norm_sym},
+                signed=True,
+            )
+            return []
+        return await super().cancel_all(symbol)
+
+    # ------------------------------------------------------------------
+    # Binance 欧式期权链与 Greeks (`/eapi/v1/exchangeInfo` + `/eapi/v1/mark`)
+    # ------------------------------------------------------------------
+    async def fetch_option_chain(
+        self,
+        underlying: str,
+        *,
+        expiry: str | None = None,
+    ) -> list[OptionContractInfo]:
+        norm_uly = underlying.strip().upper()
+        if not norm_uly.endswith("USDT"):
+            norm_uly = f"{norm_uly}USDT"
+
+        info = await self._binance_request("eapi", "GET", "/eapi/v1/exchangeInfo", signed=False)
+        marks = await self._binance_request("eapi", "GET", "/eapi/v1/mark", signed=False)
+        mark_map: dict[str, dict[str, Any]] = {
+            str(m.get("symbol")): m for m in marks if m.get("symbol")
+        }
+
+        contracts: list[OptionContractInfo] = []
+        for sym_obj in info.get("optionSymbols") or []:
+            if str(sym_obj.get("underlying") or "").upper() != norm_uly:
+                continue
+            sym = str(sym_obj.get("symbol") or "")
+            exp_ms = int(sym_obj.get("expiryDate") or 0)
+            exp_dt = from_utc_ms(exp_ms) if exp_ms > 0 else utc_now()
+            if expiry and expiry not in exp_dt.strftime("%Y-%m-%d"):
+                continue
+
+            m_data = mark_map.get(sym, {})
+            opt_side = "call" if str(sym_obj.get("side") or "CALL").upper() == "CALL" else "put"
+            contracts.append(
+                OptionContractInfo(
+                    symbol=sym,
+                    underlying=norm_uly,
+                    strike=_to_dec_req(sym_obj.get("strikePrice"), ONE),
+                    expiry=exp_dt,
+                    option_type=opt_side,
+                    mark_price=_to_dec(m_data.get("markPrice")),
+                    bid=_to_dec(m_data.get("buyPrice")),
+                    ask=_to_dec(m_data.get("sellPrice")),
+                    open_interest=None,
+                    greeks=OptionGreeks(
+                        delta=_to_dec(m_data.get("delta")),
+                        gamma=_to_dec(m_data.get("gamma")),
+                        theta=_to_dec(m_data.get("theta")),
+                        vega=_to_dec(m_data.get("vega")),
+                        implied_volatility=_to_dec(m_data.get("markIV")),
+                    ),
+                    timestamp=utc_now(),
+                )
+            )
+        return contracts
+
+    async def fetch_unified_margin_snapshot(self) -> UnifiedMarginSnapshot:
+        """获取 Binance PAPI 统一账户 / USD-M 合约实时保证金率与强平距离。"""
+        if self.use_papi:
+            acct = await self._binance_request("papi", "GET", "/papi/v1/account", signed=True)
+            eq = _to_dec_req(acct.get("accountEquity"), ZERO)
+            avail = _to_dec_req(acct.get("virtualMaxWithdrawAmount"), eq)
+            init_m = _to_dec_req(acct.get("accountInitialMargin"), ZERO)
+            maint_m = _to_dec_req(acct.get("accountMaintMargin"), ZERO)
+            uni_mmr = _to_dec(acct.get("uniMMR"))
+            mm_pct = ((maint_m / eq) * HUNDRED) if eq > ZERO else ZERO
+            if uni_mmr is not None and uni_mmr > ZERO:
+                liq_dist = max(ZERO, ((uni_mmr - ONE) / uni_mmr) * HUNDRED)
+            elif eq > ZERO:
+                liq_dist = max(ZERO, HUNDRED - mm_pct)
+            else:
+                liq_dist = None
+            return UnifiedMarginSnapshot(
+                exchange="binance",
+                env=self.env,
+                account_mode="portfolio_margin",
+                portfolio_margin_enabled=True,
+                total_equity_usdt=eq,
+                available_margin_usdt=avail,
+                initial_margin_usdt=init_m,
+                maintenance_margin_usdt=maint_m,
+                margin_ratio_pct=mm_pct.quantize(Decimal("0.0001")),
+                liquidation_distance_pct=(
+                    liq_dist.quantize(Decimal("0.0001")) if liq_dist is not None else None
+                ),
+                timestamp=_to_dt(acct.get("updateTime")),
+                raw=dict(acct),
+            )
+
+        if self.account_scope == "usdm":
+            acct = await self._binance_request("usdm", "GET", "/fapi/v2/account", signed=True)
+            eq = _to_dec_req(acct.get("totalMarginBalance"), ZERO)
+            avail = _to_dec_req(acct.get("availableBalance"), ZERO)
+            init_m = _to_dec_req(acct.get("totalInitialMargin"), ZERO)
+            maint_m = _to_dec_req(acct.get("totalMaintMargin"), ZERO)
+            mm_pct = ((maint_m / eq) * HUNDRED) if eq > ZERO else ZERO
+            liq_dist = max(ZERO, HUNDRED - mm_pct) if eq > ZERO else None
+            return UnifiedMarginSnapshot(
+                exchange="binance",
+                env=self.env,
+                account_mode="usdm_futures",
+                portfolio_margin_enabled=False,
+                total_equity_usdt=eq,
+                available_margin_usdt=avail,
+                initial_margin_usdt=init_m,
+                maintenance_margin_usdt=maint_m,
+                margin_ratio_pct=mm_pct.quantize(Decimal("0.0001")),
+                liquidation_distance_pct=(
+                    liq_dist.quantize(Decimal("0.0001")) if liq_dist is not None else None
+                ),
+                timestamp=_to_dt(acct.get("updateTime")),
+                raw=dict(acct),
+            )
+
+        bals = await self.fetch_balance()
+        usdt = bals.get("USDT")
+        eq = usdt.equity if (usdt and usdt.equity is not None) else (usdt.total if usdt else ZERO)
+        avail = usdt.free if usdt else ZERO
+        return UnifiedMarginSnapshot(
+            exchange="binance",
+            env=self.env,
+            account_mode="spot",
+            portfolio_margin_enabled=False,
+            total_equity_usdt=eq,
+            available_margin_usdt=avail,
+            initial_margin_usdt=ZERO,
+            maintenance_margin_usdt=ZERO,
+            margin_ratio_pct=ZERO,
+            liquidation_distance_pct=None,
+            timestamp=utc_now(),
+            raw={},
+        )
+
+    async def close(self) -> None:
+        if self._owns_http_client:
+            await self._http_client.aclose()
+        await super().close()

@@ -1,0 +1,518 @@
+"""AlphaLynx 交易引擎微服务统一入口（worker / market-data / streams / pnl / radar / publisher）。"""
+
+import argparse
+import asyncio
+import contextlib
+import os
+import time
+from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
+from typing import Any
+
+import uvicorn
+from alphalynx_shared.config import Settings
+from alphalynx_shared.crypto.envelope import EnvelopeCipher
+from alphalynx_shared.crypto.kms import build_master_key_provider
+from alphalynx_shared.db.base import create_async_db_engine, create_session_factory
+from alphalynx_shared.db.models import Bot, ExchangeAccount
+from alphalynx_shared.logging import configure_logging, get_logger
+from alphalynx_shared.middleware import TraceIdMiddleware
+from alphalynx_shared.schemas import ApiResponse, success_response
+from alphalynx_shared.types import utc_now
+from fastapi import FastAPI, Response
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+from redis.asyncio import Redis
+from sqlalchemy import select
+
+from alphalynx_engine.core.runner import BotWorkerManager
+from alphalynx_engine.exchanges.credentials import EngineAccountDecryptor
+from alphalynx_engine.market_data.storage import MarketDataStore
+from alphalynx_engine.market_data.ws_collector import CcxtProMarketCollector
+from alphalynx_engine.observability import (
+    BOTS_STATUS_GAUGE,
+    QUEUE_BACKLOG_SIZE,
+    RADAR_LAST_UPDATE_TS,
+)
+from alphalynx_engine.pnl.realtime_pnl import RealtimePnlService
+from alphalynx_engine.realtime.bus import DEFAULT_STREAM_KEY, RedisEventBus
+from alphalynx_engine.realtime.centrifugo import (
+    CentrifugoPublisher,
+    CoalescingRealtimeBridge,
+)
+from alphalynx_engine.realtime.events import ChannelSequenceTracker
+from alphalynx_engine.realtime.normalizer import (
+    AccountStateSnapshotStore,
+    EventNormalizer,
+)
+from alphalynx_engine.risk.shield import LynxShield
+from alphalynx_engine.streams.pool_manager import PrivateStreamPoolManager
+
+logger = get_logger(__name__)
+
+VALID_ROLES = (
+    "engine-worker",
+    "market-data",
+    "streams",
+    "pnl",
+    "radar",
+    "publisher",
+)
+
+
+def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
+    """构建并托管指定引擎微服务角色的真实后台循环及 /healthz /readyz /metrics 探针。"""
+    if role not in VALID_ROLES:
+        raise ValueError(f"不支持的引擎服务角色: {role}，可选: {', '.join(VALID_ROLES)}")
+
+    cfg = settings or Settings(service_name=f"alphalynx-{role}")
+    configure_logging(service_name=cfg.service_name, log_level=cfg.log_level)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):  # type: ignore[no-untyped-def]
+        stop_event = asyncio.Event()
+        shard_id = os.getenv("ALPHALYNX_SHARD_ID", "0")
+        worker_id = f"{role}-{shard_id}"
+        redis_client: Redis | None = None
+        db_engine = create_async_db_engine(
+            cfg.database_url,
+            pool_size=cfg.db_pool_size,
+            max_overflow=cfg.db_max_overflow,
+        )
+        session_factory = create_session_factory(db_engine)
+        close_callbacks: list[Callable[[], Awaitable[None]]] = []
+
+        try:
+            redis_client = Redis.from_url(
+                cfg.redis_url, socket_connect_timeout=2.0, socket_timeout=2.0
+            )
+            await redis_client.ping()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "engine_role_redis_unavailable",
+                role=role,
+                error_type=type(exc).__name__,
+            )
+            if redis_client is not None:
+                with contextlib.suppress(Exception):
+                    await redis_client.aclose()
+            redis_client = None
+
+        async def _run_role_loop() -> None:
+            if redis_client is None:
+                while not stop_event.is_set():
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(stop_event.wait(), timeout=5.0)
+                return
+
+            bus = RedisEventBus(redis_client, maxlen=cfg.redis_stream_maxlen)
+            seq_tracker = ChannelSequenceTracker()
+            snapshots = AccountStateSnapshotStore(redis_client)
+            normalizer = EventNormalizer(
+                bus=bus,
+                seq_tracker=seq_tracker,
+                snapshot_store=snapshots,
+            )
+
+            if role == "publisher":
+                publisher = CentrifugoPublisher(
+                    api_url=cfg.centrifugo_api_url,
+                    api_key=cfg.centrifugo_api_key.get_secret_value(),
+                )
+                bridge = CoalescingRealtimeBridge(
+                    bus=bus,
+                    publisher=publisher,
+                    consumer_name=worker_id,
+                    public_coalesce_ms=150,
+                )
+                await bridge.initialize()
+                while not stop_event.is_set():
+                    try:
+                        await bridge.forward_once(count=200, block_ms=100, flush_public=True)
+                        xlen = await redis_client.xlen(DEFAULT_STREAM_KEY)
+                        QUEUE_BACKLOG_SIZE.labels(queue="realtime_events").set(float(xlen))
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "publisher_forward_error",
+                            error_type=type(exc).__name__,
+                        )
+                        with contextlib.suppress(TimeoutError):
+                            await asyncio.wait_for(stop_event.wait(), timeout=1.0)
+                return
+
+            if role == "engine-worker":
+                import json
+
+                from alphalynx_engine.core.events import BarEvent
+                from alphalynx_engine.market_data.live_feed import fetch_live_klines
+                from alphalynx_engine.quant.auto_trainer import (
+                    run_closed_loop_demo_training_and_benchmark,
+                )
+                from alphalynx_engine.risk.models import RiskPolicy
+                from alphalynx_shared.enums import MarketType, TradingMode
+
+                kms = build_master_key_provider(cfg)
+                decryptor = EngineAccountDecryptor(EnvelopeCipher(kms), service_name="engine")
+                shield = LynxShield(signing_secret=cfg.jwt_secret_key.get_secret_value())
+                manager = BotWorkerManager(
+                    worker_id=worker_id,
+                    redis_client=redis_client,
+                    session_factory=session_factory,
+                    decryptor=decryptor,
+                    normalizer=normalizer,
+                    shield=shield,
+                )
+                loop_tick = 0
+                trainer_task: asyncio.Task[Any] | None = None
+                last_train_ts = 0.0
+
+                async def _run_trainer_job() -> None:
+                    try:
+                        rep = await run_closed_loop_demo_training_and_benchmark()
+                        await redis_client.set(
+                            "quant:auto_trainer:latest",
+                            json.dumps(rep.to_dict(), ensure_ascii=False, separators=(",", ":")),
+                            ex=86400,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("auto_trainer_bg_error", error=str(exc))
+
+                while not stop_event.is_set():
+                    try:
+                        await manager.beat_heartbeat()
+                        await manager.refresh_cluster_workers()
+                        await manager.consume_commands_once()
+
+                        async with session_factory() as session:
+                            active_bots = (
+                                await session.scalars(
+                                    select(Bot).where(Bot.status.in_(["running", "paper"]))
+                                )
+                            ).all()
+                            BOTS_STATUS_GAUGE.labels(status="active", environment="all").set(
+                                float(len(active_bots))
+                            )
+
+                        # 启动/巡检期间自动托管尚未加载的活跃机器人（保障重启恢复与无缝运行）
+                        if loop_tick % 10 == 0:
+                            for abot in active_bots:
+                                bid = str(abot.id)
+                                if bid not in manager._runtimes and manager.owns_bot(bid):
+                                    with contextlib.suppress(Exception):
+                                        pol = RiskPolicy.from_mode(
+                                            TradingMode(abot.trading_mode or "steady")
+                                        )
+                                        await manager.start_bot(
+                                            abot, policy=pol, reason="worker_auto_sync"
+                                        )
+
+                        # 每 30 秒读取新闻动荡度 + 最新 K 线喂给全部运行中机器人（真实驱动托管策略下单）
+                        if loop_tick % 15 == 0 and manager._runtimes:
+                            news_raw = await redis_client.get("datahub:news:latest")
+                            news_patch: dict[str, Any] = {}
+                            if news_raw:
+                                with contextlib.suppress(Exception):
+                                    npayload = json.loads(
+                                        news_raw.decode()
+                                        if isinstance(news_raw, bytes)
+                                        else str(news_raw)
+                                    )
+                                    news_patch = {
+                                        "news_risk_multiplier": str(
+                                            npayload.get("recommended_risk_multiplier", 1.0)
+                                        ),
+                                        "halt_new_longs_on_news": bool(
+                                            npayload.get("halt_new_longs", False)
+                                        ),
+                                        "news_sentiment_score": str(
+                                            npayload.get("avg_sentiment_score", 0.0)
+                                        ),
+                                    }
+
+                            kline_cache: dict[str, list[Any]] = {}
+                            for runtime in list(manager._runtimes.values()):
+                                if news_patch and runtime.bot.strategy_code == "ai_autopilot_trader":
+                                    with contextlib.suppress(Exception):
+                                        runtime.strategy.update_params(news_patch)
+                                sym = runtime.bot.symbol
+                                if sym not in kline_cache:
+                                    kline_cache[sym] = await fetch_live_klines(
+                                        exchange=runtime.bot.exchange,
+                                        symbol=sym,
+                                        timeframe="1h",
+                                        limit=80,
+                                    )
+                                bars = kline_cache[sym]
+                                if bars:
+                                    if len(runtime.ctx.get_klines(sym, limit=25)) < 25:
+                                        for kb in bars[:-1]:
+                                            runtime.ctx.ingest_bar(
+                                                BarEvent(
+                                                    exchange=runtime.bot.exchange,
+                                                    symbol=sym,
+                                                    timeframe="1h",
+                                                    open_time_ms=int(kb.timestamp.timestamp() * 1000),
+                                                    open=kb.open,
+                                                    high=kb.high,
+                                                    low=kb.low,
+                                                    close=kb.close,
+                                                    volume=kb.volume,
+                                                )
+                                            )
+                                    last_kb = bars[-1]
+                                    await runtime.dispatch_event(
+                                        BarEvent(
+                                            exchange=runtime.bot.exchange,
+                                            symbol=sym,
+                                            timeframe="1h",
+                                            open_time_ms=int(last_kb.timestamp.timestamp() * 1000),
+                                            open=last_kb.open,
+                                            high=last_kb.high,
+                                            low=last_kb.low,
+                                            close=last_kb.close,
+                                            volume=last_kb.volume,
+                                        )
+                                    )
+
+                        # 每 6 小时后台非阻塞运行一轮全策略模拟盘基准 + 防亏损 MoE 训练（仅首次或周期到期触发）
+                        now_mono = time.monotonic()
+                        if (
+                            (last_train_ts == 0.0 and loop_tick >= 15)
+                            or (now_mono - last_train_ts >= 6 * 3600)
+                        ) and (trainer_task is None or trainer_task.done()):
+                            last_train_ts = now_mono
+                            trainer_task = asyncio.create_task(_run_trainer_job())
+
+                        loop_tick += 1
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "engine_worker_loop_error",
+                            worker_id=worker_id,
+                            error_type=type(exc).__name__,
+                        )
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(stop_event.wait(), timeout=2.0)
+                if trainer_task is not None and not trainer_task.done():
+                    trainer_task.cancel()
+                return
+
+            if role == "streams":
+                kms = build_master_key_provider(cfg)
+                decryptor = EngineAccountDecryptor(EnvelopeCipher(kms), service_name="engine")
+                pool = PrivateStreamPoolManager(
+                    worker_id=worker_id,
+                    cluster_nodes=[worker_id],
+                    redis_client=redis_client,
+                    decryptor=decryptor,
+                    normalizer=normalizer,
+                    snapshots=snapshots,
+                    session_factory=session_factory,
+                    reconcile_interval_seconds=float(cfg.private_reconcile_interval_seconds),
+                )
+                close_callbacks.append(pool.shutdown)
+                while not stop_event.is_set():
+                    try:
+                        async with session_factory() as session:
+                            accounts = (
+                                await session.scalars(
+                                    select(ExchangeAccount).where(
+                                        ExchangeAccount.status == "active"
+                                    )
+                                )
+                            ).all()
+                        await pool.sync_accounts(list(accounts))
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "private_streams_sync_error",
+                            error_type=type(exc).__name__,
+                        )
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(stop_event.wait(), timeout=15.0)
+                return
+
+            if role == "market-data":
+                import json
+
+                import httpx
+
+                from alphalynx_engine.market_data.live_feed import (
+                    TRACKED_MARKETS,
+                    fetch_live_klines,
+                    fetch_live_multi_exchange_quotes,
+                )
+
+                store = MarketDataStore(
+                    redis_client=redis_client,
+                    bus=bus,
+                    seq_tracker=seq_tracker,
+                    session_factory=session_factory,
+                )
+                collector = CcxtProMarketCollector(store=store)
+                close_callbacks.append(collector.close)
+                http_cli = httpx.AsyncClient(timeout=12.0, follow_redirects=True)
+                close_callbacks.append(http_cli.aclose)
+                cycle = 0
+                while not stop_event.is_set():
+                    try:
+                        fetched = await fetch_live_multi_exchange_quotes(http_client=http_cli)
+                        summary = {
+                            "updated_at_ms": fetched["updated_at_ms"],
+                            "updated_at": fetched["updated_at"],
+                            "quotes": fetched["quotes"],
+                            "fear_greed": fetched.get("fear_greed"),
+                        }
+                        if summary["quotes"]:
+                            await redis_client.set(
+                                "market:latest:quotes_summary",
+                                json.dumps(summary, separators=(",", ":")),
+                                ex=60,
+                            )
+                        for ex_name, t_info in fetched.get("ticker_infos") or []:
+                            await store.publish_ticker(ex_name, t_info)
+
+                        if cycle % 6 == 0:
+                            for spec in TRACKED_MARKETS[:6]:
+                                for tf in ("15m", "1h"):
+                                    candles = await fetch_live_klines(
+                                        exchange="okx",
+                                        symbol=spec.symbol,
+                                        timeframe=tf,
+                                        limit=60,
+                                        http_client=http_cli,
+                                    )
+                                    if candles:
+                                        await store.publish_ohlcv(
+                                            "okx", spec.symbol, tf, candles, persist=True
+                                        )
+                        cycle += 1
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "market_data_sync_error",
+                            error_type=type(exc).__name__,
+                            error=str(exc),
+                        )
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(stop_event.wait(), timeout=8.0)
+                return
+
+            if role == "pnl":
+                pnl_service = RealtimePnlService(
+                    normalizer=normalizer,
+                    session_factory=session_factory,
+                )
+                while not stop_event.is_set():
+                    try:
+                        await pnl_service.flush_throttled()
+                        await pnl_service.persist_minute_snapshots()
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("pnl_flush_error", error_type=type(exc).__name__)
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(stop_event.wait(), timeout=0.25)
+                return
+
+            if role == "radar":
+                import json
+
+                import httpx
+
+                from alphalynx_engine.datahub.news_feed import MarketNewsAggregator
+                from alphalynx_engine.market_data.live_feed import scan_live_radar_opportunities
+                from alphalynx_engine.radar.universe import publish_radar_updates
+
+                http_cli = httpx.AsyncClient(timeout=12.0, follow_redirects=True)
+                close_callbacks.append(http_cli.aclose)
+                news_agg = MarketNewsAggregator.from_settings(cfg)
+                radar_cycle = 0
+                while not stop_event.is_set():
+                    try:
+                        res = await scan_live_radar_opportunities(http_client=http_cli)
+                        opps = list(res.get("opportunities") or [])
+                        reports = list(res.get("reports") or [])
+                        if opps:
+                            await redis_client.set(
+                                "radar:latest:live_opportunities",
+                                json.dumps(opps, separators=(",", ":")),
+                                ex=120,
+                            )
+                        if reports:
+                            await publish_radar_updates(
+                                bus=bus,
+                                seq_tracker=seq_tracker,
+                                reports=reports,
+                                now_ms=res["updated_at_ms"],
+                            )
+                        if radar_cycle % 25 == 0:
+                            news_snap = await news_agg.collect_snapshot(http_client=http_cli)
+                            if news_snap.total_deduped > 0:
+                                await redis_client.set(
+                                    "datahub:news:latest",
+                                    json.dumps(news_snap.to_dict(), ensure_ascii=False, separators=(",", ":")),
+                                    ex=1800,
+                                )
+                        radar_cycle += 1
+                        RADAR_LAST_UPDATE_TS.set(time.time())
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "radar_scan_error",
+                            error_type=type(exc).__name__,
+                            error=str(exc),
+                        )
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(stop_event.wait(), timeout=12.0)
+
+        task = asyncio.create_task(_run_role_loop())
+        logger.info("engine_role_started", role=role, env=cfg.env)
+        try:
+            yield
+        finally:
+            stop_event.set()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+            for cb in close_callbacks:
+                with contextlib.suppress(Exception):
+                    await cb()
+            if redis_client is not None:
+                await redis_client.aclose()
+            await db_engine.dispose()
+            logger.info("engine_role_stopped", role=role, env=cfg.env)
+
+    app = FastAPI(title=f"AlphaLynx · {role}", version="0.1.0", lifespan=lifespan)
+    app.add_middleware(TraceIdMiddleware)
+
+    @app.get("/healthz", response_model=ApiResponse[dict[str, Any]])
+    async def healthz() -> ApiResponse[dict[str, Any]]:
+        return success_response(
+            {
+                "status": "healthy",
+                "role": role,
+                "service": cfg.service_name,
+                "shard": os.getenv("ALPHALYNX_SHARD_ID", "0"),
+                "timestamp": utc_now().isoformat(),
+            }
+        )
+
+    @app.get("/readyz", response_model=ApiResponse[dict[str, Any]])
+    async def readyz() -> ApiResponse[dict[str, Any]]:
+        return success_response(
+            {"status": "ready", "role": role, "timestamp": utc_now().isoformat()}
+        )
+
+    @app.get("/metrics", include_in_schema=False)
+    async def metrics() -> Response:
+        return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
+
+    return app
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="AlphaLynx Engine Role Runner")
+    parser.add_argument("role", choices=VALID_ROLES)
+    parser.add_argument("--host", default="0.0.0.0")  # noqa: S104
+    parser.add_argument("--port", type=int, default=8090)
+    args = parser.parse_args()
+
+    app = create_role_app(args.role)
+    uvicorn.run(app, host=args.host, port=args.port, log_config=None)
+
+
+if __name__ == "__main__":
+    main()

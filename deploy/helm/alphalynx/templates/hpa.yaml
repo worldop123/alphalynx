@@ -1,0 +1,25 @@
+{{- range $name, $svc := dict "api" .Values.components.api "engine-worker" .Values.components.engineWorker "streams" .Values.components.streams "web" .Values.components.web "centrifugo" .Values.components.centrifugo "arq-worker" .Values.components.arqWorker }}
+{{- if $svc.maxReplicas }}
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: alphalynx-{{ $name }}-hpa
+  labels:
+    app.kubernetes.io/part-of: alphalynx
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: alphalynx-{{ $name }}
+  minReplicas: {{ $svc.minReplicas | default 2 }}
+  maxReplicas: {{ $svc.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ $svc.cpuTarget | default 70 }}
+---
+{{- end }}
+{{- end }}

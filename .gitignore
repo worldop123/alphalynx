@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+*.db
+*.sqlite
+*.sqlite3
+
+# Node / Monorepo
+node_modules/
+.turbo/
+.next/
+dist/
+out/
+
+# Environment & Secrets (never commit)
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+deploy/secrets/
+deploy/local_runtime/
+deploy/datahub_archive/
+
+# Internal planning notes
+PROJECT_SPEC.md
+EXTENSION_SPEC.md
+EXTENSION_PROGRESS.md
+
+# IDE & OS
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

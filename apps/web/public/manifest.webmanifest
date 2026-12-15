@@ -1,0 +1,17 @@
+{
+  "name": "AlphaLynx · 灵犀 AI 量化交易平台",
+  "short_name": "AlphaLynx",
+  "description": "洞见先机，纪律执行 / See the Alpha. Trade with Discipline.",
+  "start_url": "/dashboard",
+  "display": "standalone",
+  "background_color": "#0A0B0F",
+  "theme_color": "#00E5FF",
+  "orientation": "any",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

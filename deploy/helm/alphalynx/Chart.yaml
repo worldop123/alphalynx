@@ -1,0 +1,6 @@
+apiVersion: v2
+name: alphalynx
+description: AlphaLynx · 灵犀 多租户 AI 量化交易 SaaS 平台 Kubernetes Helm Chart
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

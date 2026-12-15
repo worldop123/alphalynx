@@ -1,0 +1,60 @@
+{
+  "port": 8000,
+  "allowed_origins": [
+    "http://localhost:3000",
+    "http://localhost:3001",
+    "https://alphalynx.aigoogle.xyz",
+    "https://alphalynx-admin.aigoogle.xyz",
+    "https://alphalynx.ai",
+    "https://app.alphalynx.ai",
+    "https://admin.alphalynx.ai"
+  ],
+  "client_ping_interval": "15s",
+  "client_pong_timeout": "8s",
+  "health": true,
+  "prometheus": true,
+  "engine": "redis",
+  "redis_address": "redis://redis:6379",
+  "namespaces": [
+    {
+      "name": "public",
+      "anonymous": false,
+      "presence": false,
+      "history_size": 200,
+      "history_ttl": "60s",
+      "force_recovery": true
+    },
+    {
+      "name": "radar",
+      "anonymous": false,
+      "presence": false,
+      "history_size": 500,
+      "history_ttl": "120s",
+      "force_recovery": true
+    },
+    {
+      "name": "user",
+      "anonymous": false,
+      "presence": false,
+      "history_size": 1000,
+      "history_ttl": "300s",
+      "force_recovery": true
+    },
+    {
+      "name": "bot",
+      "anonymous": false,
+      "presence": false,
+      "history_size": 500,
+      "history_ttl": "300s",
+      "force_recovery": true
+    },
+    {
+      "name": "admin",
+      "anonymous": false,
+      "presence": false,
+      "history_size": 500,
+      "history_ttl": "300s",
+      "force_recovery": true
+    }
+  ]
+}

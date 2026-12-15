@@ -1,0 +1,18 @@
+---
+title: "为什么 AI 交易决策必须受限于硬编码风控一票否决？"
+description: "探讨大模型在极端黑天鹅行情下的局限性，以及 AlphaLynx 如何通过责任链风控守住账户边界。"
+category: "风控实践"
+date: "2026-12-12"
+readTime: "6 min"
+author: "AlphaLynx Risk Team"
+---
+
+## 大模型擅长推理上下文，不擅长充当硬边界
+
+在加密货币衍生品市场中，5 分钟内的剧烈插针、流动性骤降或资金费率突变并不少见。让纯 LLM Prompt 直接决定满仓与否存在不可控的幻觉风险。
+
+在 AlphaLynx 中：
+
+- 所有金额、价格与仓位计算全程强制使用 `Decimal`，拒绝浮点误差。
+- 策略与 AI 只能提出 `OrderIntent`，并由 **Lynx Shield** 执行杠杆上限、ATR 止损、日亏损熔断和总回撤高水位线校验。
+- 任何模型建议触发 `REJECT` 时，决策与拒绝原因都会完整落库至 `ai_decisions` 与 `risk_events` 供事后复盘。

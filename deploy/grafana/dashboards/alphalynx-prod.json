@@ -1,0 +1,204 @@
+{
+  "title": "AlphaLynx · 灵犀 生产全景监控面板",
+  "uid": "alphalynx-prod-overview",
+  "timezone": "utc",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "系统资源：CPU 与内存使用率 (%)",
+      "gridPos": { "x": 0, "y": 0, "w": 8, "h": 6 },
+      "targets": [
+        {
+          "expr": "100 - (avg by (instance) (rate(node_cpu_seconds_total{mode=\"idle\"}[2m])) * 100)",
+          "legendFormat": "CPU %"
+        },
+        {
+          "expr": "(1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) * 100",
+          "legendFormat": "Mem %"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "API 请求 P50/P95/P99 延迟 (ms) 与 5xx 错误率",
+      "gridPos": { "x": 8, "y": 0, "w": 8, "h": 6 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(alphalynx_api_http_request_duration_seconds_bucket[2m]))) * 1000",
+          "legendFormat": "P50 ms"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(alphalynx_api_http_request_duration_seconds_bucket[2m]))) * 1000",
+          "legendFormat": "P95 ms"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(alphalynx_api_http_request_duration_seconds_bucket[2m]))) * 1000",
+          "legendFormat": "P99 ms"
+        },
+        {
+          "expr": "sum(rate(alphalynx_api_http_requests_total{status_code=~\"5..\"}[2m])) / clamp_min(sum(rate(alphalynx_api_http_requests_total[2m])), 0.001)",
+          "legendFormat": "5xx Rate"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "bargauge",
+      "title": "机器人数量与状态分布",
+      "gridPos": { "x": 16, "y": 0, "w": 8, "h": 6 },
+      "targets": [
+        {
+          "expr": "sum by (status, environment) (alphalynx_bots_total)",
+          "legendFormat": "{{status}} ({{environment}})"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "订单路由执行延迟 P95 (ms) 与失败率",
+      "gridPos": { "x": 0, "y": 6, "w": 8, "h": 6 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, exchange) (rate(alphalynx_order_execution_latency_ms_bucket[2m])))",
+          "legendFormat": "{{exchange}} P95 ms"
+        },
+        {
+          "expr": "sum by (exchange) (rate(alphalynx_orders_total{status=\"failed\"}[5m])) / clamp_min(sum by (exchange) (rate(alphalynx_orders_total[5m])), 0.001)",
+          "legendFormat": "{{exchange}} Fail Rate"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "交易所 API 错误率与限流触发次数",
+      "gridPos": { "x": 8, "y": 6, "w": 8, "h": 6 },
+      "targets": [
+        {
+          "expr": "sum by (exchange) (rate(alphalynx_exchange_api_requests_total{outcome!=\"ok\"}[2m])) / clamp_min(sum by (exchange) (rate(alphalynx_exchange_api_requests_total[2m])), 0.001)",
+          "legendFormat": "{{exchange}} Error Rate"
+        },
+        {
+          "expr": "sum by (exchange) (increase(alphalynx_exchange_rate_limit_hits_total[5m]))",
+          "legendFormat": "{{exchange}} RateLimit Hits"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "公共行情消息延迟 P95 (ms) 与活跃订阅数",
+      "gridPos": { "x": 16, "y": 6, "w": 8, "h": 6 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, exchange) (rate(alphalynx_market_message_latency_ms_bucket[2m])))",
+          "legendFormat": "{{exchange}} Feed P95 ms"
+        },
+        {
+          "expr": "sum by (exchange) (alphalynx_market_active_subscriptions)",
+          "legendFormat": "{{exchange}} Subs"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "私有数据流活跃连接数、重连次数与对账差异",
+      "gridPos": { "x": 0, "y": 12, "w": 8, "h": 6 },
+      "targets": [
+        {
+          "expr": "sum by (exchange, env) (alphalynx_private_active_connections)",
+          "legendFormat": "{{exchange}}/{{env}} Conns"
+        },
+        {
+          "expr": "sum by (exchange) (increase(alphalynx_private_ws_reconnect_total[5m]))",
+          "legendFormat": "{{exchange}} Reconnects"
+        },
+        {
+          "expr": "sum by (exchange) (increase(alphalynx_private_reconcile_diffs_total[5m]))",
+          "legendFormat": "{{exchange}} Diffs"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "端到端实时推送延迟 P50 / P95 / P99 (ms, 目标 P95 < 500ms)",
+      "gridPos": { "x": 8, "y": 12, "w": 8, "h": 6 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(alphalynx_realtime_e2e_latency_ms_bucket[2m])))",
+          "legendFormat": "E2E P50"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(alphalynx_realtime_e2e_latency_ms_bucket[2m])))",
+          "legendFormat": "E2E P95"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(alphalynx_realtime_e2e_latency_ms_bucket[2m])))",
+          "legendFormat": "E2E P99"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Centrifugo 在线连接数与活跃频道数",
+      "gridPos": { "x": 16, "y": 12, "w": 8, "h": 6 },
+      "targets": [
+        { "expr": "sum(centrifugo_node_num_clients)", "legendFormat": "Online Clients" },
+        { "expr": "sum(centrifugo_node_num_channels)", "legendFormat": "Active Channels" }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "机会雷达因子计算延迟 P95 (ms)",
+      "gridPos": { "x": 0, "y": 18, "w": 8, "h": 6 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, exchange) (rate(alphalynx_radar_factor_update_latency_ms_bucket[2m])))",
+          "legendFormat": "{{exchange}} Radar P95 ms"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "AI 调用 P95 延迟 (ms) 与累计成本 (USD)",
+      "gridPos": { "x": 8, "y": 18, "w": 8, "h": 6 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, model) (rate(alphalynx_ai_call_latency_ms_bucket[5m])))",
+          "legendFormat": "{{model}} P95 ms"
+        },
+        {
+          "expr": "sum by (model) (increase(alphalynx_ai_cost_usd_total[1h]))",
+          "legendFormat": "{{model}} 1h USD"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Redis / arq 队列积压与磁盘剩余空间 (%)",
+      "gridPos": { "x": 16, "y": 18, "w": 8, "h": 6 },
+      "targets": [
+        {
+          "expr": "sum by (queue) (alphalynx_queue_backlog_size)",
+          "legendFormat": "Backlog: {{queue}}"
+        },
+        {
+          "expr": "(node_filesystem_avail_bytes{mountpoint=\"/host\"} / node_filesystem_size_bytes{mountpoint=\"/host\"}) * 100",
+          "legendFormat": "Disk Free %"
+        }
+      ]
+    }
+  ]
+}

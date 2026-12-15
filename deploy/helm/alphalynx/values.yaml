@@ -1,0 +1,73 @@
+global:
+  registry: ghcr.io/alphalynx
+  imageTag: latest
+  region: ap-northeast-1
+  # 交易所 API 白名单固定出口 NAT Gateway Elastic IP
+  platformEgressIps:
+    - "203.0.113.10"
+    - "203.0.113.11"
+
+domains:
+  web: app.alphalynx.ai # 建议经 Cloudflare 代理
+  admin: admin.alphalynx.ai # 建议 Cloudflare + IP 白名单
+  api: api.alphalynx.ai # 实时交易控制面建议直连 AWS ALB/NLB，不经过 Cloudflare
+  ws: ws.alphalynx.ai # Centrifugo WebSocket 建议直连或按需优化超时
+
+components:
+  web:
+    replicas: 2
+    minReplicas: 2
+    maxReplicas: 8
+    port: 3000
+    cpuTarget: 70
+  admin:
+    replicas: 1
+    port: 3001
+  api:
+    replicas: 3
+    minReplicas: 3
+    maxReplicas: 16
+    port: 8000
+    cpuTarget: 65
+  engineWorker:
+    replicas: 2
+    minReplicas: 2
+    maxReplicas: 12
+    port: 8090
+    cpuTarget: 70
+  streams:
+    # 按 account_id 一致性哈希分片，扩缩容会触发 Redis 分布式锁平滑再均衡
+    replicas: 2
+    minReplicas: 2
+    maxReplicas: 10
+    port: 8092
+    cpuTarget: 70
+  marketData:
+    replicas: 1
+    port: 8091
+  pnl:
+    replicas: 1
+    port: 8093
+  radar:
+    replicas: 1
+    port: 8094
+  publisher:
+    replicas: 2
+    port: 8095
+  centrifugo:
+    replicas: 2
+    minReplicas: 2
+    maxReplicas: 8
+    port: 8000
+  arqWorker:
+    replicas: 2
+    minReplicas: 2
+    maxReplicas: 10
+    cpuTarget: 75
+
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false

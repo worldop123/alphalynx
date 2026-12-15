@@ -1,0 +1,124 @@
+groups:
+  - name: alphalynx_critical_and_warning_alerts
+    rules:
+      - alert: ServiceDown
+        expr: up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "服务实例宕机: {{ $labels.job }} ({{ $labels.instance }})"
+          description: "Prometheus 连续 1 分钟无法采集目标指标，请立即检查容器状态与日志。"
+
+      - alert: BotErrorSpike
+        expr: sum(alphalynx_bots_total{status="error"}) > 3 or delta(alphalynx_bots_total{status="error"}[5m]) >= 3
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "异常状态机器人突增 (当前 {{ $value }} 个)"
+          description: "5 分钟内处于 error 状态的机器人数量异常上升，请排查策略运行与交易所回执。"
+
+      - alert: PrivateStreamReconcileDiff
+        expr: increase(alphalynx_private_reconcile_diffs_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "私有数据流 60 秒对账发现差异 ({{ $labels.exchange }} / {{ $labels.diff_type }})"
+          description: "本地持仓/挂单状态与交易所 REST 对账存在不一致，系统已自动修正但需人工核查。"
+
+      - alert: ExchangeConsecutiveErrors
+        expr: |
+          (
+            sum by (exchange) (rate(alphalynx_exchange_api_requests_total{outcome!="ok"}[2m]))
+            /
+            clamp_min(sum by (exchange) (rate(alphalynx_exchange_api_requests_total[2m])), 0.001)
+          ) > 0.2
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "交易所连续报错 ({{ $labels.exchange }})"
+          description: "{{ $labels.exchange }} 近 2 分钟 API 错误率超过 20%，风控引擎将触发交易所暂停保护。"
+
+      - alert: MarketDataInterrupted
+        expr: (time() - alphalynx_market_last_tick_timestamp_seconds) > 30
+        for: 10s
+        labels:
+          severity: critical
+        annotations:
+          summary: "公共行情中断超过 30 秒 ({{ $labels.exchange }})"
+          description: "公共行情收集器超过 30 秒未收到 {{ $labels.exchange }} 推送数据，请检查 WS 连接与回补任务。"
+
+      - alert: PrivateStreamsMassDisconnect
+        expr: delta(alphalynx_private_active_connections[2m]) < -5 or sum(rate(alphalynx_private_ws_reconnect_total[2m])) > 0.5
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "私有数据流大面积断开或频繁重连"
+          description: "过去 2 分钟活跃私有 WebSocket 连接显著下跌或重连率飙升，请检查出口网络与分片进程。"
+
+      - alert: RealtimePushP95High
+        expr: histogram_quantile(0.95, sum by (le, exchange) (rate(alphalynx_realtime_e2e_latency_ms_bucket[5m]))) > 1000
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "端到端实时推送 P95 延迟超过 1 秒 ({{ $labels.exchange }})"
+          description: "交易所事件到 Centrifugo 推送端到端 P95 延迟大于 1000ms，已超出 SLA 目标（<500ms）。"
+
+      - alert: RadarStoppedUpdating
+        expr: (time() - alphalynx_radar_last_update_timestamp_seconds) > 120
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "机会雷达 Lynx Radar 停止更新超过 120 秒"
+          description: "雷达因子滚动计算任务停滞，请检查 radar 进程与 Redis Streams 积压情况。"
+
+      - alert: DiskOrDatabaseCapacityHigh
+        expr: (node_filesystem_avail_bytes{mountpoint="/host"} / node_filesystem_size_bytes{mountpoint="/host"}) < 0.15 or pg_database_size_bytes{datname="alphalynx"} > 85899345920
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "磁盘可用空间低于 15% 或 PostgreSQL 数据库容量告警"
+          description: "宿主机磁盘剩余不足 15% 或 TimescaleDB 库容量突破 80GiB 阈值，请及时清理/扩容。"
+
+      - alert: RiskCircuitBreakerTriggered
+        expr: increase(alphalynx_circuit_breaker_triggers_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Lynx Shield 触发风控熔断 ({{ $labels.scope }} / {{ $labels.mode }})"
+          description: "系统已执行风控熔断保护动作，请查看 risk_events 审计记录确认账户安全。"
+
+      - alert: MultiExchangeOrDexFeedDegraded
+        expr: increase(alphalynx_private_ws_reconnect_total{exchange=~"bybit|bitget|gate|deribit|hyperliquid"}[5m]) > 5
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "扩展交易所或 Hyperliquid DEX WebSocket 频繁重连 ({{ $labels.exchange }})"
+          description: "过去 5 分钟扩展交易所或链上 DEX 发生超过 5 次 WS 重连，请检查节点网络与限频状态。"
+
+      - alert: DataHubCollectorStalled
+        expr: (time() - alphalynx_datahub_last_ingest_timestamp_seconds) > 1800
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "DataHub 2.0 外部全维指标采集超时"
+          description: "CoinGecko / DefiLlama / 合成全景指标超过 30 分钟未更新，请检查 arq 任务队列与外部限频。"
+
+      - alert: AiResearchMultipleTestingDrift
+        expr: increase(alphalynx_ai_research_rejected_trials_total[15m]) > 20
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "AI 量化研究员过拟合拒绝率偏高"
+          description: "过去 15 分钟大量 AI 候选假设在样本外 Walk-Forward 或多重检验惩罚阶段被淘汰，建议核查提示词或因子池。"

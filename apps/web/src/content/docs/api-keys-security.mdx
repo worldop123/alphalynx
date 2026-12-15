@@ -1,0 +1,19 @@
+---
+title: "API Key 安全规范与非托管架构"
+description: "了解 AES-256-GCM 信封加密、提现权限阻断检测、IP 白名单与 PostgreSQL RLS 行级隔离。"
+category: "安全白皮书"
+date: "2026-12-14"
+readTime: "6 min"
+author: "AlphaLynx Security"
+---
+
+## 资产始终保留在用户自有账户
+
+AlphaLynx · 灵犀是纯粹的自动化交易调度与风控 SaaS 平台，不提供资金托管、充提或资金池归集功能。
+
+## 凭证全链路防护机制
+
+1. **绑定权限强校验**：每次绑定与定期巡检均调用交易所官方权限接口，若 `withdraw === true` 立即阻断并提示用户在交易所关闭该权限。
+2. **信封加密（Envelope Encryption）**：每条账户凭证都会生成独立的 256 位随机 DEK（Data Encryption Key）进行 `AES-256-GCM` 认证加密，DEK 本身由 KMS / HashiCorp Vault 主密钥封装存储。
+3. **最小特权解密**：`api` 服务永远不解密 Secret / Passphrase，仅返回前 4 位与后 4 位脱敏指纹；仅有隔离运行在交易引擎内部网络中的 `engine` 进程可在内存中签名委托请求。
+4. **防自成交与行级隔离**：多租户数据表全部启用 PostgreSQL RLS（Row-Level Security），同时在跨账户/多机器人协同场景下开启合规级防自成交检查。

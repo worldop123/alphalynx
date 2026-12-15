@@ -1,0 +1,981 @@
+"""多 worker 机器人运行时引擎：分片调度、心跳接管、启动对账、幽灵仓位检测与控制指令消费。"""
+
+import asyncio
+import contextlib
+import json
+import secrets
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime
+from decimal import Decimal
+from typing import Any
+
+from alphalynx_shared.db.models import Bot, BotEvent, BotFill, BotLog, BotOrder, ExchangeAccount
+from alphalynx_shared.enums import (
+    AccountEnvironment,
+    BotStatus,
+    ExchangeId,
+    MarketType,
+    RiskDecision,
+)
+from alphalynx_shared.logging import bind_log_context, get_logger
+from alphalynx_shared.types import ONE, ZERO, to_utc_ms, utc_now
+from pydantic import BaseModel, Field
+from redis.asyncio import Redis
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from alphalynx_engine.core.events import (
+    AISignalEvent,
+    BarEvent,
+    FillEvent,
+    FundingEvent,
+    OrderBookEvent,
+    OrderUpdateEvent,
+    StrategyEvent,
+    TickEvent,
+    TimerEvent,
+)
+from alphalynx_engine.core.execution_gateway import (
+    BotExecutionGateway,
+    GatewayDispatchOutcome,
+    ShadowPaperBroker,
+)
+from alphalynx_engine.core.pnl_tracker import BotPnlTracker
+from alphalynx_engine.core.registry import StrategyRegistry, get_strategy_registry
+from alphalynx_engine.core.state_machine import BotStateMachine
+from alphalynx_engine.core.strategy import BaseStrategy, CoreStrategyContext
+from alphalynx_engine.exchanges.base import ExchangeAdapter
+from alphalynx_engine.exchanges.credentials import EngineAccountDecryptor
+from alphalynx_engine.exchanges.factory import ExchangeAdapterFactory
+from alphalynx_engine.realtime.events import channel_for_bot, channel_for_user
+from alphalynx_engine.realtime.normalizer import EventNormalizer
+from alphalynx_engine.risk.models import AccountRiskSnapshot, OrderIntent, RiskPolicy
+from alphalynx_engine.risk.shield import LynxShield
+from alphalynx_engine.streams.pool_manager import ConsistentHashRing, RedisDistributedLock
+
+logger = get_logger(__name__)
+
+BOT_COMMAND_STREAM = "alphalynx:bot:commands"
+
+
+class BotControlCommand(BaseModel):
+    """通过 Redis Streams 下发的机器人控制指令。"""
+
+    command_id: str = Field(default_factory=lambda: uuid.uuid4().hex)
+    bot_id: str = Field(min_length=1)
+    action: str = Field(pattern="^(start|pause|stop|update_params|emergency_close)$")
+    params: dict[str, Any] = Field(default_factory=dict)
+    reason: str = Field(default="control_command")
+    issued_at_ms: int = Field(default_factory=lambda: to_utc_ms(utc_now()))
+
+
+async def publish_bot_command(
+    redis_client: Redis,
+    command: BotControlCommand,
+    *,
+    stream_key: str = BOT_COMMAND_STREAM,
+) -> str:
+    """将控制指令写入 Redis Streams 供目标 BotRunner worker 消费。"""
+    entry_id = await redis_client.xadd(
+        stream_key,
+        {"command": command.model_dump_json()},
+        maxlen=20000,
+        approximate=True,
+    )
+    return entry_id.decode() if isinstance(entry_id, bytes) else str(entry_id)
+
+
+def _resolve_active_status(bot: Bot, env: AccountEnvironment) -> BotStatus:
+    """根据运行环境与模式决定启动或恢复后的目标运行状态（paper/running）。"""
+    sim_envs = {
+        AccountEnvironment.DEMO,
+        AccountEnvironment.TESTNET,
+        AccountEnvironment.SHADOW,
+    }
+    return BotStatus.PAPER if env in sim_envs and bot.mode == "paper" else BotStatus.RUNNING
+
+
+@dataclass(frozen=True, slots=True)
+class ReconcileReport:
+    """机器人启动或重连恢复对账报告（含幽灵仓位检测结果）。"""
+
+    bot_id: str
+    order_diffs: int
+    missing_fills_recovered: int
+    ghost_positions_detected: tuple[str, ...] = ()
+    repaired_positions: int = 0
+
+
+@dataclass(slots=True)
+class BotInstanceRuntime:
+    """单个托管中机器人的完整运行上下文、策略实例、风控网关与盈亏账本。"""
+
+    bot: Bot
+    strategy: BaseStrategy[Any]
+    ctx: CoreStrategyContext
+    gateway: BotExecutionGateway
+    pnl_tracker: BotPnlTracker
+    policy: RiskPolicy
+    environment: AccountEnvironment
+    adapter: ExchangeAdapter | None = None
+    shadow_broker: ShadowPaperBroker | None = None
+    day_start_equity: Decimal = ZERO
+    peak_equity: Decimal = ZERO
+    _session_factory: async_sessionmaker[AsyncSession] | None = None
+    _normalizer: EventNormalizer | None = None
+    _pending_outcomes: list[GatewayDispatchOutcome] = field(default_factory=list)
+
+    def build_risk_snapshot(self) -> AccountRiskSnapshot:
+        """基于最新实时权益生成风控检查账户快照。"""
+        eq = self.pnl_tracker.equity_usdt
+        if eq > self.peak_equity:
+            self.peak_equity = eq
+        daily_start = self.day_start_equity or self.pnl_tracker.allocated_capital
+        peak = self.peak_equity or self.pnl_tracker.allocated_capital
+        return AccountRiskSnapshot(
+            current_equity_usdt=eq,
+            peak_equity_usdt=peak,
+            daily_start_equity_usdt=daily_start,
+            daily_pnl_usdt=eq - daily_start,
+        )
+
+    async def handle_submitted_intent(self, intent: OrderIntent) -> GatewayDispatchOutcome:
+        """策略提交下单意图的唯一回调：强制过 Lynx Shield、执行并持久化订单/成交。"""
+        resting = self.shadow_broker.get_resting_refs() if self.shadow_broker is not None else ()
+        outcome = await self.gateway.execute_intent(
+            intent,
+            account=self.build_risk_snapshot(),
+            resting_orders=resting,
+        )
+        self._pending_outcomes.append(outcome)
+
+        if not outcome.approved:
+            if outcome.risk_result.decision == RiskDecision.CIRCUIT_BREAK:
+                async with self._open_session() as session:
+                    await BotStateMachine.transition(
+                        self.bot,
+                        BotStatus.CIRCUIT_BROKEN,
+                        reason=f"触发 Lynx Shield 风控熔断: {outcome.risk_result.reason}",
+                        session=session,
+                    )
+                await self._write_log(
+                    "ERROR",
+                    f"风控熔断触发已停止机器人: {outcome.risk_result.reason}",
+                )
+            elif outcome.risk_result.auto_pause_bot:
+                async with self._open_session() as session:
+                    if BotStateMachine.can_transition(self.bot.status, BotStatus.PAUSED):
+                        await BotStateMachine.transition(
+                            self.bot,
+                            BotStatus.PAUSED,
+                            reason=f"风控连续亏损触发自动暂停: {outcome.risk_result.reason}",
+                            session=session,
+                        )
+                await self._write_log(
+                    "WARNING",
+                    f"连续亏损触发机器人自动暂停 ({intent.symbol}): {outcome.risk_result.reason}",
+                )
+            else:
+                await self._write_log(
+                    "WARNING",
+                    f"风控拒绝下单 ({intent.symbol}): {outcome.risk_result.reason}",
+                )
+            return outcome
+
+        if outcome.order_event is not None:
+            await self._persist_order_and_fill(outcome.order_event, outcome.fill_event)
+        return outcome
+
+    @contextlib.asynccontextmanager
+    async def _open_session(self) -> Any:
+        if self._session_factory is None:
+            yield None
+            return
+        async with self._session_factory() as session, session.begin():
+            yield session
+
+    async def _write_log(
+        self,
+        level: str,
+        message: str,
+        *,
+        context: dict[str, Any] | None = None,
+    ) -> None:
+        if self._session_factory is not None:
+            async with self._session_factory() as session, session.begin():
+                session.add(
+                    BotLog(
+                        tenant_id=self.bot.tenant_id,
+                        user_id=self.bot.user_id,
+                        bot_id=self.bot.id,
+                        level=level,
+                        logger_name="bot_runner",
+                        message=message,
+                        context_json=dict(context or {}),
+                        logged_at=utc_now(),
+                    )
+                )
+
+    async def _persist_order_and_fill(
+        self,
+        order_ev: OrderUpdateEvent,
+        fill_ev: FillEvent | None,
+    ) -> None:
+        order_db_id: uuid.UUID | None = None
+        if self._session_factory is not None:
+            async with self._session_factory() as session, session.begin():
+                order_row = await self.pnl_tracker.persist_order(session, order_ev)
+                order_db_id = order_row.id
+
+        await self.strategy.on_order_update(order_ev)
+
+        if fill_ev is not None:
+            realized = self.pnl_tracker.apply_fill(fill_ev)
+            final_fill = FillEvent(
+                trade_id=fill_ev.trade_id,
+                order_id=fill_ev.order_id,
+                client_order_id=fill_ev.client_order_id,
+                symbol=fill_ev.symbol,
+                side=fill_ev.side,
+                price=fill_ev.price,
+                amount=fill_ev.amount,
+                fee=fill_ev.fee,
+                fee_currency=fill_ev.fee_currency,
+                realized_pnl=realized,
+                ts_ms=fill_ev.ts_ms,
+            )
+            if self._session_factory is not None:
+                async with self._session_factory() as session, session.begin():
+                    await self.pnl_tracker.persist_fill(
+                        session, final_fill, order_db_id=order_db_id
+                    )
+                    await self.pnl_tracker.persist_snapshot_and_bot_stats(session)
+            self._sync_ctx_positions()
+            await self.strategy.on_fill(final_fill)
+
+        await self.persist_strategy_state()
+        if self._normalizer is not None:
+            await self._normalizer.emit(
+                event_type="bot_order_update",
+                exchange=self.bot.exchange,
+                env=self.environment,
+                channel=channel_for_bot(str(self.bot.id)),
+                payload={
+                    "order_id": order_ev.order_id,
+                    "symbol": order_ev.symbol,
+                    "status": order_ev.status,
+                    "filled": str(order_ev.filled),
+                    "equity_usdt": str(self.pnl_tracker.equity_usdt),
+                    "return_pct": str(self.pnl_tracker.return_pct),
+                },
+                exchange_ts=order_ev.ts_ms or to_utc_ms(utc_now()),
+                user_id=str(self.bot.user_id),
+                bot_id=str(self.bot.id),
+                symbol=order_ev.symbol,
+            )
+
+    def _sync_ctx_positions(self) -> None:
+        positions = {sym: book.signed_qty for sym, book in self.pnl_tracker.positions.items()}
+        entries = {sym: book.avg_entry_price for sym, book in self.pnl_tracker.positions.items()}
+        self.ctx.sync_account_state(
+            equity_usdt=self.pnl_tracker.equity_usdt,
+            balances={"USDT": self.pnl_tracker.equity_usdt},
+            positions=positions,
+            avg_entry_prices=entries,
+        )
+
+    async def persist_strategy_state(self) -> None:
+        """持久化策略 save_state() 到 bots.strategy_state_json。"""
+        saved = self.strategy.save_state()
+        self.bot.strategy_state_json = saved
+        if self._session_factory is not None:
+            async with self._session_factory() as session, session.begin():
+                row = await session.scalar(select(Bot).where(Bot.id == self.bot.id))
+                if row is not None:
+                    row.strategy_state_json = saved
+
+    async def dispatch_event(self, event: StrategyEvent) -> list[GatewayDispatchOutcome]:
+        """将 8 类标准事件分发至策略生命周期与影子盘撮合器。"""
+        self._pending_outcomes.clear()
+        with bind_log_context(user_id=str(self.bot.user_id), bot_id=str(self.bot.id)):
+            if isinstance(event, BarEvent):
+                self.ctx.ingest_bar(event)
+                self.pnl_tracker.on_mark_price(event.symbol, event.close)
+                if self.shadow_broker is not None:
+                    matched = self.shadow_broker.on_market_price(
+                        symbol=event.symbol,
+                        high=event.high,
+                        low=event.low,
+                        ts_ms=event.open_time_ms,
+                    )
+                    for ord_ev, fill_ev in matched:
+                        await self._persist_order_and_fill(ord_ev, fill_ev)
+                await self.strategy.on_bar(event)
+
+            elif isinstance(event, TickEvent):
+                self.ctx.ingest_tick(event)
+                self.pnl_tracker.on_mark_price(event.symbol, event.last)
+                if self.shadow_broker is not None:
+                    matched = self.shadow_broker.on_market_price(
+                        symbol=event.symbol,
+                        high=event.last,
+                        low=event.last,
+                        bid=event.bid,
+                        ask=event.ask,
+                        ts_ms=event.ts_ms,
+                    )
+                    for ord_ev, fill_ev in matched:
+                        await self._persist_order_and_fill(ord_ev, fill_ev)
+                await self.strategy.on_tick(event)
+
+            elif isinstance(event, OrderBookEvent):
+                self.ctx.ingest_orderbook(event)
+                await self.strategy.on_orderbook(event)
+
+            elif isinstance(event, FundingEvent):
+                self.ctx.ingest_funding(event)
+                if event.mark_price is not None:
+                    self.pnl_tracker.on_mark_price(event.symbol, event.mark_price)
+                    if self.shadow_broker is not None:
+                        fee = self.shadow_broker.apply_funding_rate(
+                            symbol=event.symbol,
+                            funding_rate=event.funding_rate,
+                            mark_price=event.mark_price,
+                        )
+                        if fee != ZERO:
+                            self.pnl_tracker.on_funding_fee(fee)
+                await self.strategy.on_funding(event)
+
+            elif isinstance(event, OrderUpdateEvent):
+                await self._persist_order_and_fill(event, None)
+
+            elif isinstance(event, FillEvent):
+                await self._persist_order_and_fill(
+                    OrderUpdateEvent(
+                        order_id=event.order_id,
+                        client_order_id=event.client_order_id,
+                        symbol=event.symbol,
+                        side=event.side,
+                        order_type="market",
+                        status="filled",
+                        amount=event.amount,
+                        filled=event.amount,
+                        average_price=event.price,
+                        ts_ms=event.ts_ms,
+                    ),
+                    event,
+                )
+
+            elif isinstance(event, TimerEvent):
+                await self.strategy.on_timer(event)
+                if self._session_factory is not None:
+                    async with self._session_factory() as session, session.begin():
+                        await self.pnl_tracker.persist_snapshot_and_bot_stats(session)
+
+            elif isinstance(event, AISignalEvent):
+                await self.strategy.on_ai_signal(event)
+
+        return list(self._pending_outcomes)
+
+    async def emergency_close_all(self, *, reason: str) -> list[GatewayDispatchOutcome]:
+        """紧急平仓：撤消挂单并以 reduce_only 市价全平全部持仓（仍受风控审计）。"""
+        await self.gateway.cancel_all(None)
+        outcomes: list[GatewayDispatchOutcome] = []
+        for sym, book in list(self.pnl_tracker.positions.items()):
+            if book.signed_qty == ZERO:
+                continue
+            out = await self.ctx.close_position(sym)
+            if isinstance(out, GatewayDispatchOutcome):
+                outcomes.append(out)
+
+        if self._session_factory is not None:
+            async with self._session_factory() as session, session.begin():
+                await BotStateMachine.transition(
+                    self.bot,
+                    BotStatus.STOPPED,
+                    reason=f"紧急平仓触发: {reason}",
+                    session=session,
+                )
+                session.add(
+                    BotEvent(
+                        tenant_id=self.bot.tenant_id,
+                        user_id=self.bot.user_id,
+                        bot_id=self.bot.id,
+                        event_type="emergency_close",
+                        reason=reason,
+                        payload_json={"closed_orders": len(outcomes)},
+                        occurred_at=utc_now(),
+                    )
+                )
+        await self.strategy.on_stop()
+        return outcomes
+
+
+class BotWorkerManager:
+    """多进程分布式机器人运行时管理器：分片、心跳接管、启动对账与控制指令消费。"""
+
+    def __init__(
+        self,
+        *,
+        worker_id: str,
+        redis_client: Redis,
+        session_factory: async_sessionmaker[AsyncSession] | None = None,
+        decryptor: EngineAccountDecryptor | None = None,
+        registry: StrategyRegistry | None = None,
+        normalizer: EventNormalizer | None = None,
+        shield: LynxShield | None = None,
+        heartbeat_ttl_seconds: int = 15,
+        lock_ttl_seconds: int = 15,
+        adapter_override: ExchangeAdapter | None = None,
+    ) -> None:
+        self.worker_id = worker_id
+        self._redis = redis_client
+        self._session_factory = session_factory
+        self._decryptor = decryptor
+        self._registry = registry or get_strategy_registry()
+        self._normalizer = normalizer
+        self._shield = shield or LynxShield(signing_secret=secrets.token_urlsafe(32))
+        self._heartbeat_ttl = heartbeat_ttl_seconds
+        self._lock_ttl = lock_ttl_seconds
+        self._adapter_override = adapter_override
+
+        self._active_workers: list[str] = [worker_id]
+        self._ring = ConsistentHashRing([worker_id])
+        self._runtimes: dict[str, BotInstanceRuntime] = {}
+        self._locks: dict[str, RedisDistributedLock] = {}
+        self._cmd_cursor = "0-0"
+
+    # ------------------------------------------------------------------
+    # 心跳与崩溃接管
+    # ------------------------------------------------------------------
+    async def beat_heartbeat(self) -> None:
+        """向 Redis 注册并刷新当前 worker 心跳；过期未续期即判定崩溃并由其他 worker 接管。"""
+        await self._redis.set(
+            f"bot:worker:heartbeat:{self.worker_id}",
+            str(to_utc_ms(utc_now())),
+            ex=self._heartbeat_ttl,
+        )
+        raw_members = await self._redis.get("bot:workers:list")
+        members: list[str] = []
+        if raw_members is not None:
+            txt = raw_members.decode() if isinstance(raw_members, bytes) else str(raw_members)
+            members = list(json.loads(txt))
+        if self.worker_id not in members:
+            members.append(self.worker_id)
+            await self._redis.set("bot:workers:list", json.dumps(sorted(set(members))))
+
+    async def refresh_cluster_workers(self) -> list[str]:
+        """探测集群所有存活 worker，剔除心跳超时崩溃节点并重建一致性哈希环。"""
+        raw_members = await self._redis.get("bot:workers:list")
+        candidates: list[str] = [self.worker_id]
+        if raw_members is not None:
+            txt = raw_members.decode() if isinstance(raw_members, bytes) else str(raw_members)
+            candidates = list(set(json.loads(txt)) | {self.worker_id})
+
+        alive: list[str] = []
+        for wid in sorted(candidates):
+            hb = await self._redis.get(f"bot:worker:heartbeat:{wid}")
+            if hb is not None or wid == self.worker_id:
+                alive.append(wid)
+
+        if alive != self._active_workers:
+            self._active_workers = alive
+            self._ring = ConsistentHashRing(alive)
+            await self._redis.set("bot:workers:list", json.dumps(alive))
+        return alive
+
+    def owns_bot(self, bot_id: str) -> bool:
+        return self._ring.get_node(bot_id) == self.worker_id
+
+    def get_runtime(self, bot_id: str) -> BotInstanceRuntime | None:
+        return self._runtimes.get(bot_id)
+
+    # ------------------------------------------------------------------
+    # 启动/恢复对账与“幽灵仓位”检测
+    # ------------------------------------------------------------------
+    async def reconcile_bot_on_start(
+        self,
+        runtime: BotInstanceRuntime,
+    ) -> ReconcileReport:
+        """启动/接管恢复时对比交易所挂单/持仓/成交与本地账本，检测幽灵仓位并修复告警。"""
+        bot_id = str(runtime.bot.id)
+        if runtime.environment == AccountEnvironment.SHADOW or runtime.adapter is None:
+            return ReconcileReport(bot_id=bot_id, order_diffs=0, missing_fills_recovered=0)
+
+        ex_orders, ex_positions, ex_trades = await asyncio.gather(
+            runtime.adapter.fetch_open_orders(),
+            runtime.adapter.fetch_positions(),
+            runtime.adapter.fetch_my_trades(limit=50),
+        )
+        tracked_symbols = set(runtime.bot.symbols_json or [runtime.bot.symbol])
+        order_diffs = 0
+        fills_recovered = 0
+        ghosts: list[str] = []
+        repaired_pos = 0
+
+        if self._session_factory is not None:
+            async with self._session_factory() as session, session.begin():
+                # 1. 对账本地活跃订单 vs 交易所挂单
+                local_open = (
+                    await session.scalars(
+                        select(BotOrder).where(
+                            BotOrder.bot_id == runtime.bot.id,
+                            BotOrder.status.in_(["open", "submitted", "partially_filled"]),
+                        )
+                    )
+                ).all()
+                ex_order_ids = {o.order_id for o in ex_orders}
+                for lo in local_open:
+                    if lo.exchange_order_id and lo.exchange_order_id not in ex_order_ids:
+                        order_diffs += 1
+                        lo.status = "reconciled_closed"
+
+                for eo in ex_orders:
+                    if eo.symbol not in tracked_symbols:
+                        continue
+                    found = await session.scalar(
+                        select(BotOrder).where(BotOrder.exchange_order_id == eo.order_id)
+                    )
+                    if found is None:
+                        order_diffs += 1
+                        await runtime.pnl_tracker.persist_order(
+                            session,
+                            OrderUpdateEvent(
+                                order_id=eo.order_id,
+                                client_order_id=eo.client_order_id,
+                                symbol=eo.symbol,
+                                side=eo.side,
+                                order_type=eo.order_type,
+                                status=eo.status,
+                                amount=eo.amount,
+                                filled=eo.filled,
+                                price=eo.price,
+                                average_price=eo.average_price,
+                                ts_ms=to_utc_ms(eo.updated_at),
+                            ),
+                        )
+
+                # 2. 对账缺失成交记录
+                for tr in ex_trades:
+                    if tr.symbol not in tracked_symbols:
+                        continue
+                    existing_fill = await session.scalar(
+                        select(BotFill).where(
+                            BotFill.bot_id == runtime.bot.id,
+                            BotFill.exchange_trade_id == tr.trade_id,
+                        )
+                    )
+                    if existing_fill is None:
+                        fills_recovered += 1
+                        await runtime.pnl_tracker.persist_fill(
+                            session,
+                            FillEvent(
+                                trade_id=tr.trade_id,
+                                order_id=tr.order_id,
+                                client_order_id=None,
+                                symbol=tr.symbol,
+                                side=tr.side,
+                                price=tr.price,
+                                amount=tr.amount,
+                                fee=tr.fee,
+                                fee_currency=tr.fee_currency,
+                                realized_pnl=ZERO,
+                                ts_ms=to_utc_ms(tr.timestamp),
+                            ),
+                        )
+
+                # 3. 检测幽灵仓位（交易所存在未追踪仓位，或本地存在而交易所为空）
+                ex_pos_map: dict[str, Decimal] = {}
+                ex_entry_map: dict[str, Decimal] = {}
+                for pos in ex_positions:
+                    if pos.symbol not in tracked_symbols:
+                        continue
+                    signed = (
+                        pos.contracts if pos.side.lower() in {"long", "buy"} else -pos.contracts
+                    )
+                    ex_pos_map[pos.symbol] = ex_pos_map.get(pos.symbol, ZERO) + signed
+                    ex_entry_map[pos.symbol] = pos.entry_price
+
+                all_syms = tracked_symbols | set(ex_pos_map.keys())
+                for sym in sorted(all_syms):
+                    ex_qty = ex_pos_map.get(sym, ZERO)
+                    local_book = runtime.pnl_tracker.positions.get(sym)
+                    local_qty = local_book.signed_qty if local_book else ZERO
+                    if ex_qty != local_qty:
+                        ghosts.append(sym)
+                        repaired_pos += 1
+                        book = runtime.pnl_tracker.positions.setdefault(
+                            sym,
+                            runtime.pnl_tracker.positions.get(sym)
+                            or type(next(iter(runtime.pnl_tracker.positions.values())))(symbol=sym)
+                            if runtime.pnl_tracker.positions
+                            else _make_book(sym),
+                        )
+                        book.signed_qty = ex_qty
+                        book.avg_entry_price = ex_entry_map.get(sym, book.avg_entry_price)
+
+                if ghosts or order_diffs > 0 or fills_recovered > 0:
+                    msg = (
+                        f"对账修复: order_diffs={order_diffs}, "
+                        f"fills_recovered={fills_recovered}, ghost_positions={ghosts}"
+                    )
+                    session.add(
+                        BotEvent(
+                            tenant_id=runtime.bot.tenant_id,
+                            user_id=runtime.bot.user_id,
+                            bot_id=runtime.bot.id,
+                            event_type="ghost_position_detected" if ghosts else "reconcile_diff",
+                            reason=msg,
+                            payload_json={
+                                "order_diffs": order_diffs,
+                                "fills_recovered": fills_recovered,
+                                "ghost_positions": ghosts,
+                            },
+                            occurred_at=utc_now(),
+                        )
+                    )
+                    session.add(
+                        BotLog(
+                            tenant_id=runtime.bot.tenant_id,
+                            user_id=runtime.bot.user_id,
+                            bot_id=runtime.bot.id,
+                            level="WARNING",
+                            logger_name="bot_reconciler",
+                            message=msg,
+                            context_json={"ghost_positions": ghosts},
+                            logged_at=utc_now(),
+                        )
+                    )
+                    if runtime._normalizer is not None:
+                        await runtime._normalizer.emit(
+                            event_type="bot_ghost_position_alert" if ghosts else "bot_reconciled",
+                            exchange=runtime.bot.exchange,
+                            env=runtime.environment,
+                            channel=channel_for_user(str(runtime.bot.user_id)),
+                            payload={
+                                "bot_id": bot_id,
+                                "ghost_positions": ghosts,
+                                "order_diffs": order_diffs,
+                                "fills_recovered": fills_recovered,
+                            },
+                            user_id=str(runtime.bot.user_id),
+                            bot_id=bot_id,
+                        )
+                runtime._sync_ctx_positions()
+
+        return ReconcileReport(
+            bot_id=bot_id,
+            order_diffs=order_diffs,
+            missing_fills_recovered=fills_recovered,
+            ghost_positions_detected=tuple(ghosts),
+            repaired_positions=repaired_pos,
+        )
+
+    # ------------------------------------------------------------------
+    # 启动/停止/同步托管机器人
+    # ------------------------------------------------------------------
+    async def start_bot(
+        self,
+        bot: Bot,
+        *,
+        policy: RiskPolicy,
+        reason: str = "worker_start",
+    ) -> BotInstanceRuntime | None:
+        """校验分片归属、获取分布式锁、恢复策略状态并完成对账后启动机器人。"""
+        bot_id = str(bot.id)
+        if not self.owns_bot(bot_id):
+            return None
+        if bot_id in self._runtimes:
+            return self._runtimes[bot_id]
+
+        lock = RedisDistributedLock(
+            self._redis, f"lock:bot_runner:{bot_id}", self.worker_id, ttl_seconds=self._lock_ttl
+        )
+        if not await lock.acquire():
+            return None
+
+        try:
+            env = AccountEnvironment(bot.environment)
+            strategy = self._registry.instantiate(bot.strategy_code, bot.strategy_params)
+            if bot.strategy_state_json:
+                strategy.load_state(bot.strategy_state_json)
+
+            adapter: ExchangeAdapter | None = self._adapter_override
+            shadow_broker: ShadowPaperBroker | None = None
+            if env == AccountEnvironment.SHADOW:
+                shadow_broker = ShadowPaperBroker(
+                    initial_capital_usdt=bot.allocated_equity_usdt or Decimal("10000")
+                )
+            elif (
+                adapter is None
+                and self._decryptor is not None
+                and bot.exchange_account_id
+                and self._session_factory is not None
+            ):
+                async with self._session_factory() as session:
+                    acc = await session.scalar(
+                        select(ExchangeAccount).where(ExchangeAccount.id == bot.exchange_account_id)
+                    )
+                    if acc is not None:
+                        adapter = await ExchangeAdapterFactory.from_encrypted_account(
+                            acc, decryptor=self._decryptor, bot_id=bot_id
+                        )
+
+            gateway = BotExecutionGateway(
+                shield=self._shield,
+                policy=policy,
+                environment=env,
+                adapter=adapter,
+                shadow_broker=shadow_broker,
+            )
+            pnl_tracker = BotPnlTracker(
+                bot_id=bot_id,
+                tenant_id=str(bot.tenant_id),
+                user_id=str(bot.user_id),
+                exchange=bot.exchange,
+                env=env.value,
+                allocated_capital=bot.allocated_equity_usdt,
+                exchange_account_id=(
+                    str(bot.exchange_account_id) if bot.exchange_account_id else None
+                ),
+            )
+            pnl_tracker.realized_pnl = bot.realized_pnl_usdt
+            pnl_tracker.total_fees = bot.total_fees_usdt
+            pnl_tracker.total_funding = bot.total_funding_usdt
+            pnl_tracker.peak_equity = max(bot.peak_equity_usdt, bot.allocated_equity_usdt)
+
+            symbols = bot.symbols_json or [bot.symbol]
+            runtime_holder: list[BotInstanceRuntime] = []
+
+            async def _submit(intent: OrderIntent) -> GatewayDispatchOutcome:
+                return await runtime_holder[0].handle_submitted_intent(intent)
+
+            ctx = CoreStrategyContext(
+                tenant_id=str(bot.tenant_id),
+                user_id=str(bot.user_id),
+                bot_id=bot_id,
+                credential_id=str(bot.credential_id),
+                exchange=ExchangeId(bot.exchange),
+                environment=env,
+                market_type=MarketType(bot.market_type),
+                symbols=symbols,
+                strategy_key=bot.strategy_code,
+                allocated_capital=bot.allocated_equity_usdt,
+                leverage=ONE,
+                submit_order_fn=_submit,
+                cancel_all_fn=gateway.cancel_all,
+            )
+            strategy.bind_context(ctx)
+            await strategy.on_init()
+
+            runtime = BotInstanceRuntime(
+                bot=bot,
+                strategy=strategy,
+                ctx=ctx,
+                gateway=gateway,
+                pnl_tracker=pnl_tracker,
+                policy=policy,
+                environment=env,
+                adapter=adapter,
+                shadow_broker=shadow_broker,
+                day_start_equity=bot.allocated_equity_usdt,
+                peak_equity=pnl_tracker.peak_equity,
+                _session_factory=self._session_factory,
+                _normalizer=self._normalizer,
+            )
+            runtime_holder.append(runtime)
+
+            await self.reconcile_bot_on_start(runtime)
+
+            target_status = _resolve_active_status(bot, env)
+            if self._session_factory is not None:
+                async with self._session_factory() as session, session.begin():
+                    db_bot = await session.scalar(select(Bot).where(Bot.id == bot.id))
+                    target_obj = db_bot or bot
+                    if BotStateMachine.can_transition(target_obj.status, target_status):
+                        await BotStateMachine.transition(
+                            target_obj, target_status, reason=reason, session=session
+                        )
+                        bot.status = target_obj.status
+            elif BotStateMachine.can_transition(bot.status, target_status):
+                await BotStateMachine.transition(bot, target_status, reason=reason)
+
+            await strategy.on_start()
+            self._runtimes[bot_id] = runtime
+            self._locks[bot_id] = lock
+            return runtime
+        except Exception:
+            if adapter is not None and self._adapter_override is None:
+                with contextlib.suppress(Exception):
+                    await adapter.close()
+            await lock.release()
+            raise
+
+    async def stop_bot(self, bot_id: str, *, reason: str = "worker_stop") -> bool:
+        runtime = self._runtimes.pop(bot_id, None)
+        lock = self._locks.pop(bot_id, None)
+        if runtime is None:
+            if lock is not None:
+                await lock.release()
+            return False
+        try:
+            await runtime.strategy.on_stop()
+            await runtime.persist_strategy_state()
+            if self._session_factory is not None:
+                async with self._session_factory() as session, session.begin():
+                    db_bot = await session.scalar(select(Bot).where(Bot.id == runtime.bot.id))
+                    if db_bot is not None and BotStateMachine.can_transition(
+                        db_bot.status, BotStatus.STOPPED
+                    ):
+                        await BotStateMachine.transition(
+                            db_bot, BotStatus.STOPPED, reason=reason, session=session
+                        )
+                        runtime.bot.status = db_bot.status
+            elif BotStateMachine.can_transition(runtime.bot.status, BotStatus.STOPPED):
+                await BotStateMachine.transition(runtime.bot, BotStatus.STOPPED, reason=reason)
+            if runtime.adapter is not None and self._adapter_override is None:
+                await runtime.adapter.close()
+        finally:
+            if lock is not None:
+                await lock.release()
+        return True
+
+    async def handle_control_command(
+        self,
+        cmd: BotControlCommand,
+        *,
+        policy_lookup: dict[str, RiskPolicy] | None = None,
+    ) -> bool:
+        """处理单个 Redis Streams 控制指令（start/pause/stop/update_params/emergency_close）。"""
+        runtime = self._runtimes.get(cmd.bot_id)
+        if cmd.action == "start":
+            if runtime is not None and runtime.bot.status == BotStatus.PAUSED.value:
+                target_status = _resolve_active_status(runtime.bot, runtime.environment)
+                async with runtime._open_session() as session:
+                    await BotStateMachine.transition(
+                        runtime.bot, target_status, reason=cmd.reason, session=session
+                    )
+                await runtime.strategy.on_start()
+                return True
+            if runtime is None and self._session_factory is not None:
+                async with self._session_factory() as session:
+                    bot_row = await session.scalar(
+                        select(Bot).where(Bot.id == uuid.UUID(cmd.bot_id))
+                    )
+                if bot_row is not None and self.owns_bot(cmd.bot_id):
+                    pol = (policy_lookup or {}).get(cmd.bot_id, _default_steady_policy())
+                    started = await self.start_bot(bot_row, policy=pol, reason=cmd.reason)
+                    return started is not None
+            return runtime is not None
+
+        if runtime is None:
+            return False
+
+        if cmd.action == "pause":
+            async with runtime._open_session() as session:
+                await BotStateMachine.transition(
+                    runtime.bot, BotStatus.PAUSED, reason=cmd.reason, session=session
+                )
+            await runtime.strategy.on_stop()
+            await runtime.persist_strategy_state()
+            return True
+
+        if cmd.action == "stop":
+            return await self.stop_bot(cmd.bot_id, reason=cmd.reason)
+
+        if cmd.action == "update_params":
+            runtime.strategy.update_params(cmd.params)
+            if self._session_factory is not None:
+                async with self._session_factory() as session, session.begin():
+                    db_bot = await session.scalar(select(Bot).where(Bot.id == runtime.bot.id))
+                    if db_bot is not None:
+                        merged = dict(db_bot.strategy_params)
+                        merged.update(cmd.params)
+                        db_bot.strategy_params = merged
+                    session.add(
+                        BotEvent(
+                            tenant_id=runtime.bot.tenant_id,
+                            user_id=runtime.bot.user_id,
+                            bot_id=runtime.bot.id,
+                            event_type="control_command",
+                            reason=f"热更新参数: {cmd.reason}",
+                            payload_json=dict(cmd.params),
+                            occurred_at=utc_now(),
+                        )
+                    )
+            return True
+
+        if cmd.action == "emergency_close":
+            await runtime.emergency_close_all(reason=cmd.reason)
+            if runtime.adapter is not None and self._adapter_override is None:
+                with contextlib.suppress(Exception):
+                    await runtime.adapter.close()
+            lock = self._locks.pop(cmd.bot_id, None)
+            self._runtimes.pop(cmd.bot_id, None)
+            if lock is not None:
+                await lock.release()
+            return True
+
+        return False
+
+    async def consume_commands_once(
+        self,
+        *,
+        stream_key: str = BOT_COMMAND_STREAM,
+        group_name: str = "bot-runners",
+        policy_lookup: dict[str, RiskPolicy] | None = None,
+    ) -> int:
+        """从 Redis Streams 消费并执行一批控制指令。"""
+        with contextlib.suppress(Exception):
+            await self._redis.xgroup_create(
+                name=stream_key, groupname=group_name, id="0-0", mkstream=True
+            )
+        records: Any = await self._redis.xreadgroup(
+            groupname=group_name,
+            consumername=self.worker_id,
+            streams={stream_key: ">"},
+            count=50,
+            block=10,
+        )
+        handled = 0
+        ack_ids: list[str] = []
+        for _stream, entries in records or []:
+            for raw_id, fields in entries:
+                eid = raw_id.decode() if isinstance(raw_id, bytes) else str(raw_id)
+                raw_cmd = fields.get(b"command") or fields.get("command")
+                if raw_cmd is None:
+                    ack_ids.append(eid)
+                    continue
+                if isinstance(raw_cmd, bytes):
+                    raw_cmd = raw_cmd.decode("utf-8")
+                cmd = BotControlCommand.model_validate_json(str(raw_cmd))
+                if self.owns_bot(cmd.bot_id) or cmd.bot_id in self._runtimes:
+                    await self.handle_control_command(cmd, policy_lookup=policy_lookup)
+                    handled += 1
+                    ack_ids.append(eid)
+        if ack_ids:
+            await self._redis.xack(stream_key, group_name, *ack_ids)
+        return handled
+
+    async def shutdown(self) -> None:
+        for bot_id in list(self._runtimes.keys()):
+            await self.stop_bot(bot_id, reason="worker_shutdown")
+
+
+def _make_book(symbol: str) -> Any:
+    from alphalynx_engine.core.pnl_tracker import BotPositionBook
+
+    return BotPositionBook(symbol=symbol)
+
+
+def _default_steady_policy() -> RiskPolicy:
+    from alphalynx_shared.enums import TradingMode
+
+    return RiskPolicy.from_mode(TradingMode.STEADY)
+
+
+def make_datetime_from_ms(ts_ms: int) -> datetime:
+    from alphalynx_shared.types import from_utc_ms
+
+    return from_utc_ms(ts_ms)

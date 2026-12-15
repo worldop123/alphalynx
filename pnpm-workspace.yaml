@@ -1,0 +1,15 @@
+packages:
+  - "apps/*"
+  - "packages/*"
+
+allowBuilds:
+  esbuild: true
+  sharp: true
+  protobufjs: true
+  "@parcel/watcher": false
+  "@swc/core": false
+
+overrides:
+  postcss: ">=8.5.23"
+  next-intl: ">=4.9.2"
+  echarts: ">=6.1.0"

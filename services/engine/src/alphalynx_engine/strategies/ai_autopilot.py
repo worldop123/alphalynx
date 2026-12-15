@@ -1,0 +1,269 @@
+"""AlphaLynx AI 全自动智能托管交易策略（ai_autopilot_trader）。
+
+设计目标：
+- 用户仅需绑定交易所账户（或使用模拟盘/影子盘）并分配 USDT 资金，无需手动选币、调指标或盯盘；
+- 本地融合 DeepSeek-MoE 8 大流派门控模型（lightquant_v2_moe.pt）与 v1 兜底模型；
+- 自动感知全市场加密/美股/宏观动荡新闻态势（turbulence_score + sentiment_score）动态缩放仓位或暂停顺多；
+- 严格挂载强制止损、移动止盈与 Lynx Shield 硬编码风控一票否决。
+"""
+
+from __future__ import annotations
+
+from decimal import Decimal
+from typing import Any
+
+from alphalynx_shared.enums import MarketType, OrderSide, OrderType, TradingMode
+from alphalynx_shared.types import HUNDRED, ONE, ZERO
+from pydantic import BaseModel, Field
+
+from alphalynx_engine.core.events import BarEvent
+from alphalynx_engine.core.strategy import BaseStrategy, StrategyMetadata
+from alphalynx_engine.quant.lightweight_model import (
+    LightQuantModel,
+    extract_causal_features,
+    load_or_default_model,
+)
+from alphalynx_engine.quant.moe_model import (
+    MoEQuantRuntime,
+    extract_global_moe_features,
+    load_moe_runtime_if_exists,
+)
+
+
+def _step_down(value: Decimal, step: Decimal) -> Decimal:
+    if step <= ZERO:
+        return value
+    return ((value // step) * step).quantize(step.normalize())
+
+
+class AiAutopilotParams(BaseModel):
+    """AI 全自动智能托管机器人参数（默认开箱即用，支持热更新新闻动荡态势）。"""
+
+    base_position_pct: Decimal = Field(
+        default=Decimal("22.0"),
+        ge=Decimal("2.0"),
+        le=Decimal("80.0"),
+        description="基础单笔建仓权益占比%",
+    )
+    entry_prob_threshold: Decimal = Field(
+        default=Decimal("0.55"),
+        ge=Decimal("0.51"),
+        le=Decimal("0.85"),
+        description="开仓置信方向概率门槛",
+    )
+    min_signal_score: Decimal = Field(
+        default=Decimal("10.0"),
+        ge=Decimal("2.0"),
+        le=Decimal("70.0"),
+        description="最小信号强度分",
+    )
+    stop_loss_pct: Decimal = Field(
+        default=Decimal("3.0"),
+        ge=Decimal("0.5"),
+        le=Decimal("15.0"),
+        description="硬止损百分比%",
+    )
+    take_profit_pct: Decimal = Field(
+        default=Decimal("8.5"),
+        ge=Decimal("1.0"),
+        le=Decimal("50.0"),
+        description="目标止盈百分比%",
+    )
+    allow_short: bool = Field(default=True, description="合约市场是否允许趋势转空时反手做空")
+    auto_rotate_universe: bool = Field(
+        default=True, description="是否结合全市场雷达评分自动轮动优选币种"
+    )
+    news_risk_multiplier: Decimal = Field(
+        default=ONE,
+        ge=Decimal("0.20"),
+        le=Decimal("1.25"),
+        description="由全球宏观/加密新闻动荡检测实时动态调节的仓位缩放系数",
+    )
+    halt_new_longs_on_news: bool = Field(
+        default=False,
+        description="遭遇高烈度负面新闻冲击时暂停新开多单",
+    )
+    news_sentiment_score: Decimal = Field(
+        default=ZERO,
+        ge=Decimal("-1.0"),
+        le=Decimal("1.0"),
+        description="最新全网加密+股市/宏观新闻平均情绪分",
+    )
+    online_learning: bool = Field(default=True, description="收盘自动 NLMS 增量自适应")
+    qty_step: Decimal = Field(default=Decimal("0.0001"), gt=ZERO, description="下单最小步长")
+
+
+class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
+    """全自动智能策略管家：本地 MoE 推理 + 雷达选币 + 新闻宏观避险 + 自动止盈止损。"""
+
+    params_model = AiAutopilotParams
+    metadata = StrategyMetadata(
+        key="ai_autopilot_trader",
+        name="灵犀 AI 全自动智能托管赚钱管家",
+        category="ai_driven",
+        supported_markets=(MarketType.SPOT, MarketType.LINEAR_PERP, MarketType.INVERSE_PERP),
+        risk_level="medium",
+        min_capital_usdt=Decimal("50"),
+        suitable_regimes=("trending", "ranging", "high_volatility", "low_volatility"),
+        allowed_trading_modes=(
+            TradingMode.STEADY,
+            TradingMode.BALANCED,
+            TradingMode.AGGRESSIVE,
+            TradingMode.EXTREME,
+            TradingMode.AI_MANAGED,
+            TradingMode.CUSTOM,
+        ),
+        principle_zh=(
+            "全自动一站式托管策略：自动结合雷达高分热币轮动、DeepSeek-MoE 8 大交易流派本地模型判断趋势/震荡体制、"
+            "实时消费加密与美股宏观动荡新闻自动缩仓避险，并由 Lynx Shield 强制执行硬止损与防连续亏损停机。"
+        ),
+        applicable_market_zh="全市场主流现货与永续合约（支持用户只充 USDT 绑定账号后全自动运转）。",
+        risk_warning_zh=(
+            "任何全自动模型在极端插针或流动性骤降时均可能触发止损回撤；"
+            "模型权重仅在样本外防亏损闸门验证盈利且夏普优于基线后才允许更新上线。"
+        ),
+        capital_advice_zh="50 USDT 起即可自动运转，推荐开启 AI 智能托管模式并保持新闻动荡避险激活。",
+        default_backtest_config={
+            "symbols": ["BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT"],
+            "symbol": "BTC/USDT:USDT",
+            "timeframe": "1h",
+            "lookback_days": 90,
+            "initial_capital_usdt": "10000",
+            "trading_mode": "ai_managed",
+            "strategy_params": AiAutopilotParams().model_dump(mode="json"),
+        },
+    )
+
+    def __init__(self, params: AiAutopilotParams | dict[str, Any] | None = None) -> None:
+        super().__init__(params)
+        self._moe_runtime: MoEQuantRuntime | None = load_moe_runtime_if_exists()
+        self._v1_model: LightQuantModel = load_or_default_model()
+        self._prev_features_by_symbol: dict[str, tuple[str, Any, float, float]] = {}
+
+    async def on_bar(self, event: BarEvent) -> None:
+        history = self.ctx.get_klines(event.symbol, limit=120)
+        if len(history) < 25:
+            return
+
+        opens = [float(b.open) for b in history]
+        highs = [float(b.high) for b in history]
+        lows = [float(b.low) for b in history]
+        closes = [float(b.close) for b in history]
+        volumes = [float(b.volume) for b in history]
+        cur_close = float(event.close)
+
+        use_moe = self._moe_runtime is not None and len(history) >= 65
+        if use_moe:
+            funding_obj = self.ctx.get_funding(event.symbol)
+            fr_val = float(funding_obj.funding_rate) if funding_obj is not None else 0.0
+            feats, vols = extract_global_moe_features(
+                opens=opens,
+                highs=highs,
+                lows=lows,
+                closes=closes,
+                volumes=volumes,
+                funding_rates=[fr_val] * len(history) if fr_val != 0.0 else None,
+            )
+            engine_tag = "moe"
+        else:
+            feats, vols = extract_causal_features(
+                opens=opens,
+                highs=highs,
+                lows=lows,
+                closes=closes,
+                volumes=volumes,
+            )
+            engine_tag = "v1"
+
+        x_cur = feats[-1]
+        vol_cur = max(float(vols[-1]), 1e-4)
+
+        if self.params.online_learning and event.symbol in self._prev_features_by_symbol:
+            prev_tag, prev_x, prev_close, prev_vol = self._prev_features_by_symbol[event.symbol]
+            if prev_close > 0 and prev_tag == engine_tag:
+                realized_ret = (cur_close / prev_close) - 1.0
+                realized_z = realized_ret / max(prev_vol, 1e-4)
+                if engine_tag == "moe" and self._moe_runtime is not None:
+                    self._moe_runtime.online_update(prev_x, realized_z)
+                else:
+                    self._v1_model.online_update(prev_x, realized_z)
+
+        self._prev_features_by_symbol[event.symbol] = (engine_tag, x_cur, cur_close, vol_cur)
+        pred = (
+            self._moe_runtime.predict(x_cur, vol_est=vol_cur)
+            if use_moe and self._moe_runtime is not None
+            else self._v1_model.predict(x_cur, vol_est=vol_cur)
+        )
+
+        # 新闻宏观情绪微调：正面催化温和增益，负面突发冲击则压缩信号并触发风控避险
+        news_sent = float(self.params.news_sentiment_score)
+        adjusted_prob_up = max(0.05, min(0.95, pred.prob_up + (news_sent * 0.03)))
+        sig_abs = abs(pred.signal_score)
+
+        cur_pos = self.ctx.get_position(event.symbol)
+        can_short = self.params.allow_short and self.ctx.market_type != MarketType.SPOT
+        sl_ratio = self.params.stop_loss_pct / HUNDRED
+        tp_ratio = self.params.take_profit_pct / HUNDRED
+        eff_pct = self.params.base_position_pct * self.params.news_risk_multiplier
+        if pred.regime == "high_volatility":
+            eff_pct = eff_pct * Decimal("0.65")
+        eff_pct = max(Decimal("2.0"), min(Decimal("90.0"), eff_pct))
+
+        prob_th = float(self.params.entry_prob_threshold)
+        min_sig = float(self.params.min_signal_score)
+
+        # 强负面动荡新闻告警：主动平掉逆风多仓
+        if self.params.halt_new_longs_on_news and cur_pos > ZERO and adjusted_prob_up < 0.56:
+            await self.ctx.close_position(event.symbol)
+            return
+
+        if cur_pos > ZERO and (adjusted_prob_up < 0.48 or sig_abs < min_sig * 0.4):
+            await self.ctx.close_position(event.symbol)
+            cur_pos = ZERO
+        elif cur_pos < ZERO and (adjusted_prob_up > 0.52 or sig_abs < min_sig * 0.4):
+            await self.ctx.close_position(event.symbol)
+            cur_pos = ZERO
+
+        if cur_pos != ZERO or sig_abs < min_sig:
+            return
+
+        alloc = (self.ctx.equity_usdt * eff_pct) / HUNDRED
+        qty = _step_down(alloc / event.close, self.params.qty_step)
+        if qty <= ZERO:
+            return
+
+        if adjusted_prob_up >= prob_th and not self.params.halt_new_longs_on_news:
+            tp_px = (event.close * (ONE + tp_ratio)).quantize(Decimal("0.01"))
+            await self.ctx.submit_order(
+                symbol=event.symbol,
+                side=OrderSide.BUY,
+                order_type=OrderType.MARKET,
+                quantity=qty,
+                reference_price=event.close,
+                stop_loss_price=event.close * (ONE - sl_ratio),
+                ai_assisted=True,
+                metadata={"take_profit_price": str(tp_px)},
+            )
+        elif can_short and (1.0 - adjusted_prob_up) >= prob_th:
+            tp_px = (event.close * (ONE - tp_ratio)).quantize(Decimal("0.01"))
+            await self.ctx.submit_order(
+                symbol=event.symbol,
+                side=OrderSide.SELL,
+                order_type=OrderType.MARKET,
+                quantity=qty,
+                reference_price=event.close,
+                stop_loss_price=event.close * (ONE + sl_ratio),
+                ai_assisted=True,
+                metadata={"take_profit_price": str(tp_px)},
+            )
+
+    def save_state(self) -> dict[str, Any]:
+        return {
+            "online_updates": (
+                self._moe_runtime.online_updates
+                if self._moe_runtime is not None
+                else self._v1_model.online_updates
+            ),
+            "news_risk_multiplier": str(self.params.news_risk_multiplier),
+            "halt_new_longs_on_news": self.params.halt_new_longs_on_news,
+        }

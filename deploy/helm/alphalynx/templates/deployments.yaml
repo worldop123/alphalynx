@@ -1,0 +1,104 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alphalynx-api
+  labels:
+    app: alphalynx-api
+spec:
+  replicas: { { .Values.components.api.replicas } }
+  selector:
+    matchLabels:
+      app: alphalynx-api
+  template:
+    metadata:
+      labels:
+        app: alphalynx-api
+    spec:
+      securityContext:
+        runAsNonRoot: { { .Values.securityContext.runAsNonRoot } }
+        runAsUser: { { .Values.securityContext.runAsUser } }
+        runAsGroup: { { .Values.securityContext.runAsGroup } }
+      containers:
+        - name: api
+          image: "{{ .Values.global.registry }}/alphalynx-python:{{ .Values.global.imageTag }}"
+          command: ["uvicorn", "alphalynx_api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+          ports:
+            - containerPort: { { .Values.components.api.port } }
+          securityContext:
+            readOnlyRootFilesystem: { { .Values.securityContext.readOnlyRootFilesystem } }
+            allowPrivilegeEscalation: { { .Values.securityContext.allowPrivilegeEscalation } }
+            capabilities:
+              drop: ["ALL"]
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: { { .Values.components.api.port } }
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: { { .Values.components.api.port } }
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alphalynx-streams
+  labels:
+    app: alphalynx-streams
+spec:
+  replicas: { { .Values.components.streams.replicas } }
+  selector:
+    matchLabels:
+      app: alphalynx-streams
+  template:
+    metadata:
+      labels:
+        app: alphalynx-streams
+    spec:
+      securityContext:
+        runAsNonRoot: { { .Values.securityContext.runAsNonRoot } }
+        runAsUser: { { .Values.securityContext.runAsUser } }
+        runAsGroup: { { .Values.securityContext.runAsGroup } }
+      containers:
+        - name: streams
+          image: "{{ .Values.global.registry }}/alphalynx-python:{{ .Values.global.imageTag }}"
+          command: ["python", "-m", "alphalynx_engine.services", "streams", "--port", "8092"]
+          ports:
+            - containerPort: { { .Values.components.streams.port } }
+          securityContext:
+            readOnlyRootFilesystem: { { .Values.securityContext.readOnlyRootFilesystem } }
+            allowPrivilegeEscalation: { { .Values.securityContext.allowPrivilegeEscalation } }
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: alphalynx-deny-public-db-redis
+spec:
+  podSelector:
+    matchLabels:
+      tier: data
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/part-of: alphalynx

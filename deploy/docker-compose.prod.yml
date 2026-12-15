@@ -1,0 +1,683 @@
+# AlphaLynx · 灵犀 生产级多服务编排（Compose v2 / Swarm 兼容）
+# 包含：web、admin、api(多副本)、engine-worker(多副本)、market-data、streams(多副本分片)、
+# pnl、radar、publisher、centrifugo、arq-worker、postgres、redis、caddy、
+# prometheus、grafana、loki、promtail、alertmanager 及基础 Exporter。
+
+networks:
+  frontend_edge:
+    driver: bridge
+  backend_internal:
+    driver: bridge
+    internal: true
+
+secrets:
+  postgres_admin_password:
+    file: ./secrets/postgres_admin_password.txt
+  postgres_app_password:
+    file: ./secrets/postgres_app_password.txt
+  redis_password:
+    file: ./secrets/redis_password.txt
+  jwt_secret_key:
+    file: ./secrets/jwt_secret_key.txt
+  centrifugo_api_key:
+    file: ./secrets/centrifugo_api_key.txt
+  centrifugo_hmac_secret:
+    file: ./secrets/centrifugo_hmac_secret.txt
+  vault_token:
+    file: ./secrets/vault_token.txt
+  key_fingerprint_pepper:
+    file: ./secrets/key_fingerprint_pepper.txt
+
+x-python-base: &python-base
+  build:
+    context: ..
+    dockerfile: deploy/docker/Dockerfile.python
+  image: ${ALPHALYNX_REGISTRY:-ghcr.io/alphalynx}/alphalynx-python:${IMAGE_TAG:-latest}
+  restart: unless-stopped
+  user: "10001:10001"
+  read_only: true
+  tmpfs:
+    - /tmp:size=128m,noexec,nosuid
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  logging:
+    driver: json-file
+    options:
+      max-size: "50m"
+      max-file: "5"
+
+services:
+  # ==================== 前端服务（建议通过 Cloudflare 代理） ====================
+  web:
+    build:
+      context: ..
+      dockerfile: deploy/docker/Dockerfile.next
+      args:
+        APP_NAME: "@alphalynx/web"
+        APP_DIR: "apps/web"
+        APP_PORT: 3000
+    image: ${ALPHALYNX_REGISTRY:-ghcr.io/alphalynx}/alphalynx-web:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    user: "10001:10001"
+    networks:
+      - frontend_edge
+    environment:
+      PORT: 3000
+      NEXT_PUBLIC_API_BASE_URL: https://${API_DOMAIN:-api.alphalynx.ai}
+      NEXT_PUBLIC_CENTRIFUGO_WS_URL: wss://${WS_DOMAIN:-ws.alphalynx.ai}/connection/websocket
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:3000/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  admin:
+    build:
+      context: ..
+      dockerfile: deploy/docker/Dockerfile.next
+      args:
+        APP_NAME: "@alphalynx/admin"
+        APP_DIR: "apps/admin"
+        APP_PORT: 3001
+    image: ${ALPHALYNX_REGISTRY:-ghcr.io/alphalynx}/alphalynx-admin:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    user: "10001:10001"
+    networks:
+      - frontend_edge
+    environment:
+      PORT: 3001
+      ADMIN_IP_ALLOWLIST: ${ADMIN_IP_ALLOWLIST:-}
+      NEXT_PUBLIC_API_BASE_URL: https://${API_DOMAIN:-api.alphalynx.ai}
+      NEXT_PUBLIC_CENTRIFUGO_WS_URL: wss://${WS_DOMAIN:-ws.alphalynx.ai}/connection/websocket
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:3001/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  # ==================== FastAPI 主服务（多副本无状态水平扩展） ====================
+  api:
+    <<: *python-base
+    networks:
+      - backend_internal
+      - frontend_edge
+    command:
+      ["sh", "-c", "exec uvicorn alphalynx_api.main:app --host 0.0.0.0 --port 8000 --workers 2"]
+    deploy:
+      replicas: 2
+      update_config:
+        parallelism: 1
+        delay: 10s
+        order: start-first
+    environment:
+      ALPHALYNX_ENV: production
+      ALPHALYNX_SERVICE_NAME: alphalynx-api
+      ALPHALYNX_KMS_PROVIDER: ${ALPHALYNX_KMS_PROVIDER:-env}
+      ALPHALYNX_KMS_KEY_ID: ${ALPHALYNX_KMS_KEY_ID:-v1}
+      ALPHALYNX_CENTRIFUGO_API_URL: http://centrifugo:8000/api
+      ALPHALYNX_SECURITY_HSTS_ENABLED: "true"
+      ALPHALYNX_PLATFORM_EGRESS_IPS: ${ALPHALYNX_PLATFORM_EGRESS_IPS:-["203.0.113.10"]}
+    secrets:
+      - postgres_app_password
+      - redis_password
+      - jwt_secret_key
+      - centrifugo_api_key
+      - centrifugo_hmac_secret
+      - key_fingerprint_pepper
+      - vault_token
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      centrifugo:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz')",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ==================== 交易引擎与实时链路服务群 ====================
+  engine-worker:
+    <<: *python-base
+    networks:
+      - backend_internal
+    command: ["python", "-m", "alphalynx_engine.services", "engine-worker", "--port", "8090"]
+    deploy:
+      replicas: 2
+      update_config:
+        parallelism: 1
+        delay: 10s
+        order: start-first
+    environment:
+      ALPHALYNX_ENV: production
+      ALPHALYNX_SERVICE_NAME: alphalynx-engine-worker
+      ALPHALYNX_SHARD_COUNT: "2"
+      ALPHALYNX_CENTRIFUGO_API_URL: http://centrifugo:8000/api
+      ALPHALYNX_KMS_PROVIDER: ${ALPHALYNX_KMS_PROVIDER:-env}
+    secrets:
+      - postgres_app_password
+      - redis_password
+      - centrifugo_api_key
+      - vault_token
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/healthz')",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  market-data:
+    <<: *python-base
+    networks:
+      - backend_internal
+    command: ["python", "-m", "alphalynx_engine.services", "market-data", "--port", "8091"]
+    environment:
+      ALPHALYNX_ENV: production
+      ALPHALYNX_SERVICE_NAME: alphalynx-market-data
+    secrets:
+      - postgres_app_password
+      - redis_password
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8091/healthz')",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  streams:
+    <<: *python-base
+    networks:
+      - backend_internal
+    command: ["python", "-m", "alphalynx_engine.services", "streams", "--port", "8092"]
+    deploy:
+      replicas: 2
+      update_config:
+        parallelism: 1
+        delay: 10s
+        order: start-first
+    environment:
+      ALPHALYNX_ENV: production
+      ALPHALYNX_SERVICE_NAME: alphalynx-streams
+      ALPHALYNX_SHARD_COUNT: "2"
+      ALPHALYNX_KMS_PROVIDER: ${ALPHALYNX_KMS_PROVIDER:-env}
+    secrets:
+      - postgres_app_password
+      - redis_password
+      - vault_token
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8092/healthz')",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  pnl:
+    <<: *python-base
+    networks:
+      - backend_internal
+    command: ["python", "-m", "alphalynx_engine.services", "pnl", "--port", "8093"]
+    environment:
+      ALPHALYNX_ENV: production
+      ALPHALYNX_SERVICE_NAME: alphalynx-pnl
+    secrets:
+      - postgres_app_password
+      - redis_password
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8093/healthz')",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  radar:
+    <<: *python-base
+    networks:
+      - backend_internal
+    command: ["python", "-m", "alphalynx_engine.services", "radar", "--port", "8094"]
+    environment:
+      ALPHALYNX_ENV: production
+      ALPHALYNX_SERVICE_NAME: alphalynx-radar
+    secrets:
+      - postgres_app_password
+      - redis_password
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8094/healthz')",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  publisher:
+    <<: *python-base
+    networks:
+      - backend_internal
+    command: ["python", "-m", "alphalynx_engine.services", "publisher", "--port", "8095"]
+    environment:
+      ALPHALYNX_ENV: production
+      ALPHALYNX_SERVICE_NAME: alphalynx-publisher
+      ALPHALYNX_CENTRIFUGO_API_URL: http://centrifugo:8000/api
+    secrets:
+      - redis_password
+      - centrifugo_api_key
+    depends_on:
+      redis:
+        condition: service_healthy
+      centrifugo:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8095/healthz')",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  arq-worker:
+    <<: *python-base
+    networks:
+      - backend_internal
+    command: ["arq", "alphalynx_engine.backtest.worker.WorkerSettings"]
+    environment:
+      ALPHALYNX_ENV: production
+      ALPHALYNX_SERVICE_NAME: alphalynx-arq-worker
+    secrets:
+      - postgres_app_password
+      - redis_password
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # ==================== 实时推送网关、数据库与缓存 ====================
+  centrifugo:
+    image: centrifugo/centrifugo:v5
+    restart: unless-stopped
+    user: "10001:10001"
+    networks:
+      - backend_internal
+      - frontend_edge
+    command:
+      - sh
+      - -c
+      - |
+        export CENTRIFUGO_TOKEN_HMAC_SECRET_KEY="$$(cat /run/secrets/centrifugo_hmac_secret)"
+        export CENTRIFUGO_API_KEY="$$(cat /run/secrets/centrifugo_api_key)"
+        export CENTRIFUGO_REDIS_PASSWORD="$$(cat /run/secrets/redis_password)"
+        exec centrifugo -c /centrifugo/config.json
+    environment:
+      CENTRIFUGO_ENGINE: redis
+      CENTRIFUGO_REDIS_ADDRESS: redis://redis:6379
+      CENTRIFUGO_CLIENT_ALLOWED_ORIGINS: ${CENTRIFUGO_ALLOWED_ORIGINS:-http://localhost:3000,http://localhost:3001,https://alphalynx.ai,https://app.alphalynx.ai,https://admin.alphalynx.ai}
+    secrets:
+      - centrifugo_hmac_secret
+      - centrifugo_api_key
+      - redis_password
+    volumes:
+      - ./centrifugo/config.json:/centrifugo/config.json:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  postgres:
+    image: timescale/timescaledb:latest-pg16
+    restart: unless-stopped
+    networks:
+      - backend_internal
+    # 生产环境严禁对外暴露 5432；开启 WAL 归档支撑 S3 增量备份
+    command:
+      - postgres
+      - -c
+      - wal_level=replica
+      - -c
+      - archive_mode=on
+      - -c
+      - archive_timeout=300
+      - -c
+      - archive_command=cp %p /var/lib/postgresql/wal_archive/%f
+    environment:
+      POSTGRES_DB: alphalynx
+      POSTGRES_USER: alphalynx_admin
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_admin_password
+      APP_DB_PASSWORD_FILE: /run/secrets/postgres_app_password
+    secrets:
+      - postgres_admin_password
+      - postgres_app_password
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - pg_wal_archive:/var/lib/postgresql/wal_archive
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./postgres/02-sync-app-password.sh:/docker-entrypoint-initdb.d/02-sync-app-password.sh:ro
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U alphalynx_admin -d alphalynx"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    user: "999:999"
+    networks:
+      - backend_internal
+    command:
+      - sh
+      - -c
+      - |
+        exec redis-server --appendonly yes --maxmemory-policy noeviction \
+          --requirepass "$$(cat /run/secrets/redis_password)" \
+          --rename-command FLUSHALL "" \
+          --rename-command FLUSHDB "" \
+          --rename-command CONFIG ""
+    secrets:
+      - redis_password
+    volumes:
+      - redis_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", 'REDISCLI_AUTH="$$(cat /run/secrets/redis_password)" redis-cli ping']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # ==================== 边缘网关（Caddy 自动 HTTPS + WebSocket 反代） ====================
+  caddy:
+    image: caddy:2.8-alpine
+    restart: unless-stopped
+    networks:
+      - frontend_edge
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      WEB_DOMAIN: ${WEB_DOMAIN:-app.alphalynx.ai}
+      ADMIN_DOMAIN: ${ADMIN_DOMAIN:-admin.alphalynx.ai}
+      API_DOMAIN: ${API_DOMAIN:-api.alphalynx.ai}
+      WS_DOMAIN: ${WS_DOMAIN:-ws.alphalynx.ai}
+      ACME_EMAIL: ${ACME_EMAIL:-ops@alphalynx.ai}
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      - web
+      - admin
+      - api
+      - centrifugo
+
+  # ==================== 监控、日志与告警全栈 ====================
+  node-exporter:
+    image: prom/node-exporter:v1.8.2
+    restart: unless-stopped
+    networks:
+      - backend_internal
+    command:
+      - "--path.rootfs=/host"
+    volumes:
+      - "/:/host:ro,rslave"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:v0.16.0
+    restart: unless-stopped
+    networks:
+      - backend_internal
+    environment:
+      DATA_SOURCE_URI: postgres:5432/alphalynx?sslmode=disable
+      DATA_SOURCE_USER: alphalynx_admin
+      DATA_SOURCE_PASS_FILE: /run/secrets/postgres_admin_password
+    secrets:
+      - postgres_admin_password
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.66.0
+    restart: unless-stopped
+    networks:
+      - backend_internal
+    command:
+      - sh
+      - -c
+      - |
+        export REDIS_PASSWORD="$$(cat /run/secrets/redis_password)"
+        exec /redis_exporter --redis.addr=redis://redis:6379
+    secrets:
+      - redis_password
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    restart: unless-stopped
+    user: "65534:65534"
+    networks:
+      - backend_internal
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.retention.time=30d"
+    volumes:
+      - ./prometheus/prometheus.prod.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus_data:/prometheus
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    restart: unless-stopped
+    user: "65534:65534"
+    networks:
+      - backend_internal
+    volumes:
+      - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager_data:/alertmanager
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    restart: unless-stopped
+    user: "472:472"
+    networks:
+      - backend_internal
+    ports:
+      - "127.0.0.1:3002:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-alphalynx_ops}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-change_grafana_password}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      - prometheus
+      - loki
+
+  loki:
+    image: grafana/loki:3.2.1
+    restart: unless-stopped
+    user: "10001:10001"
+    networks:
+      - backend_internal
+    command: ["-config.file=/etc/loki/local-config.yaml"]
+    volumes:
+      - ./loki/loki-config.yml:/etc/loki/local-config.yaml:ro
+      - loki_data:/loki
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  promtail:
+    image: grafana/promtail:3.2.1
+    restart: unless-stopped
+    networks:
+      - backend_internal
+    command: ["-config.file=/etc/promtail/config.yml"]
+    volumes:
+      - ./promtail/promtail-config.yml:/etc/promtail/config.yml:ro
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      - loki
+
+volumes:
+  pg_data:
+  pg_wal_archive:
+  redis_data:
+  caddy_data:
+  caddy_config:
+  prometheus_data:
+  alertmanager_data:
+  grafana_data:
+  loki_data:

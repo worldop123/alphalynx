@@ -1,0 +1,108 @@
+"""生产级订单执行引擎：OMS、失败处理、执行算法、原生/兜底止盈止损与影子撮合。"""
+
+from alphalynx_engine.execution.algos import (
+    AlgoContext,
+    AlgoExecutionReport,
+    IcebergExecutor,
+    LimitChaseExecutor,
+    SlippageProtectedMarketExecutor,
+    TwapExecutor,
+)
+from alphalynx_engine.execution.dynamic_harvest import (
+    AdaptiveLeverageGovernor,
+    DynamicHarvestDecision,
+    DynamicPositionConfig,
+    DynamicPositionHarvestEngine,
+    FeeAwareNetPnlCalculator,
+    HarvestActionType,
+    HarvestLadderRung,
+    HarvestMode,
+    LeverageAdjustmentDecision,
+    NetPositionValuation,
+    PositionHarvestState,
+    PulseSignalSnapshot,
+)
+from alphalynx_engine.execution.failure_handler import (
+    ExecutionFailureClassifier,
+    FailureAction,
+    FailureHandlingDecision,
+)
+from alphalynx_engine.execution.oms import (
+    TERMINAL_OMS_STATUSES,
+    VALID_OMS_TRANSITIONS,
+    ExecutionQualityMetrics,
+    InvalidOmsTransitionError,
+    OmsOrderRecord,
+    OmsOrderStatus,
+    OrderManager,
+    normalize_exchange_order_status,
+)
+from alphalynx_engine.execution.router import ExecutionResult, ExecutionRouter
+from alphalynx_engine.execution.shadow import (
+    ShadowFill,
+    ShadowMatchingEngine,
+    ShadowPosition,
+)
+from alphalynx_engine.execution.smart_routing import (
+    FeeOptimizationReport,
+    FeeOptimizer,
+    FillFeeRecord,
+    SmartOrderRouter,
+    SmartRoutePlan,
+    VenueFeeSchedule,
+    VenueRouteQuote,
+)
+from alphalynx_engine.execution.tp_sl import (
+    ConditionalKind,
+    ConditionalProtectionRule,
+    ConditionalStatus,
+    TpSlManager,
+)
+
+__all__ = [
+    "AdaptiveLeverageGovernor",
+    "AlgoContext",
+    "AlgoExecutionReport",
+    "ConditionalKind",
+    "ConditionalProtectionRule",
+    "ConditionalStatus",
+    "DynamicHarvestDecision",
+    "DynamicPositionConfig",
+    "DynamicPositionHarvestEngine",
+    "ExecutionFailureClassifier",
+    "ExecutionQualityMetrics",
+    "ExecutionResult",
+    "ExecutionRouter",
+    "FailureAction",
+    "FailureHandlingDecision",
+    "FeeAwareNetPnlCalculator",
+    "FeeOptimizationReport",
+    "FeeOptimizer",
+    "FillFeeRecord",
+    "HarvestActionType",
+    "HarvestLadderRung",
+    "HarvestMode",
+    "IcebergExecutor",
+    "InvalidOmsTransitionError",
+    "LeverageAdjustmentDecision",
+    "LimitChaseExecutor",
+    "NetPositionValuation",
+    "OmsOrderRecord",
+    "OmsOrderStatus",
+    "OrderManager",
+    "PositionHarvestState",
+    "PulseSignalSnapshot",
+    "ShadowFill",
+    "ShadowMatchingEngine",
+    "ShadowPosition",
+    "SlippageProtectedMarketExecutor",
+    "SmartOrderRouter",
+    "SmartRoutePlan",
+    "TERMINAL_OMS_STATUSES",
+    "TpSlManager",
+    "TwapExecutor",
+    "VALID_OMS_TRANSITIONS",
+    "VenueFeeSchedule",
+    "VenueRouteQuote",
+    "normalize_exchange_order_status",
+]

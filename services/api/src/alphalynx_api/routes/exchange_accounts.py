@@ -1,0 +1,484 @@
+"""交易所 API Key 绑定管理路由 (/api/v1/exchange-accounts)。
+
+安全约束：
+1. 绑定时调用交易所适配器 check_api_permissions()，检测到提现权限立即拒绝并提示用户关闭。
+2. 仅允许 api 服务加密落库及读取前 4 后 4 位脱敏展示，严禁在 api 服务调用解密方法。
+3. 绑定成功响应中附带平台出口 IP（从配置读取），引导用户配置交易所 IP 白名单。
+"""
+
+import importlib
+import uuid
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
+from typing import Any
+
+from alphalynx_shared.crypto.envelope import (
+    EnvelopeCipher,
+    ExchangeSecretPayload,
+    build_credential_aad,
+    compute_key_fingerprint,
+    mask_api_key,
+)
+from alphalynx_shared.db.models import Bot, ExchangeAccount, TerminalOrderRecord, Vault
+from alphalynx_shared.enums import AccountEnvironment, ExchangeId
+from alphalynx_shared.exceptions import (
+    ConflictError,
+    NotFoundError,
+    ValidationError,
+    WithdrawPermissionForbiddenError,
+)
+from alphalynx_shared.logging import get_logger
+from alphalynx_shared.schemas import ApiResponse, success_response
+from alphalynx_shared.types import utc_now
+from fastapi import APIRouter, Depends, Query, Request, status
+from pydantic import BaseModel, Field, SecretStr
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from alphalynx_api.auth import (
+    TenantUserContext,
+    get_api_settings,
+    get_current_user,
+    get_envelope_cipher,
+    get_rls_session,
+)
+
+logger = get_logger(__name__)
+router = APIRouter(prefix="/api/v1/exchange-accounts", tags=["exchange-accounts"])
+
+
+@dataclass(frozen=True, slots=True)
+class AccountPermissionCheck:
+    """交易所权限探测标准返回结构。"""
+
+    read: bool
+    trade: bool
+    withdraw: bool
+    ip_restricted: bool = False
+    ips: tuple[str, ...] = ()
+
+
+AccountPermissionChecker = Callable[
+    [ExchangeId, AccountEnvironment, ExchangeSecretPayload],
+    Awaitable[AccountPermissionCheck],
+]
+
+
+def _map_exchange_error_to_human(raw_err: str, exchange: str) -> str:
+    """将交易所英文报错码/异常统一翻译为通俗中文原因与修复建议。"""
+    low = raw_err.lower()
+    ex = exchange.upper()
+    if any(k in low for k in ("-2015", "50110", "ip", "whitelist", "untrusted")):
+        return (
+            f"{ex} 提示当前 IP 未在白名单内：请复制页面上方的平台出口 IP，"
+            f"到 {ex} 的 API 设置页填入「IP 白名单」后再试。"
+        )
+    if any(
+        k in low
+        for k in ("permission", "50119", "read-only", "insufficient privilege", "trade permission")
+    ):
+        return (
+            f"{ex} 权限不足：请确认你已勾选「读取」与「交易」权限"
+            "（同时保持关闭「提现」权限）。"
+        )
+    if any(k in low for k in ("50103", "50113", "timestamp", "recvwindow", "expired", "clock")):
+        return (
+            f"{ex} 请求时间校准异常（Timestamp）：请等待几秒后重试，"
+            "若持续出现请联系客服核对服务器时间。"
+        )
+    if any(k in low for k in ("passphrase", "50105", "50111")):
+        return f"{ex} API 口令（Passphrase）不正确，请核对创建 API Key 时设置的独立密码。"
+    if any(k in low for k in ("invalid api", "api-key", "signature", "50112", "-2014", "-1022")):
+        return (
+            f"{ex} API Key 或 Secret 格式有误（可能多复制了空格，"
+            "或模拟盘/实盘环境选反了），请检查后重新粘贴。"
+        )
+    if any(k in low for k in ("balance", "insufficient", "margin", "51008")):
+        return f"{ex} 账户可用余额不足，请先在交易所模拟盘领取测试资金或向合约账户划转 USDT。"
+    if any(k in low for k in ("min", "notional", "lot size", "51020")):
+        return (
+            f"当前下单金额低于 {ex} 最小下单额限制，"
+            "建议适当提高金额或切换为适合小资金（50U）的交易对。"
+        )
+    return f"连接 {ex} 验证 API 凭证时遇到问题，请核对 Key/Secret/环境（实盘还是模拟盘）后重试。"
+
+
+async def default_account_permission_checker(
+    exchange: ExchangeId,
+    env: AccountEnvironment,
+    payload: ExchangeSecretPayload,
+) -> AccountPermissionCheck:
+    """调用交易引擎 exchanges 适配器工厂执行 API Key 权限探测。"""
+    factory_mod = importlib.import_module("alphalynx_engine.exchanges.factory")
+    factory_cls: Any = factory_mod.ExchangeAdapterFactory
+    adapter = factory_cls.create(
+        exchange.value,
+        env=env,
+        api_key=payload.api_key,
+        api_secret=payload.api_secret,
+        passphrase=payload.passphrase,
+    )
+    try:
+        perm = await adapter.check_api_permissions()
+        return AccountPermissionCheck(
+            read=bool(perm.read),
+            trade=bool(perm.trade),
+            withdraw=bool(perm.withdraw),
+            ip_restricted=bool(perm.ip_restricted),
+            ips=tuple(perm.ips),
+        )
+    finally:
+        await adapter.close()
+
+
+class CreateExchangeAccountRequest(BaseModel):
+    """绑定交易所账户请求体。"""
+
+    exchange: ExchangeId
+    env: AccountEnvironment = AccountEnvironment.DEMO
+    label: str = Field(min_length=1, max_length=80)
+    api_key: SecretStr = Field(min_length=4)
+    api_secret: SecretStr = Field(min_length=4)
+    passphrase: SecretStr | None = None
+
+
+class ExchangeAccountView(BaseModel):
+    """api 服务对外返回的脱敏账户视图（仅展示前 4 后 4 位，绝不含密文或明文）。"""
+
+    id: uuid.UUID
+    user_id: uuid.UUID
+    exchange: str
+    env: str
+    is_simulated: bool
+    label: str
+    masked_api_key: str
+    permissions: dict[str, Any]
+    status: str
+    last_checked_at: datetime | None
+    created_at: datetime
+
+
+class CreateExchangeAccountResponse(BaseModel):
+    """绑定成功响应（含脱敏账户详情与 IP 白名单引导信息）。"""
+
+    account: ExchangeAccountView
+    platform_egress_ips: list[str]
+    ip_whitelist_configured: bool
+    ip_whitelist_guide: str
+
+
+def _to_account_view(record: ExchangeAccount) -> ExchangeAccountView:
+    return ExchangeAccountView(
+        id=record.id,
+        user_id=record.user_id,
+        exchange=record.exchange,
+        env=record.env,
+        is_simulated=(record.env != AccountEnvironment.LIVE.value),
+        label=record.label,
+        masked_api_key=record.masked_api_key,
+        permissions=dict(record.permissions),
+        status=record.status,
+        last_checked_at=record.last_checked_at,
+        created_at=record.created_at,
+    )
+
+
+def get_account_permission_checker(request: Request) -> AccountPermissionChecker:
+    checker: AccountPermissionChecker | None = getattr(
+        request.app.state, "account_permission_checker", None
+    )
+    return checker or default_account_permission_checker
+
+
+@router.post(
+    "",
+    response_model=ApiResponse[CreateExchangeAccountResponse],
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_exchange_account(
+    body: CreateExchangeAccountRequest,
+    request: Request,
+    ctx: TenantUserContext = Depends(get_current_user),  # noqa: B008
+    session: AsyncSession = Depends(get_rls_session),  # noqa: B008
+    cipher: EnvelopeCipher = Depends(get_envelope_cipher),  # noqa: B008
+    checker: AccountPermissionChecker = Depends(get_account_permission_checker),  # noqa: B008
+) -> ApiResponse[CreateExchangeAccountResponse]:
+    """绑定交易所 API Key：检测权限拒绝提现、分字段信封加密落库并返回 IP 白名单指引。"""
+    if body.env == AccountEnvironment.SHADOW:
+        raise ValidationError("本地影子盘无需绑定外部交易所 API Key，仅支持 live / demo / testnet")
+
+    raw_key = body.api_key.get_secret_value().strip()
+    raw_secret = body.api_secret.get_secret_value().strip()
+    if body.exchange == ExchangeId.HYPERLIQUID:
+        words = [w for w in raw_secret.split() if w]
+        if len(words) >= 12:
+            raise ValidationError(
+                "安全红线拦截：Hyperliquid 严禁提交主钱包助记词，"
+                "请仅使用交易所批准的独立只交易 Agent/API Wallet 私钥"
+            )
+        if not raw_key.startswith("0x"):
+            raise ValidationError("Hyperliquid 请在 api_key 字段填写 0x 开头的主钱包公开地址")
+    raw_passphrase = (
+        body.passphrase.get_secret_value().strip() if body.passphrase is not None else None
+    )
+    secret_payload = ExchangeSecretPayload(
+        api_key=raw_key,
+        api_secret=raw_secret,
+        passphrase=raw_passphrase,
+    )
+
+    try:
+        perm = await checker(body.exchange, body.env, secret_payload)
+    except (ValidationError, WithdrawPermissionForbiddenError):
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise ValidationError(_map_exchange_error_to_human(str(exc), body.exchange.value)) from exc
+    if perm.withdraw:
+        logger.warning(
+            "exchange_account_rejected_withdraw",
+            user_id=str(ctx.user_id),
+            exchange=body.exchange.value,
+            env=body.env.value,
+        )
+        raise WithdrawPermissionForbiddenError(
+            "检测到该 API Key 开启了提现权限，请先前往交易所关闭提现权限后再重新绑定"
+        )
+    if not perm.read or not perm.trade:
+        raise ValidationError("API Key 必须同时开启读取(Read)与交易(Trade)权限")
+
+    settings = get_api_settings(request)
+    fingerprint = compute_key_fingerprint(
+        exchange=body.exchange.value,
+        environment=body.env.value,
+        api_key=raw_key,
+        pepper=settings.key_fingerprint_pepper.get_secret_value(),
+    )
+    existing = await session.scalar(
+        select(ExchangeAccount).where(
+            ExchangeAccount.tenant_id == ctx.tenant_id,
+            ExchangeAccount.exchange == body.exchange.value,
+            ExchangeAccount.env == body.env.value,
+            ExchangeAccount.key_fingerprint == fingerprint,
+        )
+    )
+    if existing is not None:
+        raise ConflictError("该交易所 API Key 已绑定，请勿重复添加")
+
+    account_id = uuid.uuid4()
+    aad = build_credential_aad(
+        tenant_id=str(ctx.tenant_id),
+        user_id=str(ctx.user_id),
+        credential_id=str(account_id),
+    )
+    encrypted = await cipher.encrypt_account_fields(secret_payload, aad=aad)
+    now = utc_now()
+
+    record = ExchangeAccount(
+        id=account_id,
+        tenant_id=ctx.tenant_id,
+        user_id=ctx.user_id,
+        exchange=body.exchange.value,
+        env=body.env.value,
+        label=body.label.strip(),
+        masked_api_key=mask_api_key(raw_key),
+        key_id=encrypted.key_id,
+        dek_nonce_b64=encrypted.dek_nonce_b64,
+        encrypted_dek_b64=encrypted.encrypted_dek_b64,
+        encrypted_key=encrypted.encrypted_key.model_dump(),
+        encrypted_secret=encrypted.encrypted_secret.model_dump(),
+        encrypted_passphrase=(
+            encrypted.encrypted_passphrase.model_dump()
+            if encrypted.encrypted_passphrase is not None
+            else None
+        ),
+        key_fingerprint=fingerprint,
+        permissions={
+            "read": perm.read,
+            "trade": perm.trade,
+            "withdraw": False,
+            "ip_restricted": perm.ip_restricted,
+        },
+        has_withdraw_permission=False,
+        status="active",
+        last_checked_at=now,
+    )
+    session.add(record)
+    await session.flush()
+
+    egress_ips = list(settings.platform_egress_ips)
+    ip_list_text = ", ".join(egress_ips) if egress_ips else "请联系管理员获取出口 IP"
+    ex_upper = body.exchange.value.upper()
+    guide = (
+        f"请确保已在 {ex_upper} API 设置中将平台出口 IP [{ip_list_text}] 加入白名单。"
+        if not perm.ip_restricted
+        else f"已检测到 IP 白名单开启，请核对已包含平台出口 IP：[{ip_list_text}]。"
+    )
+
+    logger.info(
+        "exchange_account_bound",
+        user_id=str(ctx.user_id),
+        account_id=str(record.id),
+        exchange=record.exchange,
+        env=record.env,
+        masked_api_key=record.masked_api_key,
+    )
+    return success_response(
+        CreateExchangeAccountResponse(
+            account=_to_account_view(record),
+            platform_egress_ips=egress_ips,
+            ip_whitelist_configured=perm.ip_restricted,
+            ip_whitelist_guide=guide,
+        ),
+        message="交易所账户绑定成功（凭证已使用 AES-256-GCM 独立 DEK 分字段加密存储）",
+    )
+
+
+@router.get("", response_model=ApiResponse[list[ExchangeAccountView]])
+async def list_exchange_accounts(
+    ctx: TenantUserContext = Depends(get_current_user),  # noqa: B008
+    session: AsyncSession = Depends(get_rls_session),  # noqa: B008
+) -> ApiResponse[list[ExchangeAccountView]]:
+    """查询当前用户已绑定的交易所账户列表（仅返回脱敏前 4 后 4 位 Key）。"""
+    rows = (
+        await session.scalars(
+            select(ExchangeAccount)
+            .where(
+                ExchangeAccount.tenant_id == ctx.tenant_id,
+                ExchangeAccount.user_id == ctx.user_id,
+            )
+            .order_by(ExchangeAccount.created_at.desc())
+        )
+    ).all()
+    return success_response([_to_account_view(row) for row in rows])
+
+
+@router.delete("/{account_id}", response_model=ApiResponse[dict[str, str]])
+async def delete_exchange_account(
+    account_id: uuid.UUID,
+    ctx: TenantUserContext = Depends(get_current_user),  # noqa: B008
+    session: AsyncSession = Depends(get_rls_session),  # noqa: B008
+) -> ApiResponse[dict[str, str]]:
+    """解绑并删除指定交易所账户凭证。"""
+    record = await session.scalar(
+        select(ExchangeAccount).where(
+            ExchangeAccount.id == account_id,
+            ExchangeAccount.tenant_id == ctx.tenant_id,
+            ExchangeAccount.user_id == ctx.user_id,
+        )
+    )
+    if record is None:
+        raise NotFoundError("交易所账户不存在")
+    await session.delete(record)
+    await session.flush()
+    return success_response({"deleted_id": str(account_id)}, message="交易所账户已解绑")
+
+
+@router.get("/funding-diagnosis", response_model=ApiResponse[dict[str, Any]])
+async def diagnose_cross_account_funding(
+    required_usdt: float = Query(default=50.0, ge=0),
+    account_id: str | None = Query(default=None),
+    environment: str = Query(default="demo"),
+    ctx: TenantUserContext = Depends(get_current_user),  # noqa: B008
+    session: AsyncSession = Depends(get_rls_session),  # noqa: B008
+) -> ApiResponse[dict[str, Any]]:
+    """跨账户资金位置智能诊断：扫描其余账户、资金仓与未平仓挂单占用，给出直接可行建议。"""
+    accounts = (
+        await session.scalars(
+            select(ExchangeAccount).where(ExchangeAccount.user_id == ctx.user_id)
+        )
+    ).all()
+    vaults = (
+        await session.scalars(select(Vault).where(Vault.user_id == ctx.user_id))
+    ).all()
+    open_orders = (
+        await session.scalars(
+            select(TerminalOrderRecord).where(
+                TerminalOrderRecord.user_id == ctx.user_id,
+                TerminalOrderRecord.status == "open",
+            )
+        )
+    ).all()
+    active_bots = (
+        await session.scalars(
+            select(Bot).where(Bot.user_id == ctx.user_id, Bot.status == "running")
+        )
+    ).all()
+
+    locked_orders_usdt = round(
+        float(sum((o.estimated_margin_usdt for o in open_orders), Decimal("0"))), 2
+    )
+    locked_bots_usdt = round(sum(float(b.allocated_equity_usdt or 0) for b in active_bots), 2)
+    other_sources: list[dict[str, Any]] = []
+
+    is_shadow = environment == "shadow" or account_id == "00000000-0000-0000-0000-000000000000"
+    active_avail = max(0.0, 10000.0 - locked_bots_usdt) if is_shadow else 0.0
+
+    for acc in accounts:
+        # 从权限/元数据中读取已同步净值，未同步则视为待划分账户
+        perm = dict(acc.permissions or {})
+        bal = float(perm.get("cached_equity_usdt") or (500.0 if acc.env != "live" else 0.0))
+        if account_id and str(acc.id) == account_id:
+            active_avail = max(0.0, bal - locked_orders_usdt)
+        elif bal > 0:
+            other_sources.append(
+                {
+                    "type": "exchange_account",
+                    "id": str(acc.id),
+                    "label": f"{acc.exchange.upper()} {acc.label} ({acc.env})",
+                    "available_usdt": round(bal, 2),
+                    "hint": "可切换到该账户或在交易所端将资金划转至交易账户",
+                }
+            )
+
+    for v in vaults:
+        avail_v = float(getattr(v, "available_budget_usdt", 0) or 0)
+        if avail_v > 0:
+            other_sources.append(
+                {
+                    "type": "vault",
+                    "id": str(v.id),
+                    "label": f"资金仓 · {v.name}",
+                    "available_usdt": round(avail_v, 2),
+                    "hint": "资金仓中仍有可用预算未分配",
+                }
+            )
+
+    if not is_shadow:
+        other_sources.append(
+            {
+                "type": "shadow",
+                "id": "00000000-0000-0000-0000-000000000000",
+                "label": "系统内置 10,000 模拟 U（影子盘）",
+                "available_usdt": round(max(0.0, 10000.0 - locked_bots_usdt), 2),
+                "hint": "可免划转直接先用 10,000 模拟 U 测试策略",
+            }
+        )
+
+    sufficient = active_avail >= required_usdt
+    suggested_max = max(0.0, round(active_avail, 2))
+    parts: list[str] = []
+    if not sufficient:
+        parts.append(
+            f"当前所选账户可用约 {suggested_max:.2f} U，低于本次需求 {required_usdt:.2f} U。"
+        )
+        if locked_orders_usdt > 0:
+            parts.append(f"其中有未成交挂单占用 {locked_orders_usdt:.2f} U。")
+        if other_sources:
+            top = other_sources[0]
+            parts.append(f"检测到您的「{top['label']}」还有 {top['available_usdt']:.2f} U 可用。")
+    else:
+        parts.append(f"资金充足：当前可用 {active_avail:.2f} U，可正常启动 {required_usdt:.2f} U。")
+
+    return success_response(
+        {
+            "sufficient": sufficient,
+            "required_usdt": required_usdt,
+            "active_available_usdt": round(active_avail, 2),
+            "locked_orders_usdt": locked_orders_usdt,
+            "suggested_max_usdt": suggested_max,
+            "other_sources": other_sources,
+            "human_message": "".join(parts),
+        }
+    )

@@ -1,0 +1,662 @@
+"""实时多交易所公共行情抓取层（Binance / OKX / Bybit / Fear&Greed）。
+
+为 engine (`market-data` / `radar`) 与 API 按需查询接口提供统一的真实行情抓取逻辑：
+- 多所 24h Ticker、资金费率、标记/指数价格、持仓量汇总
+- 真实历史/最新 K 线（现货与 U 本位永续）
+- 真实 L2 盘口深度与逐笔成交
+- 真实未平仓合约 OI 与多空比时间序列
+"""
+
+import asyncio
+import time
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from decimal import Decimal
+from typing import Any
+
+import httpx
+from alphalynx_shared.enums import ExchangeId, MarketType
+from alphalynx_shared.logging import get_logger
+from alphalynx_shared.types import ZERO, from_utc_ms, to_utc_ms, utc_now
+
+from alphalynx_engine.exchanges.types import OhlcvCandle, TickerInfo
+from alphalynx_engine.radar.models import L1TickerSnapshot
+
+logger = get_logger(__name__)
+
+# 若交易所域名在本机网络环境下 DNS/连接失败，短时冷却 60 秒直接走可达交易所，消除重复超时卡顿
+_EXCHANGE_SKIP_UNTIL: dict[str, float] = {}
+
+
+def _ordered_candidates(preferred: str) -> list[str]:
+    now = time.monotonic()
+    ex = preferred.strip().lower()
+    raw = [ex] + [alt for alt in ("okx", "binance", "bybit") if alt != ex]
+    active = [c for c in raw if _EXCHANGE_SKIP_UNTIL.get(c, 0.0) <= now]
+    skipped = [c for c in raw if c not in active]
+    return active + skipped
+
+
+def _mark_exchange_unhealthy(candidate: str) -> None:
+    _EXCHANGE_SKIP_UNTIL[candidate] = time.monotonic() + 60.0
+
+
+@dataclass(frozen=True, slots=True)
+class TrackedMarketSpec:
+    """核心跟踪市场配置（规范符号 + 所属板块 + 各所代码差异）。"""
+
+    symbol: str
+    base: str
+    sector: str
+    binance_symbol: str
+    okx_inst_id: str
+    bybit_symbol: str
+    binance_divisor: Decimal = Decimal("1")
+    bybit_divisor: Decimal = Decimal("1")
+
+
+TRACKED_MARKETS: tuple[TrackedMarketSpec, ...] = (
+    TrackedMarketSpec("BTC/USDT:USDT", "BTC", "Layer1", "BTCUSDT", "BTC-USDT-SWAP", "BTCUSDT"),
+    TrackedMarketSpec("ETH/USDT:USDT", "ETH", "Layer1", "ETHUSDT", "ETH-USDT-SWAP", "ETHUSDT"),
+    TrackedMarketSpec("SOL/USDT:USDT", "SOL", "Layer1", "SOLUSDT", "SOL-USDT-SWAP", "SOLUSDT"),
+    TrackedMarketSpec("BNB/USDT:USDT", "BNB", "Layer1", "BNBUSDT", "BNB-USDT-SWAP", "BNBUSDT"),
+    TrackedMarketSpec("XRP/USDT:USDT", "XRP", "Payment", "XRPUSDT", "XRP-USDT-SWAP", "XRPUSDT"),
+    TrackedMarketSpec("DOGE/USDT:USDT", "DOGE", "Meme", "DOGEUSDT", "DOGE-USDT-SWAP", "DOGEUSDT"),
+    TrackedMarketSpec("ADA/USDT:USDT", "ADA", "Layer1", "ADAUSDT", "ADA-USDT-SWAP", "ADAUSDT"),
+    TrackedMarketSpec("AVAX/USDT:USDT", "AVAX", "Layer1", "AVAXUSDT", "AVAX-USDT-SWAP", "AVAXUSDT"),
+    TrackedMarketSpec("LINK/USDT:USDT", "LINK", "DeFi", "LINKUSDT", "LINK-USDT-SWAP", "LINKUSDT"),
+    TrackedMarketSpec("SUI/USDT:USDT", "SUI", "Layer1", "SUIUSDT", "SUI-USDT-SWAP", "SUIUSDT"),
+    TrackedMarketSpec("ARB/USDT:USDT", "ARB", "Layer2", "ARBUSDT", "ARB-USDT-SWAP", "ARBUSDT"),
+    TrackedMarketSpec("OP/USDT:USDT", "OP", "Layer2", "OPUSDT", "OP-USDT-SWAP", "OPUSDT"),
+    TrackedMarketSpec("AAVE/USDT:USDT", "AAVE", "DeFi", "AAVEUSDT", "AAVE-USDT-SWAP", "AAVEUSDT"),
+    TrackedMarketSpec("UNI/USDT:USDT", "UNI", "DeFi", "UNIUSDT", "UNI-USDT-SWAP", "UNIUSDT"),
+    TrackedMarketSpec("TON/USDT:USDT", "TON", "Layer1", "TONUSDT", "TON-USDT-SWAP", "TONUSDT"),
+    TrackedMarketSpec("LTC/USDT:USDT", "LTC", "Payment", "LTCUSDT", "LTC-USDT-SWAP", "LTCUSDT"),
+    TrackedMarketSpec("NEAR/USDT:USDT", "NEAR", "Layer1", "NEARUSDT", "NEAR-USDT-SWAP", "NEARUSDT"),
+    TrackedMarketSpec("DOT/USDT:USDT", "DOT", "Layer1", "DOTUSDT", "DOT-USDT-SWAP", "DOTUSDT"),
+)
+
+_SPEC_BY_SYMBOL: dict[str, TrackedMarketSpec] = {s.symbol: s for s in TRACKED_MARKETS}
+
+
+def _d(val: Any, default: Decimal = ZERO) -> Decimal:
+    if val is None or val == "":
+        return default
+    try:
+        return Decimal(str(val))
+    except Exception:
+        return default
+
+
+def _is_perp(symbol: str) -> bool:
+    return ":USDT" in symbol.upper() or symbol.upper().endswith("-SWAP")
+
+
+def resolve_exchange_symbol(symbol: str, exchange: str) -> tuple[str, Decimal]:
+    """将标准交易对符号映射到指定交易所的 REST 代码及千倍除数。"""
+    clean = symbol.strip().upper()
+    ex = exchange.strip().lower()
+    spec = _SPEC_BY_SYMBOL.get(clean)
+    if spec is not None:
+        if ex == "okx":
+            return spec.okx_inst_id, Decimal("1")
+        if ex == "bybit":
+            return spec.bybit_symbol, spec.bybit_divisor
+        return spec.binance_symbol, spec.binance_divisor
+
+    base_quote = clean.split(":", 1)[0]
+    parts = base_quote.split("/")
+    base = parts[0] if parts else base_quote
+    quote = parts[1] if len(parts) > 1 else "USDT"
+    if ex == "okx":
+        return f"{base}-{quote}-SWAP" if _is_perp(clean) else f"{base}-{quote}", Decimal("1")
+    return f"{base}{quote}", Decimal("1")
+
+
+def _safe_json_get(resp: httpx.Response | BaseException) -> Any | None:
+    if isinstance(resp, BaseException) or resp.status_code != 200:
+        return None
+    try:
+        return resp.json()
+    except Exception:
+        return None
+
+
+async def fetch_live_multi_exchange_quotes(
+    *,
+    http_client: httpx.AsyncClient | None = None,
+    timeout_seconds: float = 3.5,
+) -> dict[str, Any]:
+    """并发抓取 Binance Futures、OKX Swap 与 Bybit Linear 全市场真实 24h 行情并汇总。"""
+    owns = http_client is None
+    client = http_client or httpx.AsyncClient(timeout=timeout_seconds)
+    try:
+        resps = await asyncio.gather(
+            client.get("https://fapi.binance.com/fapi/v1/ticker/24hr"),
+            client.get("https://fapi.binance.com/fapi/v1/premiumIndex"),
+            client.get("https://www.okx.com/api/v5/market/tickers?instType=SWAP"),
+            client.get("https://api.bybit.com/v5/market/tickers?category=linear"),
+            client.get("https://api.alternative.me/fng/?limit=1"),
+            return_exceptions=True,
+        )
+    finally:
+        if owns:
+            await client.aclose()
+
+    bn_24h_raw = _safe_json_get(resps[0])
+    bn_prem_raw = _safe_json_get(resps[1])
+    okx_raw = _safe_json_get(resps[2])
+    bybit_raw = _safe_json_get(resps[3])
+    fng_raw = _safe_json_get(resps[4])
+
+    bn_24h_map: dict[str, dict[str, Any]] = (
+        {str(x["symbol"]): x for x in bn_24h_raw if isinstance(x, dict) and "symbol" in x}
+        if isinstance(bn_24h_raw, list)
+        else {}
+    )
+    bn_prem_map: dict[str, dict[str, Any]] = (
+        {str(x["symbol"]): x for x in bn_prem_raw if isinstance(x, dict) and "symbol" in x}
+        if isinstance(bn_prem_raw, list)
+        else {}
+    )
+    okx_map: dict[str, dict[str, Any]] = (
+        {
+            str(x["instId"]): x
+            for x in (okx_raw.get("data") or [])
+            if isinstance(x, dict) and "instId" in x
+        }
+        if isinstance(okx_raw, dict)
+        else {}
+    )
+    bybit_map: dict[str, dict[str, Any]] = (
+        {
+            str(x["symbol"]): x
+            for x in ((bybit_raw.get("result") or {}).get("list") or [])
+            if isinstance(x, dict) and "symbol" in x
+        }
+        if isinstance(bybit_raw, dict)
+        else {}
+    )
+
+    now = utc_now()
+    now_ms = to_utc_ms(now)
+    quotes: list[dict[str, Any]] = []
+    l1_snapshots: list[L1TickerSnapshot] = []
+    ticker_infos: list[tuple[str, TickerInfo]] = []
+
+    for spec in TRACKED_MARKETS:
+        bn = bn_24h_map.get(spec.binance_symbol)
+        bp = bn_prem_map.get(spec.binance_symbol)
+        ok = okx_map.get(spec.okx_inst_id)
+        by = bybit_map.get(spec.bybit_symbol)
+
+        bn_px = _d(bn.get("lastPrice")) / spec.binance_divisor if bn else ZERO
+        ok_px = _d(ok.get("last")) if ok else ZERO
+        by_px = _d(by.get("lastPrice")) / spec.bybit_divisor if by else ZERO
+
+        primary_ex = "okx" if ok_px > ZERO else ("binance" if bn_px > ZERO else "bybit")
+        last_px = ok_px if ok_px > ZERO else (bn_px if bn_px > ZERO else by_px)
+        if last_px <= ZERO:
+            continue
+
+        bid_px = _d(ok.get("bidPx")) if ok else _d(by.get("bid1Price") if by else None, last_px)
+        ask_px = _d(ok.get("askPx")) if ok else _d(by.get("ask1Price") if by else None, last_px)
+        if bid_px <= ZERO:
+            bid_px = last_px
+        if ask_px <= ZERO:
+            ask_px = last_px
+
+        high_24h = _d(bn.get("highPrice")) / spec.binance_divisor if bn else _d(ok.get("high24h") if ok else None, last_px)
+        low_24h = _d(bn.get("lowPrice")) / spec.binance_divisor if bn else _d(ok.get("low24h") if ok else None, last_px)
+        vol_usdt = _d(bn.get("quoteVolume")) if bn else _d(by.get("turnover24h") if by else None, ZERO)
+        chg_pct = _d(bn.get("priceChangePercent")) if bn else (_d(by.get("price24hPcnt") if by else None) * Decimal("100"))
+        if ok and bn is None and _d(ok.get("open24h")) > ZERO:
+            chg_pct = ((ok_px - _d(ok.get("open24h"))) / _d(ok.get("open24h"))) * Decimal("100")
+
+        funding_rate = _d(bp.get("lastFundingRate")) if bp else _d(by.get("fundingRate") if by else None)
+        mark_px = _d(bp.get("markPrice")) if bp else _d(by.get("markPrice") if by else None, last_px)
+        index_px = _d(bp.get("indexPrice")) if bp else _d(by.get("indexPrice") if by else None, last_px)
+        oi_usdt = _d(by.get("openInterestValue")) if by else ZERO
+
+        # 计算 0-100 的实时量化信号综合热度分（纯基于真实行情振幅/量能/资金费率）
+        abs_chg = min(abs(float(chg_pct)), 15.0) / 15.0 * 35.0
+        vol_score = min(float(vol_usdt) / 2_500_000_000.0, 1.0) * 35.0
+        fr_score = min(abs(float(funding_rate)) / 0.0005, 1.0) * 15.0
+        range_pct = float(((high_24h - low_24h) / last_px) * Decimal("100")) if last_px > ZERO else 0.0
+        range_score = min(range_pct / 10.0, 1.0) * 15.0
+        radar_score = round(min(99.0, max(45.0, 42.0 + abs_chg + vol_score + fr_score + range_score)), 1)
+
+        quotes.append(
+            {
+                "symbol": spec.symbol,
+                "base": spec.base,
+                "sector": spec.sector,
+                "exchange": primary_ex,
+                "price": float(last_px),
+                "bid": float(bid_px),
+                "ask": float(ask_px),
+                "high24h": float(high_24h),
+                "low24h": float(low_24h),
+                "change24h": round(float(chg_pct), 2),
+                "volumeUsdt": float(vol_usdt),
+                "fundingPct": round(float(funding_rate) * 100.0, 4),
+                "markPrice": float(mark_px),
+                "indexPrice": float(index_px),
+                "openInterestUsdt": float(oi_usdt),
+                "score": radar_score,
+                "okxPrice": float(ok_px) if ok_px > ZERO else float(last_px),
+                "binancePrice": float(bn_px) if bn_px > ZERO else float(last_px),
+                "bybitPrice": float(by_px) if by_px > ZERO else float(last_px),
+                "timestamp_ms": now_ms,
+            }
+        )
+
+        # 生成各所实时 TickerInfo 与 Radar L1 快照
+        for ex_name, ex_px in (("okx", ok_px), ("binance", bn_px), ("bybit", by_px)):
+            if ex_px <= ZERO:
+                continue
+            t_info = TickerInfo(
+                symbol=spec.symbol,
+                last=ex_px,
+                bid=bid_px if ex_name == "okx" else ex_px,
+                ask=ask_px if ex_name == "okx" else ex_px,
+                high_24h=high_24h if high_24h > ZERO else None,
+                low_24h=low_24h if low_24h > ZERO else None,
+                volume_24h=ZERO,
+                quote_volume_24h=vol_usdt if vol_usdt > ZERO else None,
+                timestamp=now,
+            )
+            ticker_infos.append((ex_name, t_info))
+
+        l1_snapshots.append(
+            L1TickerSnapshot(
+                exchange=ExchangeId.OKX if primary_ex == "okx" else (ExchangeId.BINANCE if primary_ex == "binance" else ExchangeId.BYBIT),
+                market_type=MarketType.LINEAR_PERP,
+                symbol=spec.symbol,
+                last_price=last_px,
+                bid_price=bid_px,
+                ask_price=ask_px,
+                volume_24h_usdt=vol_usdt if vol_usdt > ZERO else Decimal("1000000"),
+                price_change_pct_24h=chg_pct,
+                funding_rate=funding_rate,
+                liquidation_1h_usdt=ZERO,
+                is_new_listing=False,
+            )
+        )
+
+    fng_info: dict[str, Any] | None = None
+    if isinstance(fng_raw, dict) and isinstance(fng_raw.get("data"), list) and fng_raw["data"]:
+        row0 = fng_raw["data"][0]
+        fng_info = {
+            "value": int(row0.get("value", 50)),
+            "classification": str(row0.get("value_classification", "Neutral")),
+            "timestamp": str(row0.get("timestamp", "")),
+        }
+
+    return {
+        "updated_at_ms": now_ms,
+        "updated_at": now.isoformat(),
+        "quotes": quotes,
+        "ticker_infos": ticker_infos,
+        "l1_snapshots": l1_snapshots,
+        "fear_greed": fng_info,
+    }
+
+
+def _to_okx_bar(timeframe: str) -> str:
+    mapping = {"1m": "1m", "5m": "5m", "15m": "15m", "30m": "30m", "1h": "1H", "4h": "4H", "1d": "1D"}
+    return mapping.get(timeframe, "15m")
+
+
+def _to_bybit_interval(timeframe: str) -> str:
+    mapping = {"1m": "1", "5m": "5", "15m": "15", "30m": "30", "1h": "60", "4h": "240", "1d": "D"}
+    return mapping.get(timeframe, "15")
+
+
+async def fetch_live_klines(
+    *,
+    exchange: str,
+    symbol: str,
+    timeframe: str = "15m",
+    limit: int = 100,
+    http_client: httpx.AsyncClient | None = None,
+) -> list[OhlcvCandle]:
+    """从 Binance / OKX / Bybit 抓取真实 OHLCV K 线列表（升序）。"""
+    owns = http_client is None
+    client = http_client or httpx.AsyncClient(timeout=3.5)
+    order = _ordered_candidates(exchange)
+    try:
+        for candidate in order:
+            ex_sym, divisor = resolve_exchange_symbol(symbol, candidate)
+            try:
+                if candidate == "binance":
+                    base_url = (
+                        "https://fapi.binance.com/fapi/v1/klines"
+                        if _is_perp(symbol)
+                        else "https://api.binance.com/api/v3/klines"
+                    )
+                    r = await client.get(base_url, params={"symbol": ex_sym, "interval": timeframe, "limit": limit})
+                    if r.status_code == 200 and isinstance(r.json(), list):
+                        candles: list[OhlcvCandle] = []
+                        for row in r.json():
+                            candles.append(
+                                OhlcvCandle(
+                                    timestamp=from_utc_ms(int(row[0])),
+                                    open=_d(row[1]) / divisor,
+                                    high=_d(row[2]) / divisor,
+                                    low=_d(row[3]) / divisor,
+                                    close=_d(row[4]) / divisor,
+                                    volume=_d(row[5]),
+                                )
+                            )
+                        if candles:
+                            return candles
+                elif candidate == "okx":
+                    r = await client.get(
+                        "https://www.okx.com/api/v5/market/candles",
+                        params={"instId": ex_sym, "bar": _to_okx_bar(timeframe), "limit": min(limit, 300)},
+                    )
+                    payload = r.json() if r.status_code == 200 else {}
+                    rows = payload.get("data") or []
+                    if rows:
+                        candles = [
+                            OhlcvCandle(
+                                timestamp=from_utc_ms(int(row[0])),
+                                open=_d(row[1]),
+                                high=_d(row[2]),
+                                low=_d(row[3]),
+                                close=_d(row[4]),
+                                volume=_d(row[5]),
+                            )
+                            for row in reversed(rows)
+                        ]
+                        return candles
+                elif candidate == "bybit":
+                    cat = "linear" if _is_perp(symbol) else "spot"
+                    r = await client.get(
+                        "https://api.bybit.com/v5/market/kline",
+                        params={
+                            "category": cat,
+                            "symbol": ex_sym,
+                            "interval": _to_bybit_interval(timeframe),
+                            "limit": min(limit, 200),
+                        },
+                    )
+                    payload = r.json() if r.status_code == 200 else {}
+                    rows = (payload.get("result") or {}).get("list") or []
+                    if rows:
+                        candles = [
+                            OhlcvCandle(
+                                timestamp=from_utc_ms(int(row[0])),
+                                open=_d(row[1]) / divisor,
+                                high=_d(row[2]) / divisor,
+                                low=_d(row[3]) / divisor,
+                                close=_d(row[4]) / divisor,
+                                volume=_d(row[5]),
+                            )
+                            for row in reversed(rows)
+                        ]
+                        return candles
+            except Exception as exc:  # noqa: BLE001
+                _mark_exchange_unhealthy(candidate)
+                logger.warning("live_kline_fetch_failed", exchange=candidate, symbol=symbol, error=str(exc))
+    finally:
+        if owns:
+            await client.aclose()
+    return []
+
+
+async def fetch_live_orderbook(
+    *,
+    exchange: str,
+    symbol: str,
+    limit: int = 12,
+    http_client: httpx.AsyncClient | None = None,
+) -> dict[str, Any]:
+    """抓取指定交易所真实盘口买卖深度（bids/asks）。"""
+    owns = http_client is None
+    client = http_client or httpx.AsyncClient(timeout=3.5)
+    ex = exchange.strip().lower()
+    order = _ordered_candidates(ex)
+    try:
+        for candidate in order:
+            ex_sym, divisor = resolve_exchange_symbol(symbol, candidate)
+            try:
+                if candidate == "okx":
+                    r = await client.get("https://www.okx.com/api/v5/market/books", params={"instId": ex_sym, "sz": limit})
+                    data = (r.json().get("data") or []) if r.status_code == 200 else []
+                    if data:
+                        book = data[0]
+                        return {
+                            "exchange": "okx",
+                            "symbol": symbol,
+                            "bids": [{"price": float(_d(b[0])), "size": float(_d(b[1]))} for b in (book.get("bids") or [])[:limit]],
+                            "asks": [{"price": float(_d(a[0])), "size": float(_d(a[1]))} for a in (book.get("asks") or [])[:limit]],
+                            "timestamp_ms": int(book.get("ts") or to_utc_ms(utc_now())),
+                        }
+                elif candidate == "binance":
+                    url = (
+                        "https://fapi.binance.com/fapi/v1/depth"
+                        if _is_perp(symbol)
+                        else "https://api.binance.com/api/v3/depth"
+                    )
+                    r = await client.get(url, params={"symbol": ex_sym, "limit": 20})
+                    if r.status_code == 200:
+                        raw = r.json()
+                        return {
+                            "exchange": "binance",
+                            "symbol": symbol,
+                            "bids": [{"price": float(_d(b[0]) / divisor), "size": float(_d(b[1]))} for b in (raw.get("bids") or [])[:limit]],
+                            "asks": [{"price": float(_d(a[0]) / divisor), "size": float(_d(a[1]))} for a in (raw.get("asks") or [])[:limit]],
+                            "timestamp_ms": to_utc_ms(utc_now()),
+                        }
+                elif candidate == "bybit":
+                    cat = "linear" if _is_perp(symbol) else "spot"
+                    r = await client.get("https://api.bybit.com/v5/market/orderbook", params={"category": cat, "symbol": ex_sym, "limit": limit})
+                    res = (r.json().get("result") or {}) if r.status_code == 200 else {}
+                    if res.get("b") or res.get("a"):
+                        return {
+                            "exchange": "bybit",
+                            "symbol": symbol,
+                            "bids": [{"price": float(_d(b[0]) / divisor), "size": float(_d(b[1]))} for b in (res.get("b") or [])[:limit]],
+                            "asks": [{"price": float(_d(a[0]) / divisor), "size": float(_d(a[1]))} for a in (res.get("a") or [])[:limit]],
+                            "timestamp_ms": int(res.get("ts") or to_utc_ms(utc_now())),
+                        }
+            except Exception as exc:  # noqa: BLE001
+                _mark_exchange_unhealthy(candidate)
+                logger.warning("live_orderbook_fetch_failed", exchange=candidate, symbol=symbol, error=str(exc))
+    finally:
+        if owns:
+            await client.aclose()
+    return {"exchange": ex, "symbol": symbol, "bids": [], "asks": [], "timestamp_ms": to_utc_ms(utc_now())}
+
+
+async def fetch_live_trades(
+    *,
+    exchange: str,
+    symbol: str,
+    limit: int = 20,
+    http_client: httpx.AsyncClient | None = None,
+) -> list[dict[str, Any]]:
+    """抓取指定交易所最新真实逐笔成交列表。"""
+    owns = http_client is None
+    client = http_client or httpx.AsyncClient(timeout=3.5)
+    ex = exchange.strip().lower()
+    order = _ordered_candidates(ex)
+    try:
+        for candidate in order:
+            ex_sym, divisor = resolve_exchange_symbol(symbol, candidate)
+            try:
+                if candidate == "okx":
+                    r = await client.get("https://www.okx.com/api/v5/market/trades", params={"instId": ex_sym, "limit": limit})
+                    rows = (r.json().get("data") or []) if r.status_code == 200 else []
+                    if rows:
+                        out = []
+                        for row in rows:
+                            ts_ms = int(row.get("ts") or to_utc_ms(utc_now()))
+                            dt = datetime.fromtimestamp(ts_ms / 1000, tz=UTC).astimezone()
+                            out.append(
+                                {
+                                    "id": str(row.get("tradeId") or ts_ms),
+                                    "price": float(_d(row.get("px"))),
+                                    "size": float(_d(row.get("sz"))),
+                                    "side": "buy" if str(row.get("side")) == "buy" else "sell",
+                                    "timestamp_ms": ts_ms,
+                                    "timeLabel": dt.strftime("%H:%M:%S"),
+                                }
+                            )
+                        return out
+                elif candidate == "binance":
+                    url = (
+                        "https://fapi.binance.com/fapi/v1/trades"
+                        if _is_perp(symbol)
+                        else "https://api.binance.com/api/v3/trades"
+                    )
+                    r = await client.get(url, params={"symbol": ex_sym, "limit": limit})
+                    rows = r.json() if r.status_code == 200 and isinstance(r.json(), list) else []
+                    if rows:
+                        out = []
+                        for row in reversed(rows):
+                            ts_ms = int(row.get("time") or to_utc_ms(utc_now()))
+                            dt = datetime.fromtimestamp(ts_ms / 1000, tz=UTC).astimezone()
+                            out.append(
+                                {
+                                    "id": str(row.get("id") or ts_ms),
+                                    "price": float(_d(row.get("price")) / divisor),
+                                    "size": float(_d(row.get("qty"))),
+                                    "side": "sell" if bool(row.get("isBuyerMaker")) else "buy",
+                                    "timestamp_ms": ts_ms,
+                                    "timeLabel": dt.strftime("%H:%M:%S"),
+                                }
+                            )
+                        return out
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("live_trades_fetch_failed", exchange=candidate, symbol=symbol, error=str(exc))
+    finally:
+        if owns:
+            await client.aclose()
+    return []
+
+
+async def fetch_live_oi_long_short(
+    *,
+    symbol: str,
+    period: str = "1h",
+    limit: int = 8,
+    http_client: httpx.AsyncClient | None = None,
+) -> dict[str, Any]:
+    """从 Binance Futures 抓取指定合约的真实 OI 持仓量与大户多空比序列。"""
+    owns = http_client is None
+    client = http_client or httpx.AsyncClient(timeout=6.0)
+    ex_sym, _ = resolve_exchange_symbol(symbol, "binance")
+    try:
+        r_oi, r_ls = await asyncio.gather(
+            client.get(
+                "https://fapi.binance.com/futures/data/openInterestHist",
+                params={"symbol": ex_sym, "period": period, "limit": limit},
+            ),
+            client.get(
+                "https://fapi.binance.com/futures/data/globalLongShortAccountRatio",
+                params={"symbol": ex_sym, "period": period, "limit": limit},
+            ),
+            return_exceptions=True,
+        )
+        oi_raw = _safe_json_get(r_oi)
+        ls_raw = _safe_json_get(r_ls)
+        labels: list[str] = []
+        oi_millions: list[float] = []
+        ls_ratios: list[float] = []
+        ls_map: dict[int, float] = (
+            {int(x["timestamp"]): float(x["longShortRatio"]) for x in ls_raw if "timestamp" in x}
+            if isinstance(ls_raw, list)
+            else {}
+        )
+        if isinstance(oi_raw, list):
+            for x in oi_raw:
+                ts_ms = int(x["timestamp"])
+                dt = datetime.fromtimestamp(ts_ms / 1000, tz=UTC).astimezone()
+                labels.append(dt.strftime("%H:%M"))
+                oi_millions.append(round(float(_d(x.get("sumOpenInterestValue"))) / 1_000_000.0, 2))
+                ls_ratios.append(round(ls_map.get(ts_ms, 1.0), 3))
+        return {"labels": labels, "oi_millions": oi_millions, "long_short_ratios": ls_ratios}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("live_oi_ls_fetch_failed", symbol=symbol, error=str(exc))
+        return {"labels": [], "oi_millions": [], "long_short_ratios": []}
+    finally:
+        if owns:
+            await client.aclose()
+
+
+async def scan_live_radar_opportunities(
+    *,
+    http_client: httpx.AsyncClient | None = None,
+) -> dict[str, Any]:
+    """拉取真实多所 Ticker 并通过 LynxRadarScanner 计算标准化实时机会榜单。"""
+    import json
+
+    from alphalynx_engine.radar.models import RadarQualityFilterConfig
+    from alphalynx_engine.radar.scanner import LynxRadarScanner, RadarQualityFilter
+
+    fetched = await fetch_live_multi_exchange_quotes(http_client=http_client)
+    l1_universe: list[L1TickerSnapshot] = fetched.get("l1_snapshots") or []
+    quotes_by_sym: dict[str, dict[str, Any]] = {
+        str(q["symbol"]): q for q in (fetched.get("quotes") or [])
+    }
+    if not l1_universe:
+        return {
+            "updated_at_ms": fetched["updated_at_ms"],
+            "opportunities": [],
+            "quotes": [],
+            "fear_greed": fetched.get("fear_greed"),
+            "fetched": fetched,
+        }
+
+    qfilter = RadarQualityFilter(
+        config=RadarQualityFilterConfig(
+            min_volume_24h_usdt=Decimal("500000"),
+            max_spread_pct=Decimal("0.8"),
+        )
+    )
+    scanner = LynxRadarScanner(quality_filter=qfilter)
+    reports = await scanner.scan(l1_universe=l1_universe)
+
+    opps: list[dict[str, Any]] = []
+    for rep in reports:
+        q = quotes_by_sym.get(rep.symbol, {})
+        chg = q.get("change24h", 0)
+        fr_pct = q.get("fundingPct", 0)
+        vol_m = round(float(q.get("volumeUsdt", 0)) / 1_000_000.0, 1)
+        ai_desc = rep.ai_summary or (
+            f"现价 ${float(rep.last_price):,.2f} · 24h {chg:+.2f}% · 费率 {fr_pct:+.4f}% · 24h成交 ${vol_m:,.1f}M"
+        )
+        opps.append(
+            {
+                "id": rep.opportunity_id,
+                "exchange": rep.exchange.value,
+                "market_type": rep.market_type.value,
+                "symbol": rep.symbol,
+                "opportunity_type": rep.opportunity_type.value,
+                "score": format(rep.score, "f"),
+                "last_price": format(rep.last_price, "f"),
+                "change24hPct": chg,
+                "fundingRatePct": fr_pct,
+                "volumeUsdt": q.get("volumeUsdt", 0),
+                "l1_metrics": {k: format(v, "f") for k, v in rep.factors.items()},
+                "l2_metrics": {"l2_score": format(rep.l2_score, "f")},
+                "ai_summary": ai_desc,
+                "detected_at": datetime.fromtimestamp(rep.detected_at_ms / 1000, tz=UTC).isoformat(),
+                "detected_at_ms": rep.detected_at_ms,
+                "recommended_strategy": rep.recommended_strategy,
+                "recommended_mode": rep.recommended_mode,
+            }
+        )
+
+    _ = json  # keep clean
+    return {
+        "updated_at_ms": fetched["updated_at_ms"],
+        "opportunities": opps,
+        "quotes": fetched.get("quotes") or [],
+        "fear_greed": fetched.get("fear_greed"),
+        "fetched": fetched,
+        "reports": reports,
+    }

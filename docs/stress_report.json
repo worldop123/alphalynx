@@ -1,0 +1,32 @@
+{
+  "bots_count": 1000,
+  "private_streams_count": 500,
+  "ws_clients_connected": 5000,
+  "ws_clients_target": 5000,
+  "duration_seconds": 5.224,
+  "total_bot_ticks": 81000,
+  "total_stream_events": 2970,
+  "total_ws_messages_received": 29700,
+  "throughput_ws_msgs_per_sec": 5685.22,
+  "latency_samples": 29700,
+  "p50_latency_ms": 1.462,
+  "p95_latency_ms": 4.495,
+  "p99_latency_ms": 8.818,
+  "max_latency_ms": 11.185,
+  "baseline_rss_mb": 172.46,
+  "peak_rss_mb": 2592.53,
+  "delta_rss_mb": 2420.07,
+  "avg_process_cpu_pct": 91.03,
+  "peak_process_cpu_pct": 105.4,
+  "logical_cores": 16,
+  "sla_p95_under_500ms_passed": true,
+  "capacity_assessment": {
+    "measured_baseline_rss_mb": 172.46,
+    "measured_peak_rss_mb": 2592.53,
+    "workload_delta_rss_mb": 2420.07,
+    "recommended_single_node_spec": "8 vCPU / 16 GiB RAM",
+    "estimated_max_bots_per_worker_shard": 4000,
+    "recommended_deployment_topology": "1000+ 机器人 / 500+ 私有流 / 5000+ 浏览器 WS 建议拆分为: engine-worker x2 + streams x2 + publisher x1 + Centrifugo (8GB RAM)",
+    "notes": "本压测在同一进程内同时承载压测客户端与服务端（含 5000 条真实 WebSocket 客户端协程）；生产环境中 5000 条客户端连接位于用户浏览器及独立 Go/Centrifugo 节点，Python 侧内存与 CPU 占用将进一步降低。"
+  }
+}

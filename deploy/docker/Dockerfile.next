@@ -1,0 +1,55 @@
+# syntax=docker/dockerfile:1
+# 多阶段构建 Next.js 15 Standalone 极简生产镜像（体积最小化 + 非 root 运行）
+
+FROM node:22-alpine AS builder
+
+ARG APP_NAME=@alphalynx/web
+ARG APP_DIR=apps/web
+ARG NEXT_PUBLIC_API_BASE_URL=https://api.alphalynx.ai
+ARG NEXT_PUBLIC_CENTRIFUGO_WS_URL=wss://ws.alphalynx.ai/connection/websocket
+
+ENV PNPM_HOME="/pnpm" \
+    PATH="/pnpm:$PATH" \
+    NEXT_TELEMETRY_DISABLED=1 \
+    NEXT_STANDALONE=1 \
+    NEXT_PUBLIC_API_BASE_URL=${NEXT_PUBLIC_API_BASE_URL} \
+    NEXT_PUBLIC_CENTRIFUGO_WS_URL=${NEXT_PUBLIC_CENTRIFUGO_WS_URL}
+
+RUN corepack enable
+
+WORKDIR /app
+
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json turbo.json ./
+COPY packages/ ./packages/
+COPY apps/ ./apps/
+
+RUN pnpm install --frozen-lockfile && \
+    pnpm --filter ${APP_NAME} build && \
+    mkdir -p ${APP_DIR}/public
+
+FROM node:22-alpine AS runtime
+
+ARG APP_DIR=apps/web
+ARG APP_PORT=3000
+
+ENV NODE_ENV=production \
+    NEXT_TELEMETRY_DISABLED=1 \
+    HOSTNAME="0.0.0.0" \
+    PORT=${APP_PORT}
+
+WORKDIR /app
+
+RUN addgroup -g 10001 -S alphalynx && \
+    adduser -u 10001 -S alphalynx -G alphalynx
+
+COPY --from=builder --chown=10001:10001 /app/${APP_DIR}/.next/standalone ./
+COPY --from=builder --chown=10001:10001 /app/${APP_DIR}/.next/static ./${APP_DIR}/.next/static
+COPY --from=builder --chown=10001:10001 /app/${APP_DIR}/public ./${APP_DIR}/public
+
+USER 10001:10001
+
+EXPOSE ${APP_PORT}
+
+ENV SERVER_JS=/app/${APP_DIR}/server.js
+
+CMD ["sh", "-c", "exec node ${SERVER_JS}"]

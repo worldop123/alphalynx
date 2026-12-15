@@ -1,0 +1,50 @@
+# syntax=docker/dockerfile:1
+# 多阶段构建极简 Python 生产镜像：builder 使用 uv 编译安装依赖，runtime 仅保留 .venv 与源码并用非 root 运行
+
+FROM python:3.12-slim AS builder
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    UV_LINK_MODE=copy \
+    UV_COMPILE_BYTECODE=1
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential && \
+    rm -rf /var/lib/apt/lists/* && \
+    pip install --no-cache-dir uv
+
+COPY pyproject.toml ./
+COPY services/shared/ ./services/shared/
+COPY services/api/ ./services/api/
+COPY services/engine/ ./services/engine/
+
+RUN uv sync --no-dev --package alphalynx-shared --package alphalynx-api --package alphalynx-engine && \
+    find /app/.venv -name "*.a" -delete && \
+    find /app/.venv -name "*.pyc" -delete
+
+FROM python:3.12-slim AS runtime
+
+ARG APP_MODULE=alphalynx_api.main:app
+ARG APP_PORT=8000
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PATH="/app/.venv/bin:$PATH" \
+    PYTHONPATH="/app/services/shared/src:/app/services/api/src:/app/services/engine/src" \
+    APP_MODULE=${APP_MODULE} \
+    APP_PORT=${APP_PORT}
+
+WORKDIR /app
+
+RUN groupadd --gid 10001 alphalynx && \
+    useradd --uid 10001 --gid 10001 --shell /usr/sbin/nologin --create-home alphalynx
+
+COPY --from=builder --chown=10001:10001 /app/.venv /app/.venv
+COPY --from=builder --chown=10001:10001 /app/services /app/services
+
+USER 10001:10001
+
+EXPOSE ${APP_PORT}
+
+CMD ["sh", "-c", "exec uvicorn ${APP_MODULE} --host 0.0.0.0 --port ${APP_PORT} --no-access-log"]

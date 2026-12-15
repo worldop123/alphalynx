@@ -1,0 +1,122 @@
+name: AlphaLynx CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+jobs:
+  backend-checks:
+    name: Backend Lint, Typecheck & Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Sync workspace dependencies
+        run: uv sync --all-packages --dev
+
+      - name: Run ruff lint
+        run: uv run ruff check services/shared services/api services/engine
+
+      - name: Run mypy strict typecheck
+        run: |
+          uv run mypy --strict services/shared/src
+          MYPYPATH="services/shared/src:services/engine/src" uv run mypy --strict services/api/src services/engine/src
+
+      - name: Run pytest unit tests
+        run: |
+          uv run --package alphalynx-shared pytest services/shared/tests -v
+          uv run --package alphalynx-api pytest services/api/tests -v
+          uv run --package alphalynx-engine pytest services/engine/tests -v
+
+  frontend-checks:
+    name: Frontend Lint, Typecheck, Test & Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.9.0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint & Format check
+        run: |
+          pnpm lint
+          pnpm format:check
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Run Vitest unit tests
+        run: pnpm test
+
+      - name: Build apps
+        run: pnpm build
+
+  security-scans:
+    name: Dependency Audit & SAST (pip-audit, pnpm audit, bandit, semgrep)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Sync Python workspace
+        run: uv sync --all-packages --dev
+
+      - name: Python dependency vulnerability audit (pip-audit)
+        run: uv tool run pip-audit --strict --progress-spinner off
+
+      - name: Python SAST scan (bandit)
+        run: uv tool run bandit -r services/shared/src services/api/src services/engine/src -ll -ii
+
+      - name: Multi-language SAST scan (semgrep)
+        run: |
+          uv tool run semgrep scan \
+            --config p/python \
+            --config p/typescript \
+            --config p/owasp-top-ten \
+            --error \
+            services apps packages
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.9.0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install JS dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Frontend dependency vulnerability audit (pnpm audit)
+        run: pnpm audit --audit-level=high

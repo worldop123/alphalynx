@@ -1,0 +1,42 @@
+{
+  "mode": "mock-smoke",
+  "started_at_utc": "2026-12-13T20:03:49.559811+00:00",
+  "finished_at_utc": "2026-12-13T20:03:51.618661+00:00",
+  "target_duration_hours": 0.000556,
+  "actual_elapsed_seconds": 2.059,
+  "overall_orders_submitted": 10,
+  "overall_orders_succeeded": 10,
+  "overall_order_success_rate_pct": 100.0,
+  "total_reconcile_diffs": 0,
+  "total_exceptions": 0,
+  "exchanges": [
+    {
+      "exchange": "okx",
+      "environment": "demo",
+      "symbol": "BTC/USDT",
+      "cycles_completed": 5,
+      "orders_submitted": 5,
+      "orders_succeeded": 5,
+      "orders_canceled": 5,
+      "reconcile_runs": 5,
+      "reconcile_diffs_count": 0,
+      "exceptions_count": 0,
+      "exception_samples": [],
+      "order_success_rate_pct": 100.0
+    },
+    {
+      "exchange": "binance",
+      "environment": "testnet",
+      "symbol": "BTC/USDT",
+      "cycles_completed": 5,
+      "orders_submitted": 5,
+      "orders_succeeded": 5,
+      "orders_canceled": 5,
+      "reconcile_runs": 5,
+      "reconcile_diffs_count": 0,
+      "exceptions_count": 0,
+      "exception_samples": [],
+      "order_success_rate_pct": 100.0
+    }
+  ]
+}

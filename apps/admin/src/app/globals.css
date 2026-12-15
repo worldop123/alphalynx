@@ -1,0 +1,10 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@import "../../../../packages/ui/src/styles.css";
+
+body {
+  background-color: var(--lynx-bg, #0a0b0f);
+  color: var(--lynx-text, #f8fafc);
+}

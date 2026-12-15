@@ -1,0 +1,224 @@
+services:
+  postgres:
+    image: timescale/timescaledb:latest-pg16
+    container_name: alphalynx-dev-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: alphalynx
+      POSTGRES_USER: alphalynx_admin
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:-change_me_admin_password}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_dev_data:/var/lib/postgresql/data
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U alphalynx_admin -d alphalynx"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: alphalynx-dev-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_dev_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  centrifugo:
+    image: centrifugo/centrifugo:v5
+    container_name: alphalynx-dev-centrifugo
+    restart: unless-stopped
+    command: ["centrifugo", "-c", "/centrifugo/config.json"]
+    environment:
+      CENTRIFUGO_TOKEN_HMAC_SECRET_KEY: ${ALPHALYNX_CENTRIFUGO_TOKEN_HMAC_SECRET:-change_me_centrifugo_jwt_secret_at_least_32_bytes}
+      CENTRIFUGO_API_KEY: ${ALPHALYNX_CENTRIFUGO_API_KEY:-change_me_centrifugo_api_key}
+      CENTRIFUGO_ENGINE: redis
+      CENTRIFUGO_REDIS_ADDRESS: redis://redis:6379
+    ports:
+      - "8001:8000"
+    volumes:
+      - ./centrifugo/config.json:/centrifugo/config.json:ro
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  api:
+    build:
+      context: ..
+      dockerfile: deploy/docker/Dockerfile.python
+      args:
+        APP_MODULE: alphalynx_api.main:app
+        APP_PORT: 8000
+    container_name: alphalynx-dev-api
+    restart: unless-stopped
+    env_file:
+      - ../.env.example
+    environment:
+      ALPHALYNX_SERVICE_NAME: alphalynx-api
+      ALPHALYNX_DATABASE_URL: postgresql+asyncpg://alphalynx_app:change_me_app_password@postgres:5432/alphalynx
+      ALPHALYNX_DATABASE_ADMIN_URL: postgresql+asyncpg://alphalynx_admin:change_me_admin_password@postgres:5432/alphalynx
+      ALPHALYNX_REDIS_URL: redis://redis:6379/0
+      ALPHALYNX_CENTRIFUGO_API_URL: http://centrifugo:8000/api
+    ports:
+      - "8000:8000"
+    volumes:
+      - ../services/api/src:/app/services/api/src
+      - ../services/shared/src:/app/services/shared/src
+      - api_dev_secrets:/app/deploy/secrets
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      centrifugo:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz')",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  engine:
+    build:
+      context: ..
+      dockerfile: deploy/docker/Dockerfile.python
+      args:
+        APP_MODULE: alphalynx_engine.main:app
+        APP_PORT: 8090
+    container_name: alphalynx-dev-engine
+    restart: unless-stopped
+    env_file:
+      - ../.env.example
+    environment:
+      ALPHALYNX_SERVICE_NAME: alphalynx-engine
+      ALPHALYNX_API_PORT: 8090
+      ALPHALYNX_DATABASE_URL: postgresql+asyncpg://alphalynx_app:change_me_app_password@postgres:5432/alphalynx
+      ALPHALYNX_REDIS_URL: redis://redis:6379/0
+      ALPHALYNX_CENTRIFUGO_API_URL: http://centrifugo:8000/api
+    ports:
+      - "8090:8090"
+    volumes:
+      - ../services/engine/src:/app/services/engine/src
+      - ../services/shared/src:/app/services/shared/src
+      - api_dev_secrets:/app/deploy/secrets
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      centrifugo:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://localhost:8090/healthz')",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  web:
+    build:
+      context: ..
+      dockerfile: deploy/docker/Dockerfile.next
+      args:
+        APP_NAME: "@alphalynx/web"
+        APP_DIR: apps/web
+        APP_PORT: 3000
+    container_name: alphalynx-dev-web
+    restart: unless-stopped
+    environment:
+      NEXT_PUBLIC_API_BASE_URL: http://localhost:8000/api/v1
+      NEXT_PUBLIC_CENTRIFUGO_WS_URL: ws://localhost:8001/connection/websocket
+    ports:
+      - "3000:3000"
+    volumes:
+      - ../apps/web/src:/app/apps/web/src
+      - ../packages/ui/src:/app/packages/ui/src
+      - ../packages/sdk/src:/app/packages/sdk/src
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://localhost:3000/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+
+  admin:
+    build:
+      context: ..
+      dockerfile: deploy/docker/Dockerfile.next
+      args:
+        APP_NAME: "@alphalynx/admin"
+        APP_DIR: apps/admin
+        APP_PORT: 3001
+    container_name: alphalynx-dev-admin
+    restart: unless-stopped
+    environment:
+      NEXT_PUBLIC_API_BASE_URL: http://localhost:8000/api/v1
+    ports:
+      - "3001:3001"
+    volumes:
+      - ../apps/admin/src:/app/apps/admin/src
+      - ../packages/ui/src:/app/packages/ui/src
+      - ../packages/sdk/src:/app/packages/sdk/src
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://localhost:3001/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: alphalynx-dev-nginx
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    volumes:
+      - ./nginx/nginx.dev.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      api:
+        condition: service_healthy
+      centrifugo:
+        condition: service_healthy
+      web:
+        condition: service_healthy
+      admin:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://localhost/nginx-healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  pg_dev_data:
+  redis_dev_data:
+  api_dev_secrets:
