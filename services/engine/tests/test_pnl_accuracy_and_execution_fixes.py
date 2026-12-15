@@ -633,3 +633,190 @@ async def test_dual_ws_keeps_usdm_connected_when_spot_returns_451() -> None:
     )
     await stopper
     assert len(redis.entries) >= 1
+
+
+@pytest.mark.asyncio
+async def test_spot_reduce_only_stripped_and_demo_klines_isolated() -> None:
+    """现货订单严禁下发 reduceOnly，且 OKX Demo K 线必须带 x-simulated-trading=1 隔离。"""
+    import httpx
+    from alphalynx_engine.exchanges.okx import OkxAdapter
+    from alphalynx_engine.exchanges.types import OrderRequest, OrderTriggerType
+    from alphalynx_engine.market_data.live_feed import fetch_live_klines
+
+    adapter = OkxAdapter(env=AccountEnvironment.DEMO, api_key="k", api_secret="s", passphrase="p")
+    spot_mkt = MarketInfo(
+        symbol="ETH/USDT",
+        exchange_symbol="ETH-USDT",
+        base="ETH",
+        quote="USDT",
+        settle=None,
+        market_type=MarketType.SPOT,
+        price_precision=Decimal("0.01"),
+        amount_precision=Decimal("0.0001"),
+        tick_size=Decimal("0.01"),
+        step_size=Decimal("0.0001"),
+        min_amount=Decimal("0.001"),
+        max_amount=None,
+        min_notional=Decimal("5"),
+        contract_size=Decimal("1"),
+    )
+    adapter._markets_cache = {"ETH/USDT": spot_mkt}
+    captured_params: list[dict] = []
+
+    async def _fake_create_order(symbol, ord_type, side, amount, price, params):
+        captured_params.append(dict(params))
+        return {"id": "o-spot-1", "symbol": symbol, "side": side, "type": ord_type, "status": "closed", "amount": amount, "filled": amount, "average": "1400"}
+
+    adapter._client.create_order = _fake_create_order  # type: ignore[method-assign]
+    adapter._client.fetch_ticker = AsyncMock(return_value={"last": 1400.0})  # type: ignore[method-assign]
+    await adapter.create_order(
+        OrderRequest(
+            symbol="ETH/USDT",
+            side=OrderSide.SELL,
+            order_type=OrderTriggerType.MARKET,
+            amount=Decimal("0.1"),
+            price=Decimal("1400"),
+            reduce_only=True,
+        )
+    )
+    assert len(captured_params) == 1
+    assert "reduceOnly" not in captured_params[0]
+    await adapter.close()
+
+    seen_headers: list[str | None] = []
+
+    def _kline_handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.append(request.headers.get("x-simulated-trading"))
+        return httpx.Response(
+            200,
+            json={"code": "0", "data": [["1797336000000", "0.0873", "0.088", "0.087", "0.0876", "100"]]},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_kline_handler)) as hc:
+        bars = await fetch_live_klines(exchange="okx", symbol="ARB/USDT:USDT", timeframe="1h", limit=5, env="demo", http_client=hc)
+        assert len(bars) == 1 and bars[0].close == Decimal("0.0876")
+        assert seen_headers == ["1"]
+
+
+@pytest.mark.asyncio
+async def test_reconcile_upgrades_provisional_ordfill_without_duplicating_db_fill() -> None:
+    """对账收到交易所真实 trade_id 时，应原地升级 ordfill:{order_id} 而非插入重复成交。"""
+    from datetime import UTC, datetime
+    from alphalynx_engine.exchanges.types import TradeFill
+    from alphalynx_shared.db.base import Base
+    from alphalynx_shared.db.models import Bot, BotFill, Tenant, User
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    sf = async_sessionmaker(engine, expire_on_commit=False)
+
+    t_id, u_id, bot_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    async with sf() as s, s.begin():
+        s.add(Tenant(id=t_id, slug=f"t-{t_id.hex[:6]}", name="T"))
+        s.add(User(id=u_id, tenant_id=t_id, email=f"u-{u_id.hex[:6]}@ex.com", display_name="Test", password_hash="x"))
+        bot = Bot(
+            id=bot_id,
+            tenant_id=t_id,
+            user_id=u_id,
+            credential_id=uuid.uuid4(),
+            profile_id=uuid.uuid4(),
+            exchange_account_id=uuid.uuid4(),
+            name="DCA",
+            exchange="okx",
+            environment="demo",
+            market_type="spot",
+            symbol="BTC/USDT",
+            symbols_json=["BTC/USDT"],
+            strategy_code="unit_dummy_bot",
+            trading_mode="steady",
+            status=BotStatus.PAPER.value,
+            allocated_equity_usdt=Decimal("200"),
+            current_equity_usdt=Decimal("200"),
+            peak_equity_usdt=Decimal("200"),
+        )
+        s.add(bot)
+        s.add(
+            BotFill(
+                tenant_id=t_id,
+                user_id=u_id,
+                bot_id=bot_id,
+                exchange_trade_id="ordfill:ex-ord-123",
+                exchange="okx",
+                symbol="BTC/USDT",
+                side="buy",
+                price=Decimal("45000"),
+                amount=Decimal("0.0004"),
+                fee=Decimal("0"),
+                fee_currency="BTC",
+                realized_pnl=Decimal("0"),
+                funding_fee=Decimal("0"),
+                executed_at=datetime.now(UTC),
+            )
+        )
+
+    reg = StrategyRegistry()
+    reg.register(_DummyBotStrategy)
+    redis = _FakeRedis()
+    norm = EventNormalizer(
+        bus=RedisEventBus(redis),  # type: ignore[arg-type]
+        seq_tracker=ChannelSequenceTracker(),
+        snapshot_store=AccountStateSnapshotStore(redis),  # type: ignore[arg-type]
+    )
+    mock_adapter = AsyncMock()
+    mock_adapter.fetch_open_orders.return_value = []
+    mock_adapter.fetch_positions.return_value = []
+    mock_adapter.fetch_account_bills.return_value = []
+    mock_adapter.fetch_my_trades.return_value = [
+        TradeFill(
+            trade_id="real-tid-999",
+            order_id="ex-ord-123",
+            symbol="BTC/USDT",
+            side=OrderSide.BUY,
+            price=Decimal("45000"),
+            amount=Decimal("0.0004"),
+            cost=Decimal("18"),
+            fee=Decimal("0.0000004"),
+            fee_currency="BTC",
+            taker_or_maker="taker",
+            timestamp=datetime.now(UTC),
+            raw={"clientOrderId": build_bot_client_order_id(str(bot_id)), "tradeId": "real-tid-999"},
+        )
+    ]
+
+    mgr = BotWorkerManager(
+        worker_id="w-dup",
+        redis_client=redis,  # type: ignore[arg-type]
+        session_factory=sf,
+        registry=reg,
+        normalizer=norm,
+        adapter_override=mock_adapter,
+    )
+    await mgr.start_bot(bot, policy=RiskPolicy.from_mode(TradingMode.STEADY))
+    async with sf() as s:
+        rows = (await s.scalars(select(BotFill).where(BotFill.bot_id == bot_id))).all()
+        assert len(rows) == 1
+        assert rows[0].exchange_trade_id == "real-tid-999"
+    await engine.dispose()
+
+
+def test_causal_trend_filter_and_effective_gate() -> None:
+    """强上涨突破禁止盲目做空摸顶，强下跌禁止接飞刀，过低噪声阈值被抬升。"""
+    from alphalynx_engine.quant.moe_model import compute_effective_gate, passes_causal_trend_filter
+
+    rally = [100.0 + i * 0.8 for i in range(30)]
+    assert passes_causal_trend_filter(rally, is_long=True) is True
+    assert passes_causal_trend_filter(rally, is_long=False) is False
+
+    dump = [150.0 - i * 1.1 for i in range(30)]
+    assert passes_causal_trend_filter(dump, is_long=False) is True
+    assert passes_causal_trend_filter(dump, is_long=True) is False
+
+    p, sig, edge = compute_effective_gate(
+        entry_prob_threshold=0.52,
+        min_signal_score=2.5,
+        min_expected_edge_bps=5.0,
+    )
+    assert p >= 0.54 and sig >= 10.0 and edge >= 18.0

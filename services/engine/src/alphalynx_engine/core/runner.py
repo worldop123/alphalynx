@@ -147,6 +147,7 @@ class BotInstanceRuntime:
     _normalizer: EventNormalizer | None = None
     _pending_outcomes: list[GatewayDispatchOutcome] = field(default_factory=list)
     _active_tp_sl: dict[str, tuple[Decimal | None, Decimal | None]] = field(default_factory=dict)
+    _last_entry_ms: dict[str, int] = field(default_factory=dict)
     _closing_symbols: set[str] = field(default_factory=set)
 
     def build_risk_snapshot(self) -> AccountRiskSnapshot:
@@ -209,6 +210,7 @@ class BotInstanceRuntime:
         if outcome.order_event is not None:
             await self._persist_order_and_fill(outcome.order_event, outcome.fill_event)
             if not intent.reduce_only and self.ctx.get_position(intent.symbol) != ZERO:
+                self._last_entry_ms[intent.symbol] = outcome.order_event.ts_ms or to_utc_ms(utc_now())
                 raw_tp = (intent.metadata or {}).get("take_profit_price")
                 tp_val = Decimal(str(raw_tp)) if raw_tp else None
                 sl_val = outcome.risk_result.adjusted_intent.stop_loss_price if outcome.risk_result.adjusted_intent else intent.stop_loss_price
@@ -216,6 +218,7 @@ class BotInstanceRuntime:
                     self._active_tp_sl[intent.symbol] = (sl_val, tp_val)
             elif intent.reduce_only and self.ctx.get_position(intent.symbol) == ZERO:
                 self._active_tp_sl.pop(intent.symbol, None)
+                self._last_entry_ms.pop(intent.symbol, None)
         return outcome
 
     @contextlib.asynccontextmanager
@@ -364,7 +367,15 @@ class BotInstanceRuntime:
                 # 运行时级硬止损/止盈巡检保护：覆盖未重写 on_tick 的全部策略，防止扛单扩大亏损
                 pos_qty = self.ctx.get_position(event.symbol)
                 tp_sl = self._active_tp_sl.get(event.symbol)
-                if pos_qty != ZERO and tp_sl is not None and event.last > ZERO and event.symbol not in self._closing_symbols:
+                opened_ms = self._last_entry_ms.get(event.symbol, 0)
+                same_dispatch_window = opened_ms > 0 and (event.ts_ms - opened_ms) < 5000
+                if (
+                    pos_qty != ZERO
+                    and tp_sl is not None
+                    and event.last > ZERO
+                    and event.symbol not in self._closing_symbols
+                    and not same_dispatch_window
+                ):
                     sl_px, tp_px = tp_sl
                     hit_reason: str | None = None
                     if pos_qty > ZERO:
@@ -674,36 +685,58 @@ class BotWorkerManager:
                             BotFill.exchange_trade_id == tr.trade_id,
                         )
                     )
-                    if existing_fill is None:
-                        fills_recovered += 1
-                        fill_ev = FillEvent(
-                            trade_id=tr.trade_id,
-                            order_id=tr.order_id,
-                            client_order_id=raw_cid or None,
-                            symbol=tr.symbol,
-                            side=tr.side,
-                            price=tr.price,
-                            amount=tr.amount * _ct_mult(tr.symbol),
-                            fee=tr.fee,
-                            fee_currency=tr.fee_currency,
-                            realized_pnl=Decimal(str((tr.raw or {}).get("realizedPnl") or "0")),
-                            ts_ms=to_utc_ms(tr.timestamp),
+                    if existing_fill is not None:
+                        runtime.pnl_tracker._seen_trade_ids.add(tr.trade_id)
+                        continue
+                    provisional_fill = (
+                        await session.scalar(
+                            select(BotFill).where(
+                                BotFill.bot_id == runtime.bot.id,
+                                BotFill.exchange_trade_id == f"ordfill:{tr.order_id}",
+                            )
                         )
-                        realized = runtime.pnl_tracker.apply_fill(fill_ev)
-                        final_fill = FillEvent(
-                            trade_id=fill_ev.trade_id,
-                            order_id=fill_ev.order_id,
-                            client_order_id=fill_ev.client_order_id,
-                            symbol=fill_ev.symbol,
-                            side=fill_ev.side,
-                            price=fill_ev.price,
-                            amount=fill_ev.amount,
-                            fee=fill_ev.fee,
-                            fee_currency=fill_ev.fee_currency,
-                            realized_pnl=realized,
-                            ts_ms=fill_ev.ts_ms,
-                        )
-                        await runtime.pnl_tracker.persist_fill(session, final_fill)
+                        if tr.order_id
+                        else None
+                    )
+                    if provisional_fill is not None:
+                        # 原地将确定性占位符升级为真实 trade_id，禁止双倍记录同一笔成交
+                        provisional_fill.exchange_trade_id = tr.trade_id
+                        if tr.fee > ZERO:
+                            provisional_fill.fee = tr.fee
+                            if tr.fee_currency:
+                                provisional_fill.fee_currency = tr.fee_currency
+                        runtime.pnl_tracker._seen_trade_ids.add(tr.trade_id)
+                        continue
+                    fills_recovered += 1
+                    fill_ev = FillEvent(
+                        trade_id=tr.trade_id,
+                        order_id=tr.order_id,
+                        client_order_id=raw_cid or None,
+                        symbol=tr.symbol,
+                        side=tr.side,
+                        price=tr.price,
+                        amount=tr.amount * _ct_mult(tr.symbol),
+                        fee=tr.fee,
+                        fee_currency=tr.fee_currency,
+                        realized_pnl=Decimal(str((tr.raw or {}).get("realizedPnl") or "0")),
+                        ts_ms=to_utc_ms(tr.timestamp),
+                    )
+                    realized = runtime.pnl_tracker.apply_fill(fill_ev)
+                    final_fill = FillEvent(
+                        trade_id=fill_ev.trade_id,
+                        order_id=fill_ev.order_id,
+                        client_order_id=fill_ev.client_order_id,
+                        symbol=fill_ev.symbol,
+                        side=fill_ev.side,
+                        price=fill_ev.price,
+                        amount=fill_ev.amount,
+                        fee=fill_ev.fee,
+                        fee_currency=fill_ev.fee_currency,
+                        realized_pnl=realized,
+                        ts_ms=fill_ev.ts_ms,
+                    )
+                    await runtime.pnl_tracker.persist_fill(session, final_fill)
+                    await session.flush()
 
                 # 3. 同步非交易类真实流水（资金费、清算、ADL、交割、返佣）
                 for bill in ex_bills:
@@ -1054,6 +1087,58 @@ class BotWorkerManager:
             pnl_tracker.total_funding = bot.total_funding_usdt
             pnl_tracker.peak_equity = max(bot.peak_equity_usdt, bot.allocated_equity_usdt)
 
+            if self._session_factory is not None:
+                with contextlib.suppress(Exception):
+                    async with self._session_factory() as session:
+                        hist_fills = (
+                            await session.scalars(
+                                select(BotFill)
+                                .where(BotFill.bot_id == bot.id)
+                                .order_by(BotFill.executed_at.asc(), BotFill.created_at.asc())
+                            )
+                        ).all()
+                        if hist_fills:
+                            saved_r = pnl_tracker.realized_pnl
+                            saved_f = pnl_tracker.total_fees
+                            saved_fn = pnl_tracker.total_funding
+                            saved_pk = pnl_tracker.peak_equity
+                            seen_sig: set[tuple[str, str, str, str, int]] = set()
+                            for hf in hist_fills:
+                                sig = (
+                                    hf.symbol,
+                                    hf.side,
+                                    str(hf.price),
+                                    str(hf.amount),
+                                    to_utc_ms(hf.executed_at),
+                                )
+                                tid = str(hf.exchange_trade_id or "")
+                                if tid.startswith("ordfill:") and sig in seen_sig:
+                                    pnl_tracker._seen_trade_ids.add(tid)
+                                    continue
+                                if not tid.startswith("ordfill:") and sig in seen_sig:
+                                    pnl_tracker._seen_trade_ids.add(tid)
+                                    continue
+                                seen_sig.add(sig)
+                                pnl_tracker.apply_fill(
+                                    FillEvent(
+                                        trade_id=tid or str(hf.id),
+                                        order_id=str(hf.order_id or tid),
+                                        client_order_id=None,
+                                        symbol=hf.symbol,
+                                        side=OrderSide(hf.side),
+                                        price=hf.price,
+                                        amount=hf.amount,
+                                        fee=hf.fee,
+                                        fee_currency=hf.fee_currency,
+                                        realized_pnl=hf.realized_pnl,
+                                        ts_ms=to_utc_ms(hf.executed_at),
+                                    )
+                                )
+                            pnl_tracker.realized_pnl = saved_r
+                            pnl_tracker.total_fees = saved_f
+                            pnl_tracker.total_funding = saved_fn
+                            pnl_tracker.peak_equity = saved_pk
+
             symbols = bot.symbols_json or ([bot.symbol] if bot.symbol else ["BTC/USDT:USDT"])
             runtime_holder: list[BotInstanceRuntime] = []
 
@@ -1102,6 +1187,7 @@ class BotWorkerManager:
                 _normalizer=self._normalizer,
             )
             runtime_holder.append(runtime)
+            runtime._sync_ctx_positions()
 
             await self.reconcile_bot_on_start(runtime)
 

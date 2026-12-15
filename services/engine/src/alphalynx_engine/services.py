@@ -277,7 +277,7 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                                             str(acc_row.user_id), []
                                         ).append(acc_row.exchange)
 
-                            kline_cache: dict[tuple[str, str, str], list[Any]] = {}
+                            kline_cache: dict[tuple[str, str, str, str], list[Any]] = {}
                             ob_cache: dict[tuple[str, str], OrderBookEvent | None] = {}
                             for runtime in list(manager._runtimes.values()):
                                 if runtime.bot.status not in {"running", "paper"}:
@@ -295,19 +295,22 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                                         http_client=aux_http,
                                     )
                                 tf = str((runtime.bot.strategy_params or {}).get("timeframe") or "1h")
+                                raw_env = str(runtime.bot.environment or "live").strip().lower()
+                                kline_env = raw_env if raw_env in {"demo", "testnet"} else "live"
                                 bot_syms = list(
                                     runtime.bot.symbols_json
                                     or ([runtime.bot.symbol] if runtime.bot.symbol else ["BTC/USDT:USDT"])
                                 )[:4]
                                 bid_str = str(runtime.bot.id)
                                 for sym in bot_syms:
-                                    ck = (runtime.bot.exchange, sym, tf)
+                                    ck = (runtime.bot.exchange, kline_env, sym, tf)
                                     if ck not in kline_cache:
                                         kline_cache[ck] = await fetch_live_klines(
                                             exchange=runtime.bot.exchange,
                                             symbol=sym,
                                             timeframe=tf,
                                             limit=80,
+                                            env=kline_env,
                                             http_client=aux_http,
                                         )
                                     bars = kline_cache[ck]

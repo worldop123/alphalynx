@@ -824,3 +824,71 @@ def train_moe_quant_model(
         report=asdict(report),
     )
     return runtime, report
+
+
+def extract_runtime_moe_features(
+    ctx: Any,
+    symbol: str,
+    *,
+    opens: Sequence[float],
+    highs: Sequence[float],
+    lows: Sequence[float],
+    closes: Sequence[float],
+    volumes: Sequence[float],
+) -> tuple[np.ndarray, np.ndarray]:
+    """为实盘/模拟盘运行期统一注入资金费率、恐慌贪婪指数与 BTC 基准特征。"""
+    n = len(closes)
+    funding_obj = ctx.get_funding(symbol) if hasattr(ctx, "get_funding") else None
+    fr_val = float(funding_obj.funding_rate) if funding_obj is not None else 0.0
+    if fr_val == 0.0 and hasattr(ctx, "get_auxiliary_data"):
+        fr_map = ctx.get_auxiliary_data("funding_rates") or {}
+        if isinstance(fr_map, dict):
+            perp_sym = symbol if ":" in symbol else f"{symbol.split('/')[0]}/USDT:USDT"
+            raw_fr = fr_map.get(symbol) or fr_map.get(perp_sym)
+            if raw_fr is not None:
+                fr_val = float(raw_fr)
+    fg_raw = ctx.get_auxiliary_data("fear_greed_value") if hasattr(ctx, "get_auxiliary_data") else None
+    fg_series = [float(fg_raw)] * n if fg_raw is not None else None
+    fr_series = [fr_val] * n if fr_val != 0.0 else None
+    is_btc = symbol.upper().startswith("BTC/")
+    return extract_global_moe_features(
+        opens=opens,
+        highs=highs,
+        lows=lows,
+        closes=closes,
+        volumes=volumes,
+        funding_rates=fr_series,
+        btc_closes=closes if is_btc else None,
+        fear_greed=fg_series,
+    )
+
+
+def passes_causal_trend_filter(closes: Sequence[float], *, is_long: bool) -> bool:
+    """因果短线趋势保护：禁止在强拉升突破期逆势摸顶做空，或急跌破位期盲目接飞刀。"""
+    if len(closes) < 22:
+        return True
+    arr = np.asarray(closes, dtype=np.float64)
+    if np.any(arr <= _EPS):
+        return True
+    ema5 = _ema(arr, 5)
+    ema20 = _ema(arr, 20)
+    ret_3 = (arr[-1] / arr[-4]) - 1.0
+    if not is_long and arr[-1] > ema5[-1] > ema20[-1] and ret_3 > 0.005:
+        return False
+    if is_long and arr[-1] < ema5[-1] < ema20[-1] and ret_3 < -0.005:
+        return False
+    return True
+
+
+def compute_effective_gate(
+    *,
+    entry_prob_threshold: float,
+    min_signal_score: float,
+    min_expected_edge_bps: float,
+) -> tuple[float, float, float]:
+    """统一信号质量门槛下限，覆盖双边 Taker 手续费与滑点并抑制噪声刷单。"""
+    return (
+        max(0.54, float(entry_prob_threshold)),
+        max(10.0, float(min_signal_score)),
+        max(18.0, float(min_expected_edge_bps)),
+    )

@@ -745,7 +745,7 @@ class BinanceAdapter(CcxtAdapter):
             params["timeInForce"] = "GTX" if request.post_only else request.time_in_force.value
         if fmt_trigger is not None:
             params["stopPrice"] = str(fmt_trigger)
-        if request.reduce_only and line != "eapi":
+        if request.reduce_only and line != "eapi" and market.market_type != MarketType.SPOT:
             params["reduceOnly"] = "true"
         if request.client_order_id:
             cid = (

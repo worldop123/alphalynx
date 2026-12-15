@@ -301,7 +301,7 @@ class BotExecutionGateway:
             price=effective_intent.price,
             stop_price=effective_intent.stop_loss_price,
             post_only=(effective_intent.order_type == OrderType.POST_ONLY),
-            reduce_only=effective_intent.reduce_only,
+            reduce_only=(effective_intent.reduce_only and effective_intent.market_type != MarketType.SPOT),
             client_order_id=canon_cid,
             params=dict(risk_res.stp_params),
         )

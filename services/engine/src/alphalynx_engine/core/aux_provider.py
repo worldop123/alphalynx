@@ -169,6 +169,9 @@ class EngineAuxiliaryProvider:
             ctx.set_auxiliary_data("funding_universe", funding_universe)
         if cross_returns:
             ctx.set_auxiliary_data("cross_sectional_returns", cross_returns)
+        fg = (quotes_summary or {}).get("fear_greed") or {}
+        if isinstance(fg, dict) and fg.get("value") is not None:
+            ctx.set_auxiliary_data("fear_greed_value", float(fg["value"]))
 
         # pair_quote（默认按策略参数 hedge_symbol 填充实时配对价格）
         hedge_sym = str((runtime.bot.strategy_params or {}).get("hedge_symbol") or "ETH/USDT:USDT")

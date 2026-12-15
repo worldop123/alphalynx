@@ -25,8 +25,10 @@ from alphalynx_engine.quant.lightweight_model import (
 )
 from alphalynx_engine.quant.moe_model import (
     MoEQuantRuntime,
-    extract_global_moe_features,
+    compute_effective_gate,
+    extract_runtime_moe_features,
     load_moe_runtime_if_exists,
+    passes_causal_trend_filter,
 )
 
 
@@ -80,6 +82,12 @@ class AiAutopilotParams(BaseModel):
         ge=0,
         le=24,
         description="信号反转退出前的最短持仓 K 线根数（抑制频繁换手磨手续费）",
+    )
+    cooldown_bars: int = Field(
+        default=1,
+        ge=0,
+        le=12,
+        description="平仓或止损后最少等待的冷却 K 线根数（防止同 K 线秒平秒反手）",
     )
     min_expected_edge_bps: Decimal = Field(
         default=Decimal("18.0"),
@@ -158,16 +166,24 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
         self._v1_model: LightQuantModel = load_or_default_model()
         self._prev_features_by_symbol: dict[str, tuple[str, Any, float, float, int]] = {}
         self._hold_bars_by_symbol: dict[str, int] = {}
+        self._bar_count_by_symbol: dict[str, int] = {}
+        self._cooldown_until_bar: dict[str, int] = {}
+        self._entry_ts_ms_by_symbol: dict[str, int] = {}
         self._hwm_by_symbol: dict[str, Decimal] = {}
         self._lwm_by_symbol: dict[str, Decimal] = {}
 
-    async def _check_risk_exits(self, symbol: str, price: Decimal) -> bool:
+    async def _check_risk_exits(self, symbol: str, price: Decimal, *, ts_ms: int = 0) -> bool:
         pos = self.ctx.get_position(symbol)
         entry = self.ctx.get_avg_entry_price(symbol)
         if pos == ZERO or entry <= ZERO or price <= ZERO:
             self._hwm_by_symbol.pop(symbol, None)
             self._lwm_by_symbol.pop(symbol, None)
             self._hold_bars_by_symbol[symbol] = 0
+            return False
+
+        opened_ms = self._entry_ts_ms_by_symbol.get(symbol, 0)
+        if ts_ms > 0 and opened_ms > 0 and (ts_ms - opened_ms) < 5000:
+            # 同一派发周期 5 秒内跳过常规盘口微小毛刺止损，防止刚开仓即被点差洗出
             return False
 
         sl_ratio = self.params.stop_loss_pct / HUNDRED
@@ -184,6 +200,9 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
                 await self.ctx.close_position(symbol)
                 self._hwm_by_symbol.pop(symbol, None)
                 self._hold_bars_by_symbol[symbol] = 0
+                self._cooldown_until_bar[symbol] = (
+                    self._bar_count_by_symbol.get(symbol, 0) + self.params.cooldown_bars
+                )
                 return True
         else:
             lwm = min(self._lwm_by_symbol.get(symbol, entry), price)
@@ -195,13 +214,18 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
                 await self.ctx.close_position(symbol)
                 self._lwm_by_symbol.pop(symbol, None)
                 self._hold_bars_by_symbol[symbol] = 0
+                self._cooldown_until_bar[symbol] = (
+                    self._bar_count_by_symbol.get(symbol, 0) + self.params.cooldown_bars
+                )
                 return True
         return False
 
     async def on_tick(self, event: TickEvent) -> None:
-        await self._check_risk_exits(event.symbol, event.last)
+        await self._check_risk_exits(event.symbol, event.last, ts_ms=event.ts_ms)
 
     async def on_bar(self, event: BarEvent) -> None:
+        bar_idx = self._bar_count_by_symbol.get(event.symbol, 0) + 1
+        self._bar_count_by_symbol[event.symbol] = bar_idx
         if await self._check_risk_exits(event.symbol, event.close):
             return
 
@@ -218,15 +242,14 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
 
         use_moe = self._moe_runtime is not None and len(history) >= 65
         if use_moe:
-            funding_obj = self.ctx.get_funding(event.symbol)
-            fr_val = float(funding_obj.funding_rate) if funding_obj is not None else 0.0
-            feats, vols = extract_global_moe_features(
+            feats, vols = extract_runtime_moe_features(
+                self.ctx,
+                event.symbol,
                 opens=opens,
                 highs=highs,
                 lows=lows,
                 closes=closes,
                 volumes=volumes,
-                funding_rates=[fr_val] * len(history) if fr_val != 0.0 else None,
             )
             engine_tag = "moe"
         else:
@@ -280,33 +303,40 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
             eff_pct = eff_pct * Decimal("0.65")
         eff_pct = max(Decimal("2.0"), min(Decimal("90.0"), eff_pct))
 
-        prob_th = float(self.params.entry_prob_threshold)
-        min_sig = float(self.params.min_signal_score)
+        prob_th, min_sig, min_edge_bps = compute_effective_gate(
+            entry_prob_threshold=float(self.params.entry_prob_threshold),
+            min_signal_score=float(self.params.min_signal_score),
+            min_expected_edge_bps=float(self.params.min_expected_edge_bps),
+        )
 
         # 强负面动荡新闻告警：主动平掉逆风多仓
         if self.params.halt_new_longs_on_news and cur_pos > ZERO and adjusted_prob_up < 0.56:
             await self.ctx.close_position(event.symbol)
             self._hold_bars_by_symbol[event.symbol] = 0
+            self._cooldown_until_bar[event.symbol] = bar_idx + self.params.cooldown_bars
             return
 
         if cur_pos != ZERO:
             held = self._hold_bars_by_symbol.get(event.symbol, 0) + 1
             self._hold_bars_by_symbol[event.symbol] = held
-            rev_sig = max(6.0, min_sig * 0.6)
+            rev_sig = max(8.0, min_sig * 0.65)
             if held >= self.params.min_hold_bars:
                 if cur_pos > ZERO and adjusted_prob_up <= 0.44 and pred.signal_score <= -rev_sig:
                     await self.ctx.close_position(event.symbol)
-                    cur_pos = ZERO
                     self._hold_bars_by_symbol[event.symbol] = 0
+                    self._cooldown_until_bar[event.symbol] = bar_idx + self.params.cooldown_bars
+                    return
                 elif cur_pos < ZERO and adjusted_prob_up >= 0.56 and pred.signal_score >= rev_sig:
                     await self.ctx.close_position(event.symbol)
-                    cur_pos = ZERO
                     self._hold_bars_by_symbol[event.symbol] = 0
+                    self._cooldown_until_bar[event.symbol] = bar_idx + self.params.cooldown_bars
+                    return
 
         if cur_pos != ZERO or sig_abs < min_sig:
             return
-
-        if abs(pred.expected_return_bps) < float(self.params.min_expected_edge_bps):
+        if bar_idx <= self._cooldown_until_bar.get(event.symbol, -1):
+            return
+        if abs(pred.expected_return_bps) < min_edge_bps:
             return
 
         alloc = (self.ctx.equity_usdt * eff_pct) / HUNDRED
@@ -316,10 +346,16 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
         if qty <= ZERO:
             return
 
-        if adjusted_prob_up >= prob_th and pred.signal_score >= min_sig and not self.params.halt_new_longs_on_news:
+        if (
+            adjusted_prob_up >= prob_th
+            and pred.signal_score >= min_sig
+            and not self.params.halt_new_longs_on_news
+            and passes_causal_trend_filter(closes, is_long=True)
+        ):
             tp_px = (event.close * (ONE + tp_ratio)).quantize(Decimal("0.0001"))
             self._hwm_by_symbol[event.symbol] = event.close
             self._hold_bars_by_symbol[event.symbol] = 0
+            self._entry_ts_ms_by_symbol[event.symbol] = int(event.open_time_ms)
             await self.ctx.submit_order(
                 symbol=event.symbol,
                 side=OrderSide.BUY,
@@ -330,10 +366,16 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
                 ai_assisted=True,
                 metadata={"take_profit_price": str(tp_px)},
             )
-        elif can_short and (1.0 - adjusted_prob_up) >= prob_th and pred.signal_score <= -min_sig:
+        elif (
+            can_short
+            and (1.0 - adjusted_prob_up) >= prob_th
+            and pred.signal_score <= -min_sig
+            and passes_causal_trend_filter(closes, is_long=False)
+        ):
             tp_px = (event.close * (ONE - tp_ratio)).quantize(Decimal("0.0001"))
             self._lwm_by_symbol[event.symbol] = event.close
             self._hold_bars_by_symbol[event.symbol] = 0
+            self._entry_ts_ms_by_symbol[event.symbol] = int(event.open_time_ms)
             await self.ctx.submit_order(
                 symbol=event.symbol,
                 side=OrderSide.SELL,

@@ -319,22 +319,33 @@ async def fetch_live_klines(
     symbol: str,
     timeframe: str = "15m",
     limit: int = 100,
+    env: str = "live",
     http_client: httpx.AsyncClient | None = None,
 ) -> list[OhlcvCandle]:
-    """从 Binance / OKX / Bybit 抓取真实 OHLCV K 线列表（升序）。"""
+    """从 Binance / OKX / Bybit 抓取真实 OHLCV K 线列表（升序，支持 demo/testnet 隔离）。"""
     owns = http_client is None
     client = http_client or httpx.AsyncClient(timeout=3.5)
-    order = _ordered_candidates(exchange)
+    ex_norm = exchange.strip().lower()
+    env_norm = env.strip().lower()
+    if ex_norm == "okx" and env_norm == "demo":
+        order = ["okx"]
+    elif ex_norm == "binance" and env_norm == "testnet" and _is_perp(symbol):
+        order = ["binance"]
+    else:
+        order = _ordered_candidates(exchange)
     try:
         for candidate in order:
             ex_sym, divisor = resolve_exchange_symbol(symbol, candidate)
             try:
                 if candidate == "binance":
-                    base_url = (
-                        "https://fapi.binance.com/fapi/v1/klines"
-                        if _is_perp(symbol)
-                        else "https://api.binance.com/api/v3/klines"
-                    )
+                    if env_norm == "testnet" and _is_perp(symbol):
+                        base_url = "https://testnet.binancefuture.com/fapi/v1/klines"
+                    else:
+                        base_url = (
+                            "https://fapi.binance.com/fapi/v1/klines"
+                            if _is_perp(symbol)
+                            else "https://api.binance.com/api/v3/klines"
+                        )
                     r = await client.get(base_url, params={"symbol": ex_sym, "interval": timeframe, "limit": limit})
                     if r.status_code == 200 and isinstance(r.json(), list):
                         candles: list[OhlcvCandle] = []
@@ -352,9 +363,11 @@ async def fetch_live_klines(
                         if candles:
                             return candles
                 elif candidate == "okx":
+                    hdrs = {"x-simulated-trading": "1"} if env_norm == "demo" else {}
                     r = await client.get(
                         "https://www.okx.com/api/v5/market/candles",
                         params={"instId": ex_sym, "bar": _to_okx_bar(timeframe), "limit": min(limit, 300)},
+                        headers=hdrs,
                     )
                     payload = r.json() if r.status_code == 200 else {}
                     rows = payload.get("data") or []

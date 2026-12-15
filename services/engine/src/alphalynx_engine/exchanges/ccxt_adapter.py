@@ -638,7 +638,7 @@ class CcxtAdapter(ExchangeAdapter):
             params.setdefault("timeInForce", TimeInForce.GTX.value)
         elif request.time_in_force != TimeInForce.GTC and ccxt_type == "limit":
             params.setdefault("timeInForce", request.time_in_force.value)
-        if request.reduce_only:
+        if request.reduce_only and market.market_type != MarketType.SPOT:
             params["reduceOnly"] = True
         if request.client_order_id:
             if (
