@@ -521,9 +521,10 @@ async def run_closed_loop_demo_training_and_benchmark(
     baseline_metrics = dict(existing_runtime.report) if existing_runtime is not None else {}
     baseline_sharpe = float(baseline_metrics.get("test_long_short_sharpe", 0.0) or 0.0)
 
+    train_data = {k: v for k, v in data.items() if "@" not in k} or data
     try:
         runtime, train_rep = train_moe_quant_model(
-            data,
+            train_data,
             horizon_bars=4,
             timeframe="1h",
             epochs=epochs,

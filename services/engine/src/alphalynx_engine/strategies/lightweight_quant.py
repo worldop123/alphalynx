@@ -155,6 +155,7 @@ class LightQuantAlphaStrategy(BaseStrategy[LightQuantAlphaParams]):
         self._bar_count_by_symbol: dict[str, int] = {}
         self._cooldown_until_bar: dict[str, int] = {}
         self._entry_ts_ms_by_symbol: dict[str, int] = {}
+        self.last_prediction_by_symbol: dict[str, LightQuantPrediction | MoEQuantPrediction] = {}
 
     def reload_moe_model(self) -> bool:
         """热重载最新晋级的私有 DeepSeek-MoE 模型权重。"""
@@ -163,7 +164,6 @@ class LightQuantAlphaStrategy(BaseStrategy[LightQuantAlphaParams]):
             return False
         self._moe_runtime = fresh
         return True
-        self.last_prediction_by_symbol: dict[str, LightQuantPrediction | MoEQuantPrediction] = {}
 
     async def on_tick(self, event: TickEvent) -> None:
         pos = self.ctx.get_position(event.symbol)
