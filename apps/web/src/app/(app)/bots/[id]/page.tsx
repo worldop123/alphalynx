@@ -83,6 +83,11 @@ export default function BotDetailPage(): ReactElement {
     symbol?: string;
     exchange?: string;
     environment?: string;
+    is_shadow?: boolean;
+    data_source?: string;
+    exchange_ws_status?: string;
+    last_sync_at_ms?: number | null;
+    open_orders?: Array<Record<string, unknown>>;
     status?: string;
     trading_mode?: string;
     allocated_equity_usdt?: string;
@@ -597,7 +602,10 @@ export default function BotDetailPage(): ReactElement {
             <PnLText value={roiPct} suffix="%" />
           </div>
           <div className="text-[11px] text-[var(--lynx-text-muted)]">
-            风险档位：{liveBot?.trading_mode ?? "稳健"}
+            风险档位：{liveBot?.trading_mode ?? "稳健"} ·{" "}
+            {liveBot?.is_shadow
+              ? "🏠 本地影子盘"
+              : `📡 来自 ${(liveBot?.exchange ?? "okx").toUpperCase()} ${liveBot?.environment === "live" ? "实盘" : "模拟盘"}同步 (${liveBot?.exchange_ws_status ?? "connected"})`}
           </div>
         </div>
         <div className="lynx-glass rounded-2xl p-4">

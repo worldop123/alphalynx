@@ -55,7 +55,22 @@ def parse_binance_user_event(raw: dict[str, Any]) -> list[ParsedPrivateMessage]:
     if ev == "listenKeyExpired":
         raise ConnectionError("Binance listenKeyExpired")
 
-    if ev == "outboundAccountPosition":
+    if ev == "balanceUpdate":
+        ccy = str(raw.get("a") or "").upper()
+        delta = Decimal(str(raw.get("d") or "0"))
+        results.append(
+            ParsedPrivateMessage(
+                event_type="balance_delta",
+                exchange_ts=int(raw.get("T") or ts_ms),
+                symbol=None,
+                payload={
+                    "currency": ccy,
+                    "delta": delta,
+                    "reason": "DEPOSIT_OR_TRANSFER",
+                },
+            )
+        )
+    elif ev == "outboundAccountPosition":
         balances = [
             {
                 "currency": str(b.get("a") or ""),
@@ -75,12 +90,14 @@ def parse_binance_user_event(raw: dict[str, Any]) -> list[ParsedPrivateMessage]:
         )
     elif ev == "ACCOUNT_UPDATE":
         acc = raw.get("a") or {}
+        reason_m = str(acc.get("m") or "ORDER").upper()
         balances = [
             {
                 "currency": str(b.get("a") or ""),
                 "free": Decimal(str(b.get("cw") or b.get("wb") or "0")),
                 "used": ZERO,
                 "total": Decimal(str(b.get("wb") or "0")),
+                "balance_change": Decimal(str(b.get("bc") or "0")),
             }
             for b in (acc.get("B") or [])
         ]
@@ -102,7 +119,7 @@ def parse_binance_user_event(raw: dict[str, Any]) -> list[ParsedPrivateMessage]:
                     event_type="balance_update",
                     exchange_ts=ts_ms,
                     symbol=None,
-                    payload={"balances": balances},
+                    payload={"balances": balances, "reason": reason_m},
                 )
             )
         if positions:
@@ -111,7 +128,16 @@ def parse_binance_user_event(raw: dict[str, Any]) -> list[ParsedPrivateMessage]:
                     event_type="position_update",
                     exchange_ts=ts_ms,
                     symbol=None,
-                    payload={"positions": positions},
+                    payload={"positions": positions, "reason": reason_m},
+                )
+            )
+        if reason_m in {"DEPOSIT", "WITHDRAW", "FUNDING_FEE", "ADMIN_SETTLEMENT"}:
+            results.append(
+                ParsedPrivateMessage(
+                    event_type="account_ledger_trigger",
+                    exchange_ts=ts_ms,
+                    symbol=None,
+                    payload={"reason": reason_m, "balances": balances},
                 )
             )
     elif ev == "executionReport":
@@ -145,6 +171,7 @@ def parse_binance_user_event(raw: dict[str, Any]) -> list[ParsedPrivateMessage]:
                     payload={
                         "trade_id": str(raw.get("t") or ""),
                         "order_id": str(raw.get("i") or ""),
+                        "client_order_id": raw.get("c"),
                         "symbol": sym,
                         "side": str(raw.get("S") or "BUY").lower(),
                         "price": Decimal(str(raw.get("L") or raw.get("p") or "0")),
@@ -187,6 +214,7 @@ def parse_binance_user_event(raw: dict[str, Any]) -> list[ParsedPrivateMessage]:
                     payload={
                         "trade_id": str(o.get("t") or ""),
                         "order_id": str(o.get("i") or ""),
+                        "client_order_id": o.get("c"),
                         "symbol": sym,
                         "side": str(o.get("S") or "BUY").lower(),
                         "price": Decimal(str(o.get("L") or o.get("ap") or "0")),
@@ -210,7 +238,7 @@ class BinancePrivateStreamClient:
         env: AccountEnvironment,
         api_key: str,
         scope: str = "spot",
-        keepalive_interval_seconds: float = 1800.0,
+        keepalive_interval_seconds: float = 1500.0,
         http_client: httpx.AsyncClient | None = None,
         ws_connect: WsConnectFn | None = None,
     ) -> None:
@@ -294,15 +322,39 @@ class BinancePrivateStreamClient:
                 await self.keepalive_listen_key()
 
         local_stop = asyncio.Event()
-        keepalive_task = asyncio.create_task(_keepalive_loop(local_stop))
+        keepalive_err: BaseException | None = None
+
+        async def _keepalive_runner(stop_ev: asyncio.Event) -> None:
+            nonlocal keepalive_err
+            try:
+                await _keepalive_loop(stop_ev)
+            except asyncio.CancelledError:
+                raise
+            except BaseException as exc:  # noqa: BLE001
+                keepalive_err = exc
+                logger.warning(
+                    "binance_listen_key_keepalive_failed",
+                    scope=self.scope,
+                    error=str(exc),
+                )
+                stop_ev.set()
+
+        keepalive_task = asyncio.create_task(_keepalive_runner(local_stop))
         try:
             async with self._ws_connect(ws_url) as ws:
-                while not stop_event.is_set():
-                    raw_text = await asyncio.wait_for(ws.recv(), timeout=45.0)
+                while not stop_event.is_set() and not local_stop.is_set():
+                    try:
+                        raw_text = await asyncio.wait_for(ws.recv(), timeout=15.0)
+                    except TimeoutError:
+                        if keepalive_err is not None:
+                            raise keepalive_err
+                        continue
                     data = json.loads(raw_text)
                     if isinstance(data, dict):
                         for msg in parse_binance_user_event(data):
                             yield msg
+                if keepalive_err is not None:
+                    raise keepalive_err
         finally:
             local_stop.set()
             keepalive_task.cancel()

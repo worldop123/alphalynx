@@ -12,6 +12,7 @@ from alphalynx_shared.enums import AccountEnvironment, MarketType
 
 from alphalynx_engine.exchanges.types import (
     AccountConfigInfo,
+    AccountLedgerItem,
     ApiPermissionsResult,
     BalanceItem,
     FundingHistoryItem,
@@ -28,6 +29,7 @@ from alphalynx_engine.exchanges.types import (
     PositionMode,
     TickerInfo,
     TradeFill,
+    WalletBalanceItem,
 )
 
 
@@ -58,6 +60,35 @@ class ExchangeAdapter(ABC):
     @abstractmethod
     async def fetch_balance(self, account_type: str | None = None) -> dict[str, BalanceItem]:
         """获取账户各币种余额（free / used / total / equity）。"""
+
+    async def fetch_all_wallet_balances(self) -> list[WalletBalanceItem]:
+        """扫描全钱包余额（交易/资金/合约/现货/理财等），解决资金账户充提盲区。"""
+        balances = await self.fetch_balance()
+        return [
+            WalletBalanceItem(
+                wallet_type="trading",
+                currency=ccy,
+                free=item.free,
+                used=item.used,
+                total=item.total,
+                usd_value=item.equity,
+            )
+            for ccy, item in balances.items()
+        ]
+
+    async def fetch_all_open_orders(self, symbol: str | None = None) -> list[OrderInfo]:
+        """拉取全部活跃挂单（含限价单与止盈止损/策略条件单）。"""
+        return await self.fetch_open_orders(symbol)
+
+    async def fetch_account_bills(
+        self,
+        *,
+        since: datetime | None = None,
+        limit: int = 100,
+    ) -> list[AccountLedgerItem]:
+        """拉取交易所账户流水（资金费/清算/ADL/交割/返佣/充提划转）。"""
+        _ = (since, limit)
+        return []
 
     @abstractmethod
     async def fetch_positions(self, symbols: list[str] | None = None) -> list[PositionItem]:

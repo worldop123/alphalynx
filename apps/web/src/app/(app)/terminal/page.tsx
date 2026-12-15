@@ -61,6 +61,25 @@ interface TerminalOrderItem {
   maxLossUsdt: string;
   status: string;
   riskReason: string;
+  isManual?: boolean;
+  sourceLabel?: string;
+  dataSource?: string;
+}
+
+interface TerminalPositionItem {
+  id: string;
+  symbol: string;
+  exchange: string;
+  env: string;
+  side: string;
+  size: string;
+  entryPrice: string;
+  markPrice: string;
+  unrealizedPnl: string;
+  leverage: string;
+  isManual: boolean;
+  source: string;
+  dataSource: string;
 }
 
 interface LiveTerminalQuote {
@@ -72,7 +91,8 @@ interface LiveTerminalQuote {
 
 export default function LynxTerminalPage(): ReactElement {
   const { toast } = useLynxToast();
-  const { apiClient } = useConsoleRealtime();
+  const { apiClient, syncExchangeAccount } = useConsoleRealtime();
+  const userId = useAppStore((s) => s.userId);
   const accessToken = useAppStore((s) => s.accessToken);
   const environment = useAppStore((s) => s.environment);
   const setPageContext = useAppStore((s) => s.setPageContext);
@@ -103,6 +123,8 @@ export default function LynxTerminalPage(): ReactElement {
   const [trailingStopPct, setTrailingStopPct] = useState("1.5");
   const [cancelAllOpen, setCancelAllOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [syncingNow, setSyncingNow] = useState(false);
+  const [positions, setPositions] = useState<TerminalPositionItem[]>([]);
   const syncedSymbolRef = useRef<string>("");
 
   const [liveQuotes, setLiveQuotes] = useState<LiveTerminalQuote[]>([]);
@@ -192,6 +214,79 @@ export default function LynxTerminalPage(): ReactElement {
     };
   }, [apiClient, selectedSymbol]);
 
+  const applyWorkspaceSnapshot = useCallback((wsData: Record<string, unknown>) => {
+    const rawOpen = Array.isArray(wsData.open_orders)
+      ? (wsData.open_orders as Array<Record<string, unknown>>)
+      : [];
+    const rawHist = Array.isArray(wsData.order_history)
+      ? (wsData.order_history as Array<Record<string, unknown>>)
+      : [];
+    const seen = new Set<string>();
+    const combined: TerminalOrderItem[] = [];
+    for (const o of [...rawOpen, ...rawHist]) {
+      const idVal = asStr(o.id ?? o.order_id);
+      if (!idVal || seen.has(idVal)) continue;
+      seen.add(idVal);
+      combined.push({
+        id: idVal,
+        symbol: asStr(o.symbol),
+        exchange: asStr(o.exchange, "okx"),
+        env: asStr(o.env, "demo"),
+        side: asStr(o.side, "buy") === "sell" ? "sell" : "buy",
+        orderType: asStr(o.order_type, "limit"),
+        quantity: asStr(o.quantity ?? o.amount, "0"),
+        price: asStr(o.price ?? o.average_price ?? o.stop_price, "0"),
+        tp1Price: o.tp1_price ? asStr(o.tp1_price) : null,
+        slPrice: o.sl_price ?? o.stop_price ? asStr(o.sl_price ?? o.stop_price) : null,
+        liqPrice: null,
+        marginUsdt: asStr(o.margin_usdt ?? o.estimated_margin_usdt, "0"),
+        maxLossUsdt: asStr(o.max_loss_usdt, "0"),
+        status: asStr(o.status, "open"),
+        riskReason: asStr(o.risk_reason, "交易所真实同步"),
+        isManual: Boolean(o.is_manual ?? false),
+        sourceLabel: asStr(
+          o.source_label,
+          o.is_manual ? "👤 外部手动" : "⚡ 交易终端"
+        ),
+        dataSource: asStr(o.data_source, `${asStr(o.exchange, "okx")}_${asStr(o.env, "demo")}`),
+      });
+    }
+    setOrders(combined);
+
+    const rawPos = Array.isArray(wsData.positions)
+      ? (wsData.positions as Array<Record<string, unknown>>)
+      : [];
+    setPositions(
+      rawPos.map((p, idx) => ({
+        id: asStr(p.id, `pos-${String(idx)}`),
+        symbol: asStr(p.symbol),
+        exchange: asStr(p.exchange, "okx"),
+        env: asStr(p.env, "demo"),
+        side: asStr(p.side, "long").toUpperCase(),
+        size: asStr(p.size ?? p.contracts, "0"),
+        entryPrice: asStr(p.entry_price, "0"),
+        markPrice: asStr(p.mark_price, "0"),
+        unrealizedPnl: asStr(p.unrealized_pnl ?? p.unrealized_pnl_usdt, "0"),
+        leverage: asStr(p.leverage, "1"),
+        isManual: Boolean(p.is_manual ?? false),
+        source: asStr(p.source, p.is_manual ? "👤 外部手动" : "🤖 机器人"),
+        dataSource: asStr(p.data_source, "exchange"),
+      }))
+    );
+  }, []);
+
+  const userStream = useConsoleChannel<Record<string, unknown>>(
+    accessToken && userId && userId !== "demo-user-001" ? `user:${userId}` : null
+  );
+
+  useEffect(() => {
+    const d = userStream.data;
+    if (!d || !accessToken) return;
+    if (Array.isArray(d.open_orders) || Array.isArray(d.positions)) {
+      applyWorkspaceSnapshot(d);
+    }
+  }, [accessToken, applyWorkspaceSnapshot, userStream.data]);
+
   useEffect(() => {
     if (!accessToken) {
       return;
@@ -199,8 +294,8 @@ export default function LynxTerminalPage(): ReactElement {
     let cancelled = false;
     void Promise.allSettled([
       apiClient.listExchangeAccounts(),
-      apiClient.listTerminalOrders(),
-    ]).then(([accRes, ordRes]) => {
+      apiClient.getTerminalWorkspace(),
+    ]).then(([accRes, wsRes]) => {
       if (cancelled) {
         return;
       }
@@ -219,32 +314,14 @@ export default function LynxTerminalPage(): ReactElement {
           );
         }
       }
-      if (ordRes.status === "fulfilled") {
-        setOrders(
-          ordRes.value.data.map((o) => ({
-            id: asStr(o.id),
-            symbol: asStr(o.symbol),
-            exchange: asStr(o.exchange, "okx"),
-            env: asStr(o.env, "demo"),
-            side: asStr(o.side, "buy") === "sell" ? "sell" : "buy",
-            orderType: asStr(o.order_type, "limit"),
-            quantity: asStr(o.quantity, "0"),
-            price: asStr(o.price, "0"),
-            tp1Price: o.tp1_price ? asStr(o.tp1_price) : null,
-            slPrice: o.sl_price ? asStr(o.sl_price) : null,
-            liqPrice: null,
-            marginUsdt: asStr(o.margin_usdt, "0"),
-            maxLossUsdt: asStr(o.max_loss_usdt, "0"),
-            status: asStr(o.status, "open"),
-            riskReason: asStr(o.risk_reason, "LynxShield"),
-          }))
-        );
+      if (wsRes.status === "fulfilled" && wsRes.value.data) {
+        applyWorkspaceSnapshot(wsRes.value.data as Record<string, unknown>);
       }
     });
     return () => {
       cancelled = true;
     };
-  }, [accessToken, apiClient]);
+  }, [accessToken, apiClient, applyWorkspaceSnapshot]);
 
   const previewMetrics = useMemo(() => {
     const entry = orderType === "market" ? refPrice : Number(priceInput || refPrice);
@@ -970,27 +1047,78 @@ export default function LynxTerminalPage(): ReactElement {
       <Card>
         <CardContent className="pt-4">
           <Tabs defaultValue="open_orders">
-            <TabsList>
-              <TabsTrigger value="positions">当前持仓</TabsTrigger>
-              <TabsTrigger value="open_orders">
-                当前挂单 ({orders.filter((o) => o.status === "open").length})
-              </TabsTrigger>
-              <TabsTrigger value="history">历史订单 ({orders.length})</TabsTrigger>
-              <TabsTrigger value="fills">成交记录</TabsTrigger>
-            </TabsList>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <TabsList>
+                <TabsTrigger value="positions">当前持仓 ({positions.length})</TabsTrigger>
+                <TabsTrigger value="open_orders">
+                  当前挂单 ({orders.filter((o) => o.status === "open").length})
+                </TabsTrigger>
+                <TabsTrigger value="history">历史订单 ({orders.length})</TabsTrigger>
+                <TabsTrigger value="fills">成交记录</TabsTrigger>
+              </TabsList>
+              {accounts[0]?.id ? (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={syncingNow}
+                  onClick={() => {
+                    const firstAccountId = accounts[0]?.id;
+                    if (!firstAccountId) return;
+                    setSyncingNow(true);
+                    void syncExchangeAccount(firstAccountId)
+                      .then(() => apiClient.getTerminalWorkspace())
+                      .then((ws) => {
+                        if (ws.data) applyWorkspaceSnapshot(ws.data as Record<string, unknown>);
+                        toast({ title: "已从交易所同步最新持仓与挂单", variant: "success" });
+                      })
+                      .finally(() => setSyncingNow(false));
+                  }}
+                >
+                  {syncingNow ? "同步中..." : "立即同步"}
+                </Button>
+              ) : null}
+            </div>
 
             <TabsContent value="positions">
-              <EmptyState
-                title="当前交易终端暂无手动持仓"
-                description="通过上方智能下单面板开仓，或绑定交易所 App 账户后，实时仓位与爆仓保护距离将自动同步到这里。"
-              />
+              {positions.length === 0 ? (
+                <EmptyState
+                  title="当前账户暂无交易所持仓"
+                  description="机器人下单或您在交易所 App 手动开仓后，真实持仓与来源标记将秒级同步到这里。"
+                />
+              ) : (
+                <div className="space-y-2 py-2 text-xs">
+                  {positions.map((p) => (
+                    <div
+                      key={p.id}
+                      className="flex flex-col justify-between gap-2 rounded-lg border border-[var(--lynx-glass-border)] px-3 py-2 font-mono sm:flex-row sm:items-center"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Badge variant={p.side === "LONG" || p.side === "BUY" ? "profit" : "loss"}>
+                          {p.side} · {p.leverage}x
+                        </Badge>
+                        <span>{p.symbol}</span>
+                        <Badge variant="default">{p.exchange.toUpperCase()}</Badge>
+                        <Badge variant={p.isManual ? "warning" : "purple"}>{p.source}</Badge>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-3">
+                        <span>数量 {p.size}</span>
+                        <span>均价 {p.entryPrice}</span>
+                        <span>标记 {p.markPrice}</span>
+                        <span className={Number(p.unrealizedPnl) >= 0 ? "text-[#16C784]" : "text-[#EA3943]"}>
+                          浮盈 {p.unrealizedPnl} U
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </TabsContent>
 
             <TabsContent value="open_orders">
               {orders.filter((o) => o.status === "open").length === 0 ? (
                 <EmptyState
                   title="当前没有挂起的未成交委托"
-                  description="使用右侧下单面板设置买入价与止盈止损后，活跃限价单会实时显示在此。"
+                  description="使用右侧下单面板或在交易所 App 手动挂入限价/条件单，均会实时同步显示在此。"
                 />
               ) : (
                 <div className="space-y-2 py-2 text-xs">
@@ -1003,10 +1131,13 @@ export default function LynxTerminalPage(): ReactElement {
                       >
                         <div className="flex flex-wrap items-center gap-2">
                           <Badge variant={o.side === "buy" ? "profit" : "loss"}>
-                            {o.side === "buy" ? "做多" : "做空"}
+                            {o.side === "buy" ? "买入 / 做多" : "卖出 / 做空"}
                           </Badge>
                           <span>{o.symbol}</span>
-                          <Badge variant="default">{o.exchange}</Badge>
+                          <Badge variant="default">{o.exchange.toUpperCase()}</Badge>
+                          <Badge variant={o.isManual ? "warning" : "cyan"}>
+                            {o.sourceLabel ?? (o.isManual ? "👤 外部手动" : "🤖 机器人")}
+                          </Badge>
                         </div>
                         <div className="flex flex-wrap items-center gap-3 text-[var(--lynx-text)]">
                           <span>量 {o.quantity}</span>

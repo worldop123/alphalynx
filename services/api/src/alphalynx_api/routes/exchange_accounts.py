@@ -7,6 +7,7 @@
 """
 
 import importlib
+import json
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -158,6 +159,9 @@ class ExchangeAccountView(BaseModel):
     status: str
     last_checked_at: datetime | None
     created_at: datetime
+    cached_equity_usdt: str | None = None
+    sync_health: dict[str, Any] | None = None
+    all_wallets: list[dict[str, Any]] | None = None
 
 
 class CreateExchangeAccountResponse(BaseModel):
@@ -169,7 +173,10 @@ class CreateExchangeAccountResponse(BaseModel):
     ip_whitelist_guide: str
 
 
-def _to_account_view(record: ExchangeAccount) -> ExchangeAccountView:
+def _to_account_view(
+    record: ExchangeAccount, *, health_override: dict[str, Any] | None = None
+) -> ExchangeAccountView:
+    perm = dict(record.permissions or {})
     return ExchangeAccountView(
         id=record.id,
         user_id=record.user_id,
@@ -178,10 +185,17 @@ def _to_account_view(record: ExchangeAccount) -> ExchangeAccountView:
         is_simulated=(record.env != AccountEnvironment.LIVE.value),
         label=record.label,
         masked_api_key=record.masked_api_key,
-        permissions=dict(record.permissions),
+        permissions=perm,
         status=record.status,
         last_checked_at=record.last_checked_at,
         created_at=record.created_at,
+        cached_equity_usdt=(
+            str(perm["cached_equity_usdt"]) if perm.get("cached_equity_usdt") is not None else None
+        ),
+        sync_health=health_override or (
+            perm.get("sync_health") if isinstance(perm.get("sync_health"), dict) else None
+        ),
+        all_wallets=perm.get("all_wallets") if isinstance(perm.get("all_wallets"), list) else None,
     )
 
 
@@ -335,12 +349,27 @@ async def create_exchange_account(
     )
 
 
+async def _read_redis_json(kv: Any, key: str) -> dict[str, Any] | None:
+    if kv is None or not hasattr(kv, "get"):
+        return None
+    try:
+        raw = await kv.get(key)
+        if raw is None:
+            return None
+        text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+        loaded = json.loads(text)
+        return loaded if isinstance(loaded, dict) else None
+    except Exception:
+        return None
+
+
 @router.get("", response_model=ApiResponse[list[ExchangeAccountView]])
 async def list_exchange_accounts(
+    request: Request,
     ctx: TenantUserContext = Depends(get_current_user),  # noqa: B008
     session: AsyncSession = Depends(get_rls_session),  # noqa: B008
 ) -> ApiResponse[list[ExchangeAccountView]]:
-    """查询当前用户已绑定的交易所账户列表（仅返回脱敏前 4 后 4 位 Key）。"""
+    """查询当前用户已绑定的交易所账户列表（含真实同步健康状态与脱敏 Key）。"""
     rows = (
         await session.scalars(
             select(ExchangeAccount)
@@ -351,7 +380,75 @@ async def list_exchange_accounts(
             .order_by(ExchangeAccount.created_at.desc())
         )
     ).all()
-    return success_response([_to_account_view(row) for row in rows])
+    kv = getattr(request.app.state, "kv_store", None) or getattr(request.app.state, "redis", None)
+    views: list[ExchangeAccountView] = []
+    for row in rows:
+        health_doc = await _read_redis_json(kv, f"account:snapshot:{row.id}:health")
+        health_data = health_doc.get("data") if isinstance(health_doc, dict) else None
+        views.append(
+            _to_account_view(
+                row,
+                health_override=health_data if isinstance(health_data, dict) else None,
+            )
+        )
+    return success_response(views)
+
+
+@router.post("/{account_id}/sync", response_model=ApiResponse[dict[str, Any]])
+async def trigger_exchange_account_sync(
+    account_id: uuid.UUID,
+    request: Request,
+    ctx: TenantUserContext = Depends(get_current_user),  # noqa: B008
+    session: AsyncSession = Depends(get_rls_session),  # noqa: B008
+) -> ApiResponse[dict[str, Any]]:
+    """立即同步按钮：向 streams 服务投递即时对账命令，并返回最新交易所账户真相快照。"""
+    acc = await session.scalar(
+        select(ExchangeAccount).where(
+            ExchangeAccount.id == account_id,
+            ExchangeAccount.tenant_id == ctx.tenant_id,
+            ExchangeAccount.user_id == ctx.user_id,
+        )
+    )
+    if acc is None:
+        raise NotFoundError("交易所账户不存在")
+
+    kv = (
+        getattr(request.app.state, "bot_command_redis", None)
+        or getattr(request.app.state, "kv_store", None)
+        or getattr(request.app.state, "redis", None)
+    )
+    command_dispatched = False
+    if kv is not None and hasattr(kv, "xadd"):
+        cmd = json.dumps(
+            {
+                "action": "sync_account",
+                "account_id": str(acc.id),
+                "user_id": str(ctx.user_id),
+                "requested_at_ms": int(utc_now().timestamp() * 1000),
+            },
+            separators=(",", ":"),
+        )
+        try:
+            await kv.xadd("alphalynx:streams:commands", {"command": cmd}, maxlen=10000, approximate=True)
+            command_dispatched = True
+        except TypeError:
+            await kv.xadd("alphalynx:streams:commands", {"command": cmd})
+            command_dispatched = True
+
+    snap: dict[str, Any] = {}
+    for sec in ("balances", "all_wallets", "positions", "open_orders", "bills", "health", "pnl"):
+        doc = await _read_redis_json(kv, f"account:snapshot:{acc.id}:{sec}")
+        snap[sec] = doc.get("data") if isinstance(doc, dict) else None
+    return success_response(
+        {
+            "account_id": str(acc.id),
+            "exchange": acc.exchange,
+            "env": acc.env,
+            "command_dispatched": command_dispatched,
+            "snapshot": snap,
+        },
+        message="已触发交易所全钱包/持仓/挂单实时对账同步",
+    )
 
 
 @router.delete("/{account_id}", response_model=ApiResponse[dict[str, str]])
@@ -416,9 +513,9 @@ async def diagnose_cross_account_funding(
     active_avail = max(0.0, 10000.0 - locked_bots_usdt) if is_shadow else 0.0
 
     for acc in accounts:
-        # 从权限/元数据中读取已同步净值，未同步则视为待划分账户
+        # 仅读取真实对账同步到的净值；绝不使用假 500U 默认值
         perm = dict(acc.permissions or {})
-        bal = float(perm.get("cached_equity_usdt") or (500.0 if acc.env != "live" else 0.0))
+        bal = float(perm.get("cached_equity_usdt") or 0.0)
         if account_id and str(acc.id) == account_id:
             active_avail = max(0.0, bal - locked_orders_usdt)
         elif bal > 0:

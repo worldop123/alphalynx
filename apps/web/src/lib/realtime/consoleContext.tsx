@@ -13,14 +13,27 @@ import {
 import type { WsConnectionState } from "@alphalynx/ui";
 import {
   createContext,
+  useCallback,
   useContext,
   useEffect,
   useMemo,
   useRef,
+  useState,
   type ReactElement,
   type ReactNode,
 } from "react";
 import { useAppStore } from "../../store/useAppStore";
+
+export interface ExchangeSyncHealthItem {
+  account_id: string;
+  exchange: string;
+  env: string;
+  label?: string | undefined;
+  ws_status: string;
+  last_msg_ts_ms?: number | undefined;
+  last_reconcile_ts_ms?: number | undefined;
+  last_error?: string | null | undefined;
+}
 
 interface ConsoleRealtimeContextValue {
   client: AlphaLynxRealtimeClient | null;
@@ -28,17 +41,23 @@ interface ConsoleRealtimeContextValue {
   status: RealtimeConnectionStatus;
   latencyMs: number | null;
   wsBadgeState: WsConnectionState;
+  wsStatusDetail: string | null;
+  exchangeHealthList: ExchangeSyncHealthItem[];
+  syncExchangeAccount: (accountId: string) => Promise<Record<string, unknown> | null>;
 }
 
 const ConsoleRealtimeContext = createContext<ConsoleRealtimeContextValue | null>(null);
 
 export function ConsoleRealtimeProvider({ children }: { children: ReactNode }): ReactElement {
   const accessToken = useAppStore((s) => s.accessToken);
+  const userId = useAppStore((s) => s.userId);
   const setSession = useAppStore((s) => s.setSession);
   const setTimezone = useAppStore((s) => s.setTimezone);
   const setLocale = useAppStore((s) => s.setLocale);
   const status = useRealtimeConnectionStore((s) => s.status);
   const latencyMs = useRealtimeConnectionStore((s) => s.latencyMs);
+  const [healthMap, setHealthMap] = useState<Record<string, ExchangeSyncHealthItem>>({});
+  const [nowTickMs, setNowTickMs] = useState<number>(() => Date.now());
 
   const refreshInFlightRef = useRef<Promise<string | null> | null>(null);
 
@@ -145,26 +164,188 @@ export function ConsoleRealtimeProvider({ children }: { children: ReactNode }): 
   }, [hasToken, apiClient]);
 
   useEffect(() => {
+    if (!accessToken) {
+      setHealthMap({});
+      return undefined;
+    }
+    let cancelled = false;
+    void apiClient
+      .listExchangeAccounts()
+      .then((res) => {
+        if (cancelled || !Array.isArray(res.data)) {
+          return;
+        }
+        const next: Record<string, ExchangeSyncHealthItem> = {};
+        for (const row of res.data) {
+          const aid = String(row.id ?? "");
+          if (!aid) continue;
+          const sh = (row.sync_health ?? {}) as Record<string, unknown>;
+          const envVal = String(row.env ?? "demo");
+          if (envVal === "shadow") continue;
+          next[aid] = {
+            account_id: aid,
+            exchange: String(row.exchange ?? "okx"),
+            env: envVal,
+            ...(row.label ? { label: String(row.label) } : {}),
+            ws_status: String(sh.ws_status ?? row.status ?? "active"),
+            last_msg_ts_ms: Number(sh.last_msg_ts_ms ?? 0),
+            last_reconcile_ts_ms: Number(sh.last_reconcile_ts_ms ?? 0),
+            last_error: sh.last_error ? String(sh.last_error) : null,
+          };
+        }
+        setHealthMap(next);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [accessToken, apiClient]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowTickMs(Date.now()), 5000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
     if (!client) {
       return undefined;
     }
-    const unsub = client.subscribeChannel("radar:opportunities", () => undefined);
+    const unsubRadar = client.subscribeChannel("radar:opportunities", () => undefined);
+    const userCh = userId && userId !== "demo-user-001" ? `user:${userId}` : null;
+    const unsubUser = userCh
+      ? client.subscribeChannel(userCh, (msg: unknown) => {
+          const doc = (msg ?? {}) as Record<string, unknown>;
+          const evType = String(doc.type ?? doc.event_type ?? "");
+          const payload = (doc.payload ?? doc) as Record<string, unknown>;
+          if (evType === "private_stream_status" || evType === "api_key_invalid") {
+            const aid = String(payload.account_id ?? doc.account_id ?? "");
+            if (!aid) return;
+            setHealthMap((prev) => ({
+              ...prev,
+              [aid]: {
+                account_id: aid,
+                exchange: String(payload.exchange ?? prev[aid]?.exchange ?? "okx"),
+                env: String(payload.env ?? prev[aid]?.env ?? "demo"),
+                ...(payload.label
+                  ? { label: String(payload.label) }
+                  : prev[aid]?.label
+                    ? { label: prev[aid].label }
+                    : {}),
+                ws_status: evType === "api_key_invalid" ? "invalid" : String(payload.ws_status ?? "connected"),
+                last_msg_ts_ms: Number(payload.last_msg_ts_ms ?? Date.now()),
+                last_reconcile_ts_ms: Number(payload.last_reconcile_ts_ms ?? prev[aid]?.last_reconcile_ts_ms ?? 0),
+                last_error: payload.last_error ? String(payload.last_error) : payload.reason ? String(payload.reason) : null,
+              },
+            }));
+          } else if (
+            evType === "balance_update" ||
+            evType === "position_update" ||
+            evType === "order_update" ||
+            evType === "manual_order_sync"
+          ) {
+            const aid = String(payload.account_id ?? doc.account_id ?? "");
+            if (aid) {
+              setHealthMap((prev) =>
+                prev[aid]
+                  ? { ...prev, [aid]: { ...prev[aid], ws_status: "connected", last_msg_ts_ms: Date.now() } }
+                  : prev
+              );
+            }
+          }
+        })
+      : () => undefined;
     return () => {
-      unsub();
+      unsubRadar();
+      unsubUser();
       client.disconnect();
     };
-  }, [client]);
+  }, [client, userId]);
 
-  const wsBadgeState: WsConnectionState =
-    status === "connected"
-      ? "connected"
-      : status === "connecting"
-        ? "reconnecting"
-        : "disconnected";
+  const syncExchangeAccount = useCallback(
+    async (accountId: string): Promise<Record<string, unknown> | null> => {
+      const res = await apiClient.syncExchangeAccount(accountId);
+      const data = (res.data ?? {}) as Record<string, unknown>;
+      const snap = (data.snapshot ?? {}) as Record<string, unknown>;
+      const h = (snap.health ?? null) as Record<string, unknown> | null;
+      if (h) {
+        setHealthMap((prev) => ({
+          ...prev,
+          [accountId]: {
+            account_id: accountId,
+            exchange: String(h.exchange ?? prev[accountId]?.exchange ?? "okx"),
+            env: String(h.env ?? prev[accountId]?.env ?? "demo"),
+            ws_status: String(h.ws_status ?? "connected"),
+            last_msg_ts_ms: Number(h.last_msg_ts_ms ?? Date.now()),
+            last_reconcile_ts_ms: Number(h.last_reconcile_ts_ms ?? Date.now()),
+            last_error: h.last_error ? String(h.last_error) : null,
+          },
+        }));
+      }
+      return snap;
+    },
+    [apiClient]
+  );
+
+  const exchangeHealthList = useMemo(() => Object.values(healthMap), [healthMap]);
+
+  const { wsBadgeState, wsStatusDetail } = useMemo<{
+    wsBadgeState: WsConnectionState;
+    wsStatusDetail: string | null;
+  }>(() => {
+    if (status === "disconnected") {
+      return { wsBadgeState: "disconnected", wsStatusDetail: null };
+    }
+    if (status !== "connected") {
+      return { wsBadgeState: "reconnecting", wsStatusDetail: null };
+    }
+    // 绝不隐瞒私有流异常：若任一真实实盘/模拟盘私有 WS 断开或密钥失效，顶栏必须立刻变红/黄告警
+    for (const h of exchangeHealthList) {
+      const st = (h.ws_status || "").toLowerCase();
+      if (st === "invalid" || st === "disconnected" || st === "reconnecting") {
+        const exName = h.exchange.toUpperCase();
+        const envName = h.env === "live" ? "实盘" : "模拟盘";
+        const lastTs = Math.max(h.last_msg_ts_ms || 0, h.last_reconcile_ts_ms || 0);
+        const ageSec = lastTs > 0 ? Math.max(1, Math.round((nowTickMs - lastTs) / 1000)) : null;
+        const staleHint = ageSec !== null ? ` · 数据停留在 ${ageSec} 秒前` : "";
+        if (st === "reconnecting") {
+          return {
+            wsBadgeState: "reconnecting",
+            wsStatusDetail: `${exName} ${envName}连接中断，正在重连${staleHint}`,
+          };
+        }
+        return {
+          wsBadgeState: "disconnected",
+          wsStatusDetail:
+            st === "invalid"
+              ? `${exName} ${envName} API Key 失效，请重新绑定`
+              : `${exName} ${envName}连接中断${staleHint}`,
+        };
+      }
+    }
+    return { wsBadgeState: "connected", wsStatusDetail: null };
+  }, [exchangeHealthList, nowTickMs, status]);
 
   const contextValue = useMemo<ConsoleRealtimeContextValue>(
-    () => ({ client, apiClient, status, latencyMs, wsBadgeState }),
-    [apiClient, client, latencyMs, status, wsBadgeState]
+    () => ({
+      client,
+      apiClient,
+      status,
+      latencyMs,
+      wsBadgeState,
+      wsStatusDetail,
+      exchangeHealthList,
+      syncExchangeAccount,
+    }),
+    [
+      apiClient,
+      client,
+      exchangeHealthList,
+      latencyMs,
+      status,
+      syncExchangeAccount,
+      wsBadgeState,
+      wsStatusDetail,
+    ]
   );
 
   return (
@@ -180,6 +361,9 @@ const FALLBACK_CONSOLE_REALTIME: ConsoleRealtimeContextValue = {
   status: "disconnected",
   latencyMs: null,
   wsBadgeState: "disconnected",
+  wsStatusDetail: null,
+  exchangeHealthList: [],
+  syncExchangeAccount: async () => null,
 };
 
 export function useConsoleRealtime(): ConsoleRealtimeContextValue {

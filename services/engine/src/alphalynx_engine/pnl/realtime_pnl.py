@@ -103,7 +103,14 @@ class _AccountState:
     wallet_balance_usdt: Decimal = ZERO
     daily_start_equity_usdt: Decimal | None = None
     day_key_utc: str = ""
+    realized_pnl_today_usdt: Decimal = ZERO
+    total_fees_today_usdt: Decimal = ZERO
+    total_funding_today_usdt: Decimal = ZERO
+    last_sync_at_ms: int = 0
+    data_source: str = "exchange"
     positions: dict[str, TrackedPosition] = field(default_factory=dict)
+    seen_trade_ids: set[str] = field(default_factory=set)
+    seen_bill_ids: set[str] = field(default_factory=set)
 
 
 class RealtimePnlService:
@@ -256,17 +263,23 @@ class RealtimePnlService:
 
         if not event.account_id or not event.user_id:
             return
-        if event.type in {"balance_snapshot", "balance_update", "balance_reconciled"}:
+        if event.type in {
+            "balance_snapshot",
+            "balance_update",
+            "balance_reconciled",
+            "wallet_transfer_detected",
+        }:
             bals = event.payload.get("balances")
             usdt_total = ZERO
             if isinstance(bals, dict):
-                usdt_entry = bals.get("USDT") or bals.get("USD") or {}
-                usdt_total = _d(usdt_entry.get("total"))
+                for stable_k in ("USDT", "USDC", "USD", "FDUSD"):
+                    entry = bals.get(stable_k)
+                    if isinstance(entry, dict):
+                        usdt_total += _d(entry.get("total"))
             elif isinstance(bals, list):
                 for item in bals:
-                    if str(item.get("currency") or "").upper() in {"USDT", "USD"}:
-                        usdt_total = _d(item.get("total"))
-                        break
+                    if str(item.get("currency") or "").upper() in {"USDT", "USDC", "USD", "FDUSD"}:
+                        usdt_total += _d(item.get("total"))
             self.register_account_balance(
                 account_id=event.account_id,
                 tenant_id=tenant_id or event.user_id,
@@ -275,6 +288,10 @@ class RealtimePnlService:
                 env=event.env,
                 wallet_balance_usdt=usdt_total,
             )
+            st = self._accounts.get(event.account_id)
+            if st is not None:
+                st.last_sync_at_ms = event.recv_ts
+                st.data_source = str(event.payload.get("data_source") or f"{event.exchange}_{event.env}")
         elif event.type in {"position_snapshot", "position_update", "position_reconciled"}:
             pos_rows = event.payload.get("positions") or []
             if isinstance(pos_rows, list):
@@ -286,6 +303,42 @@ class RealtimePnlService:
                     env=event.env,
                     positions=pos_rows,
                 )
+                st = self._accounts.get(event.account_id)
+                if st is not None:
+                    st.last_sync_at_ms = event.recv_ts
+                    st.data_source = str(
+                        event.payload.get("data_source") or f"{event.exchange}_{event.env}"
+                    )
+        elif event.type == "trade_fill":
+            st = self._accounts.get(event.account_id)
+            if st is not None:
+                tid = str(event.payload.get("trade_id") or "")
+                if not tid or tid not in st.seen_trade_ids:
+                    if tid:
+                        st.seen_trade_ids.add(tid)
+                    st.realized_pnl_today_usdt += _d(event.payload.get("realized_pnl"))
+                    st.total_fees_today_usdt += abs(_d(event.payload.get("fee")))
+                    st.last_sync_at_ms = event.recv_ts
+                    self._dirty_accounts.add(event.account_id)
+        elif event.type == "account_bills_synced":
+            st = self._accounts.get(event.account_id)
+            if st is not None:
+                for bill in event.payload.get("bills") or []:
+                    if not isinstance(bill, dict):
+                        continue
+                    bid = str(bill.get("bill_id") or "")
+                    if bid and bid in st.seen_bill_ids:
+                        continue
+                    if bid:
+                        st.seen_bill_ids.add(bid)
+                    btype = str(bill.get("bill_type") or "")
+                    amt = _d(bill.get("amount"))
+                    if btype == "funding_fee":
+                        st.total_funding_today_usdt -= amt
+                    elif btype in {"liquidation", "adl", "settlement", "realized_pnl"}:
+                        st.realized_pnl_today_usdt += amt
+                st.last_sync_at_ms = event.recv_ts
+                self._dirty_accounts.add(event.account_id)
 
     @staticmethod
     def evaluate_position(pos: TrackedPosition) -> PositionPnlView:

@@ -273,6 +273,11 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                                         )
                                     )
 
+                        # 每 30 轮 (~60s) 对所有实盘/官方模拟盘运行中机器人执行 SSOT 交易所对账（防假持仓/冲突拦截）
+                        if loop_tick % 30 == 0 and manager._runtimes:
+                            with contextlib.suppress(Exception):
+                                await manager.reconcile_all_active_bots()
+
                         # 每 6 小时后台非阻塞运行一轮全策略模拟盘基准 + 防亏损 MoE 训练（仅首次或周期到期触发）
                         now_mono = time.monotonic()
                         if (
@@ -296,6 +301,8 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                 return
 
             if role == "streams":
+                import json
+
                 kms = build_master_key_provider(cfg)
                 decryptor = EngineAccountDecryptor(EnvelopeCipher(kms), service_name="engine")
                 pool = PrivateStreamPoolManager(
@@ -307,26 +314,61 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                     snapshots=snapshots,
                     session_factory=session_factory,
                     reconcile_interval_seconds=float(cfg.private_reconcile_interval_seconds),
+                    wallet_scan_interval_seconds=20.0,
+                    bills_interval_seconds=600.0,
                 )
                 close_callbacks.append(pool.shutdown)
+                stream_cmd_key = "alphalynx:streams:commands"
+                with contextlib.suppress(Exception):
+                    await redis_client.xgroup_create(
+                        name=stream_cmd_key, groupname="streams-workers", id="0-0", mkstream=True
+                    )
+                sync_tick = 0
                 while not stop_event.is_set():
                     try:
-                        async with session_factory() as session:
-                            accounts = (
-                                await session.scalars(
-                                    select(ExchangeAccount).where(
-                                        ExchangeAccount.status == "active"
+                        # 1. 每 5 秒刷新一次活跃账户（新绑定 API Key <= 5s 建立私有流）
+                        if sync_tick % 5 == 0:
+                            async with session_factory() as session:
+                                accounts = (
+                                    await session.scalars(
+                                        select(ExchangeAccount).where(
+                                            ExchangeAccount.status == "active"
+                                        )
                                     )
-                                )
-                            ).all()
-                        await pool.sync_accounts(list(accounts))
+                                ).all()
+                            await pool.sync_accounts(list(accounts))
+
+                        # 2. 消费「立即同步」命令，瞬间拉取全钱包/持仓/挂单/账单
+                        cmd_rows = await redis_client.xreadgroup(
+                            groupname="streams-workers",
+                            consumername=worker_id,
+                            streams={stream_cmd_key: ">"},
+                            count=20,
+                            block=100,
+                        )
+                        ack_ids: list[str] = []
+                        for _sname, entries in cmd_rows or []:
+                            for raw_id, fields in entries:
+                                eid = raw_id.decode() if isinstance(raw_id, bytes) else str(raw_id)
+                                ack_ids.append(eid)
+                                raw_cmd = fields.get(b"command") or fields.get("command")
+                                if not raw_cmd:
+                                    continue
+                                if isinstance(raw_cmd, bytes):
+                                    raw_cmd = raw_cmd.decode("utf-8")
+                                cmd_doc = json.loads(str(raw_cmd))
+                                if cmd_doc.get("action") == "sync_account" and cmd_doc.get("account_id"):
+                                    await pool.force_sync_account(str(cmd_doc["account_id"]))
+                        if ack_ids:
+                            await redis_client.xack(stream_cmd_key, "streams-workers", *ack_ids)
+                        sync_tick += 1
                     except Exception as exc:  # noqa: BLE001
                         logger.warning(
                             "private_streams_sync_error",
                             error_type=type(exc).__name__,
                         )
                     with contextlib.suppress(TimeoutError):
-                        await asyncio.wait_for(stop_event.wait(), timeout=15.0)
+                        await asyncio.wait_for(stop_event.wait(), timeout=1.0)
                 return
 
             if role == "market-data":
@@ -395,18 +437,83 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                 return
 
             if role == "pnl":
+                from alphalynx_engine.realtime.normalizer import StandardRealtimeEvent
+
                 pnl_service = RealtimePnlService(
                     normalizer=normalizer,
                     session_factory=session_factory,
                 )
+                await bus.ensure_consumer_group("pnl-engine")
+                # 启动时优先从数据库与 Redis 账户快照恢复已有真实账本
+                with contextlib.suppress(Exception):
+                    async with session_factory() as session:
+                        active_accounts = (
+                            await session.scalars(
+                                select(ExchangeAccount).where(ExchangeAccount.status == "active")
+                            )
+                        ).all()
+                    for acc in active_accounts:
+                        acc_id = str(acc.id)
+                        snap = await snapshots.get_full_account_snapshot(acc_id)
+                        bals = snap.get("balances")
+                        poss = snap.get("positions")
+                        if bals:
+                            await pnl_service.handle_event(
+                                StandardRealtimeEvent(
+                                    type="balance_snapshot",
+                                    exchange=acc.exchange,
+                                    env=acc.env,
+                                    account_id=acc_id,
+                                    payload={"balances": bals},
+                                    exchange_ts=0,
+                                    recv_ts=0,
+                                    seq=1,
+                                    channel=f"user:{acc.user_id}",
+                                    user_id=str(acc.user_id),
+                                ),
+                                tenant_id=str(acc.tenant_id),
+                            )
+                        if isinstance(poss, list):
+                            await pnl_service.handle_event(
+                                StandardRealtimeEvent(
+                                    type="position_snapshot",
+                                    exchange=acc.exchange,
+                                    env=acc.env,
+                                    account_id=acc_id,
+                                    payload={"positions": poss},
+                                    exchange_ts=0,
+                                    recv_ts=0,
+                                    seq=2,
+                                    channel=f"user:{acc.user_id}",
+                                    user_id=str(acc.user_id),
+                                ),
+                                tenant_id=str(acc.tenant_id),
+                            )
+
+                async def _consume_pnl_batch(envelopes: list[Any]) -> None:
+                    for env in envelopes:
+                        raw_p = env.payload if isinstance(env.payload, dict) else {}
+                        if "type" not in raw_p:
+                            continue
+                        with contextlib.suppress(Exception):
+                            std_ev = StandardRealtimeEvent.model_validate(raw_p)
+                            await pnl_service.handle_event(std_ev)
+
                 while not stop_event.is_set():
                     try:
+                        await bus.pump_once(
+                            group_name="pnl-engine",
+                            consumer_name=worker_id,
+                            handler=_consume_pnl_batch,
+                            count=200,
+                            block_ms=50,
+                        )
                         await pnl_service.flush_throttled()
                         await pnl_service.persist_minute_snapshots()
                     except Exception as exc:  # noqa: BLE001
                         logger.warning("pnl_flush_error", error_type=type(exc).__name__)
                     with contextlib.suppress(TimeoutError):
-                        await asyncio.wait_for(stop_event.wait(), timeout=0.25)
+                        await asyncio.wait_for(stop_event.wait(), timeout=0.2)
                 return
 
             if role == "radar":

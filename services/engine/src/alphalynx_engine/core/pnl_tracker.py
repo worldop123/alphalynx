@@ -11,6 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from alphalynx_engine.core.events import FillEvent, OrderUpdateEvent
+from alphalynx_engine.ssot import normalize_fee_to_usdt
 
 
 @dataclass(slots=True)
@@ -52,6 +53,9 @@ class BotPnlTracker:
         self.peak_equity: Decimal = allocated_capital
         self.max_drawdown_pct: Decimal = ZERO
         self.positions: dict[str, BotPositionBook] = {}
+        self.asset_prices_usdt: dict[str, Decimal] = {}
+        self._seen_trade_ids: set[str] = set()
+        self._seen_bill_ids: set[str] = set()
 
     def on_mark_price(self, symbol: str, mark_price: Decimal) -> None:
         pos = self.positions.get(symbol)
@@ -64,8 +68,48 @@ class BotPnlTracker:
         self.total_funding += funding_fee
         self._refresh_drawdown()
 
+    def apply_ledger_bill(
+        self,
+        *,
+        bill_id: str,
+        bill_type: str,
+        amount: Decimal,
+        currency: str = "USDT",
+    ) -> bool:
+        """幂等记入交易所真实账单流水（资金费、清算、ADL、交割、返佣）。"""
+        if bill_id and bill_id in self._seen_bill_ids:
+            return False
+        if bill_id:
+            self._seen_bill_ids.add(bill_id)
+        usdt_amt = normalize_fee_to_usdt(abs(amount), currency, self.asset_prices_usdt)
+        signed_usdt = usdt_amt if amount >= ZERO else -usdt_amt
+        if bill_type == "funding_fee":
+            # 交易所账单中负数为支付资金费（支出），正数为收取资金费（收入）
+            self.total_funding -= signed_usdt
+        elif bill_type in {"liquidation", "adl", "settlement"}:
+            self.realized_pnl += signed_usdt
+        elif bill_type == "rebate":
+            self.total_fees = max(ZERO, self.total_fees - abs(signed_usdt))
+        self._refresh_drawdown()
+        return True
+
     def apply_fill(self, fill: FillEvent) -> Decimal:
-        """按逐笔成交回报精确更新持仓成本、已实现盈亏与手续费。"""
+        """按交易所逐笔成交回报幂等更新持仓成本、已实现盈亏与折 U 手续费。"""
+        if fill.trade_id and fill.trade_id in self._seen_trade_ids:
+            return ZERO
+        # 若此前同一 order_id 已有交易所同步回包产生的确定性临时占位 ordfill:{order_id}，
+        # 当真实 trade_id 到达时跳过重复加仓（仅更新映射关系防止双倍计数）
+        provisional_key = f"ordfill:{fill.order_id}"
+        if (
+            fill.trade_id
+            and not fill.trade_id.startswith("ordfill:")
+            and provisional_key in self._seen_trade_ids
+        ):
+            self._seen_trade_ids.add(fill.trade_id)
+            return ZERO
+        if fill.trade_id:
+            self._seen_trade_ids.add(fill.trade_id)
+
         book = self.positions.setdefault(fill.symbol, BotPositionBook(symbol=fill.symbol))
         delta = fill.amount if fill.side == OrderSide.BUY else -fill.amount
         prev_qty = book.signed_qty
@@ -96,7 +140,14 @@ class BotPnlTracker:
 
         book.mark_price = fill.price
         self.realized_pnl += realized
-        self.total_fees += fill.fee
+        fee_usdt = normalize_fee_to_usdt(
+            fill.fee,
+            fill.fee_currency,
+            self.asset_prices_usdt,
+            fallback_trade_price=fill.price,
+            symbol=fill.symbol,
+        )
+        self.total_fees += fee_usdt
         self._refresh_drawdown()
         return realized
 
@@ -184,7 +235,16 @@ class BotPnlTracker:
         *,
         order_db_id: uuid.UUID | None = None,
     ) -> BotFill:
-        """持久化成交明细至 fills 表。"""
+        """幂等持久化真实成交明细至 fills 表（按 exchange_trade_id 去重）。"""
+        if fill.trade_id:
+            existing = await session.scalar(
+                select(BotFill).where(
+                    BotFill.bot_id == uuid.UUID(self.bot_id),
+                    BotFill.exchange_trade_id == fill.trade_id,
+                )
+            )
+            if existing is not None:
+                return existing
         row = BotFill(
             tenant_id=uuid.UUID(self.tenant_id),
             user_id=uuid.UUID(self.user_id),

@@ -10,7 +10,17 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
-from alphalynx_shared.db.models import Bot, BotEvent, BotFill, BotLog, BotOrder, ExchangeAccount
+from alphalynx_shared.db.models import (
+    Bot,
+    BotEvent,
+    BotFill,
+    BotLog,
+    BotOrder,
+    ExchangeAccount,
+    NotificationRecord,
+    RiskEvent,
+    TerminalOrderRecord,
+)
 from alphalynx_shared.enums import (
     AccountEnvironment,
     BotStatus,
@@ -42,6 +52,13 @@ from alphalynx_engine.core.execution_gateway import (
     ShadowPaperBroker,
 )
 from alphalynx_engine.core.pnl_tracker import BotPnlTracker
+from alphalynx_engine.ssot import (
+    classify_order_source,
+    detect_bot_external_conflicts,
+    fetch_account_bills_compat,
+    fetch_all_open_orders_compat,
+    symbol_match_key,
+)
 from alphalynx_engine.core.registry import StrategyRegistry, get_strategy_registry
 from alphalynx_engine.core.state_machine import BotStateMachine
 from alphalynx_engine.core.strategy import BaseStrategy, CoreStrategyContext
@@ -98,13 +115,16 @@ def _resolve_active_status(bot: Bot, env: AccountEnvironment) -> BotStatus:
 
 @dataclass(frozen=True, slots=True)
 class ReconcileReport:
-    """机器人启动或重连恢复对账报告（含幽灵仓位检测结果）。"""
+    """机器人启动或运行期对账报告（含双层账本修复与外部手动冲突检测）。"""
 
     bot_id: str
     order_diffs: int
     missing_fills_recovered: int
+    bills_applied: int = 0
     ghost_positions_detected: tuple[str, ...] = ()
+    conflicts_detected: tuple[str, ...] = ()
     repaired_positions: int = 0
+    paused_for_conflict: bool = False
 
 
 @dataclass(slots=True)
@@ -494,46 +514,77 @@ class BotWorkerManager:
     # ------------------------------------------------------------------
     # 启动/恢复对账与“幽灵仓位”检测
     # ------------------------------------------------------------------
-    async def reconcile_bot_on_start(
+    async def _reconcile_single_bot_truth(
         self,
         runtime: BotInstanceRuntime,
+        *,
+        pause_on_conflict: bool = True,
     ) -> ReconcileReport:
-        """启动/接管恢复时对比交易所挂单/持仓/成交与本地账本，检测幽灵仓位并修复告警。"""
+        """基于交易所唯一数据源执行双层账本对账：归因成交/账单 + 外部手动冲突拦截。"""
         bot_id = str(runtime.bot.id)
         if runtime.environment == AccountEnvironment.SHADOW or runtime.adapter is None:
             return ReconcileReport(bot_id=bot_id, order_diffs=0, missing_fills_recovered=0)
 
-        ex_orders, ex_positions, ex_trades = await asyncio.gather(
-            runtime.adapter.fetch_open_orders(),
+        ex_orders, ex_positions, ex_trades, ex_bills = await asyncio.gather(
+            fetch_all_open_orders_compat(runtime.adapter),
             runtime.adapter.fetch_positions(),
-            runtime.adapter.fetch_my_trades(limit=50),
+            runtime.adapter.fetch_my_trades(limit=100),
+            fetch_account_bills_compat(runtime.adapter, limit=100),
         )
         tracked_symbols = set(runtime.bot.symbols_json or [runtime.bot.symbol])
+        tracked_keys = {symbol_match_key(s) for s in tracked_symbols}
+        bot_prefix = "".join(ch for ch in bot_id if ch.isalnum())[:10]
+        bot_prefix_map = {bot_prefix: bot_id}
+
         order_diffs = 0
         fills_recovered = 0
+        bills_applied = 0
         ghosts: list[str] = []
+        conflicts_found: list[str] = []
         repaired_pos = 0
+        paused_for_conflict = False
 
         if self._session_factory is not None:
             async with self._session_factory() as session, session.begin():
-                # 1. 对账本地活跃订单 vs 交易所挂单
+                # 1. 对账机器人归属的活跃挂单（外部手动单不混入 BotOrder，留在账户真相层）
                 local_open = (
                     await session.scalars(
                         select(BotOrder).where(
                             BotOrder.bot_id == runtime.bot.id,
-                            BotOrder.status.in_(["open", "submitted", "partially_filled"]),
+                            BotOrder.status.in_(["open", "submitted", "new", "live", "partially_filled"]),
                         )
                     )
                 ).all()
+                bot_known_order_ids = {
+                    o.exchange_order_id for o in local_open if o.exchange_order_id
+                }
+                all_bot_orders = (
+                    await session.scalars(select(BotOrder).where(BotOrder.bot_id == runtime.bot.id))
+                ).all()
+                all_bot_order_ids = {
+                    o.exchange_order_id for o in all_bot_orders if o.exchange_order_id
+                }
                 ex_order_ids = {o.order_id for o in ex_orders}
+
                 for lo in local_open:
                     if lo.exchange_order_id and lo.exchange_order_id not in ex_order_ids:
                         order_diffs += 1
                         lo.status = "reconciled_closed"
 
                 for eo in ex_orders:
-                    if eo.symbol not in tracked_symbols:
+                    if symbol_match_key(eo.symbol) not in tracked_keys:
                         continue
+                    attr = classify_order_source(
+                        eo.client_order_id, bot_id_by_prefix=bot_prefix_map
+                    )
+                    belongs_to_bot = (
+                        attr.bot_id == bot_id
+                        or eo.order_id in bot_known_order_ids
+                        or eo.order_id in all_bot_order_ids
+                    )
+                    if not belongs_to_bot:
+                        continue
+                    all_bot_order_ids.add(eo.order_id)
                     found = await session.scalar(
                         select(BotOrder).where(BotOrder.exchange_order_id == eo.order_id)
                     )
@@ -556,9 +607,13 @@ class BotWorkerManager:
                             ),
                         )
 
-                # 2. 对账缺失成交记录
+                # 2. 仅依据所属机器人订单的真实成交与费用归因更新 BotPnlTracker
                 for tr in ex_trades:
-                    if tr.symbol not in tracked_symbols:
+                    if symbol_match_key(tr.symbol) not in tracked_keys:
+                        continue
+                    raw_cid = str((tr.raw or {}).get("clientOrderId") or (tr.raw or {}).get("clOrdId") or "")
+                    attr = classify_order_source(raw_cid or None, bot_id_by_prefix=bot_prefix_map)
+                    if attr.bot_id != bot_id and tr.order_id not in all_bot_order_ids:
                         continue
                     existing_fill = await session.scalar(
                         select(BotFill).where(
@@ -568,69 +623,166 @@ class BotWorkerManager:
                     )
                     if existing_fill is None:
                         fills_recovered += 1
-                        await runtime.pnl_tracker.persist_fill(
-                            session,
-                            FillEvent(
-                                trade_id=tr.trade_id,
-                                order_id=tr.order_id,
-                                client_order_id=None,
-                                symbol=tr.symbol,
-                                side=tr.side,
-                                price=tr.price,
-                                amount=tr.amount,
-                                fee=tr.fee,
-                                fee_currency=tr.fee_currency,
-                                realized_pnl=ZERO,
-                                ts_ms=to_utc_ms(tr.timestamp),
-                            ),
+                        fill_ev = FillEvent(
+                            trade_id=tr.trade_id,
+                            order_id=tr.order_id,
+                            client_order_id=raw_cid or None,
+                            symbol=tr.symbol,
+                            side=tr.side,
+                            price=tr.price,
+                            amount=tr.amount,
+                            fee=tr.fee,
+                            fee_currency=tr.fee_currency,
+                            realized_pnl=Decimal(str((tr.raw or {}).get("realizedPnl") or "0")),
+                            ts_ms=to_utc_ms(tr.timestamp),
                         )
+                        realized = runtime.pnl_tracker.apply_fill(fill_ev)
+                        final_fill = FillEvent(
+                            trade_id=fill_ev.trade_id,
+                            order_id=fill_ev.order_id,
+                            client_order_id=fill_ev.client_order_id,
+                            symbol=fill_ev.symbol,
+                            side=fill_ev.side,
+                            price=fill_ev.price,
+                            amount=fill_ev.amount,
+                            fee=fill_ev.fee,
+                            fee_currency=fill_ev.fee_currency,
+                            realized_pnl=realized,
+                            ts_ms=fill_ev.ts_ms,
+                        )
+                        await runtime.pnl_tracker.persist_fill(session, final_fill)
 
-                # 3. 检测幽灵仓位（交易所存在未追踪仓位，或本地存在而交易所为空）
+                # 3. 同步非交易类真实流水（资金费、清算、ADL、交割、返佣）
+                for bill in ex_bills:
+                    if bill.symbol and symbol_match_key(bill.symbol) not in tracked_keys:
+                        continue
+                    if runtime.pnl_tracker.apply_ledger_bill(
+                        bill_id=bill.bill_id,
+                        bill_type=bill.bill_type,
+                        amount=bill.amount,
+                        currency=bill.currency,
+                    ):
+                        bills_applied += 1
+
+                # 4. 检测外部手动操作持仓冲突（例如在交易所 App 手动平仓或反向开仓）
+                ex_pos_dicts = [
+                    {
+                        "symbol": pos.symbol,
+                        "side": pos.side,
+                        "contracts": pos.contracts,
+                        "entry_price": pos.entry_price,
+                    }
+                    for pos in ex_positions
+                    if symbol_match_key(pos.symbol) in tracked_keys
+                ]
+                bot_pos_map = {
+                    sym: bk.signed_qty for sym, bk in runtime.pnl_tracker.positions.items()
+                }
+                conflicts = detect_bot_external_conflicts(
+                    bot_id=bot_id,
+                    bot_positions=bot_pos_map,
+                    exchange_positions=ex_pos_dicts,
+                )
+                for cf in conflicts:
+                    conflicts_found.append(cf.symbol)
+                    ghosts.append(cf.symbol)
+                    repaired_pos += 1
+                    book = runtime.pnl_tracker.positions.get(cf.symbol)
+                    if book is not None:
+                        book.signed_qty = cf.clamped_signed_qty
+                        if cf.clamped_signed_qty == ZERO:
+                            book.avg_entry_price = ZERO
+                    session.add(
+                        RiskEvent(
+                            tenant_id=runtime.bot.tenant_id,
+                            user_id=runtime.bot.user_id,
+                            bot_id=runtime.bot.id,
+                            symbol=cf.symbol,
+                            action="pause",
+                            rule_code="reconciliation_mismatch",
+                            decision="paused",
+                            severity="critical",
+                            reason=cf.reason,
+                            context_json={
+                                "conflict_kind": cf.conflict_kind,
+                                "expected_qty": str(cf.expected_signed_qty),
+                                "exchange_qty": str(cf.exchange_signed_qty),
+                            },
+                            occurred_at=utc_now(),
+                        )
+                    )
+                    session.add(
+                        NotificationRecord(
+                            tenant_id=runtime.bot.tenant_id,
+                            user_id=runtime.bot.user_id,
+                            channel="web_push",
+                            event_type="reconciliation_mismatch",
+                            title=f"外部手动操作导致持仓冲突 · {cf.symbol}",
+                            body=f"{cf.reason}。系统已依据交易所真实仓位重算机器人状态并采取保护性措施。",
+                            dedup_key=f"reconcile_mismatch:{runtime.bot.id}:{cf.symbol}",
+                            sent_at=utc_now(),
+                        )
+                    )
+
+                if conflicts and pause_on_conflict:
+                    db_bot = await session.scalar(select(Bot).where(Bot.id == runtime.bot.id))
+                    target_bot = db_bot or runtime.bot
+                    if BotStateMachine.can_transition(target_bot.status, BotStatus.PAUSED):
+                        await BotStateMachine.transition(
+                            target_bot,
+                            BotStatus.PAUSED,
+                            reason="reconciliation_mismatch: 检测到外部手动平仓或持仓冲突，已保护性暂停",
+                            session=session,
+                        )
+                        runtime.bot.status = target_bot.status
+                        paused_for_conflict = True
+
+                # 5. 启动/接管幽灵仓位修复：若交易所存在追踪标的持仓而本地账本尚无持仓（崩溃前未落库），按真实持仓对齐
                 ex_pos_map: dict[str, Decimal] = {}
                 ex_entry_map: dict[str, Decimal] = {}
                 for pos in ex_positions:
-                    if pos.symbol not in tracked_symbols:
+                    if symbol_match_key(pos.symbol) not in tracked_keys:
                         continue
                     signed = (
                         pos.contracts if pos.side.lower() in {"long", "buy"} else -pos.contracts
                     )
                     ex_pos_map[pos.symbol] = ex_pos_map.get(pos.symbol, ZERO) + signed
                     ex_entry_map[pos.symbol] = pos.entry_price
-
-                all_syms = tracked_symbols | set(ex_pos_map.keys())
-                for sym in sorted(all_syms):
-                    ex_qty = ex_pos_map.get(sym, ZERO)
+                for sym, ex_qty in ex_pos_map.items():
                     local_book = runtime.pnl_tracker.positions.get(sym)
                     local_qty = local_book.signed_qty if local_book else ZERO
-                    if ex_qty != local_qty:
+                    if local_qty == ZERO and ex_qty != ZERO:
                         ghosts.append(sym)
                         repaired_pos += 1
-                        book = runtime.pnl_tracker.positions.setdefault(
-                            sym,
-                            runtime.pnl_tracker.positions.get(sym)
-                            or type(next(iter(runtime.pnl_tracker.positions.values())))(symbol=sym)
-                            if runtime.pnl_tracker.positions
-                            else _make_book(sym),
-                        )
+                        book = runtime.pnl_tracker.positions.setdefault(sym, _make_book(sym))
                         book.signed_qty = ex_qty
                         book.avg_entry_price = ex_entry_map.get(sym, book.avg_entry_price)
 
-                if ghosts or order_diffs > 0 or fills_recovered > 0:
+                await runtime.pnl_tracker.persist_snapshot_and_bot_stats(session)
+
+                if conflicts_found or ghosts or order_diffs > 0 or fills_recovered > 0 or bills_applied > 0:
                     msg = (
-                        f"对账修复: order_diffs={order_diffs}, "
-                        f"fills_recovered={fills_recovered}, ghost_positions={ghosts}"
+                        f"对账同步: order_diffs={order_diffs}, fills_recovered={fills_recovered}, "
+                        f"bills_applied={bills_applied}, ghost_positions={ghosts}, conflicts={conflicts_found}"
+                    )
+                    ev_type = (
+                        "reconciliation_mismatch"
+                        if conflicts_found
+                        else ("ghost_position_detected" if ghosts else "reconcile_diff")
                     )
                     session.add(
                         BotEvent(
                             tenant_id=runtime.bot.tenant_id,
                             user_id=runtime.bot.user_id,
                             bot_id=runtime.bot.id,
-                            event_type="ghost_position_detected" if ghosts else "reconcile_diff",
+                            event_type=ev_type,
                             reason=msg,
                             payload_json={
                                 "order_diffs": order_diffs,
                                 "fills_recovered": fills_recovered,
+                                "bills_applied": bills_applied,
                                 "ghost_positions": ghosts,
+                                "conflicts": conflicts_found,
                             },
                             occurred_at=utc_now(),
                         )
@@ -640,24 +792,27 @@ class BotWorkerManager:
                             tenant_id=runtime.bot.tenant_id,
                             user_id=runtime.bot.user_id,
                             bot_id=runtime.bot.id,
-                            level="WARNING",
+                            level="ERROR" if conflicts_found else ("WARNING" if ghosts else "INFO"),
                             logger_name="bot_reconciler",
                             message=msg,
-                            context_json={"ghost_positions": ghosts},
+                            context_json={"conflicts": conflicts_found, "ghost_positions": ghosts},
                             logged_at=utc_now(),
                         )
                     )
                     if runtime._normalizer is not None:
                         await runtime._normalizer.emit(
-                            event_type="bot_ghost_position_alert" if ghosts else "bot_reconciled",
+                            event_type=ev_type,
                             exchange=runtime.bot.exchange,
                             env=runtime.environment,
                             channel=channel_for_user(str(runtime.bot.user_id)),
                             payload={
                                 "bot_id": bot_id,
                                 "ghost_positions": ghosts,
+                                "conflicts": conflicts_found,
                                 "order_diffs": order_diffs,
                                 "fills_recovered": fills_recovered,
+                                "bills_applied": bills_applied,
+                                "paused_for_conflict": paused_for_conflict,
                             },
                             user_id=str(runtime.bot.user_id),
                             bot_id=bot_id,
@@ -668,9 +823,30 @@ class BotWorkerManager:
             bot_id=bot_id,
             order_diffs=order_diffs,
             missing_fills_recovered=fills_recovered,
+            bills_applied=bills_applied,
             ghost_positions_detected=tuple(ghosts),
+            conflicts_detected=tuple(conflicts_found),
             repaired_positions=repaired_pos,
+            paused_for_conflict=paused_for_conflict,
         )
+
+    async def reconcile_bot_on_start(
+        self,
+        runtime: BotInstanceRuntime,
+    ) -> ReconcileReport:
+        """启动/接管恢复时执行 SSOT 对账（成交/账单归因 + 外部冲突检测）。"""
+        return await self._reconcile_single_bot_truth(runtime, pause_on_conflict=True)
+
+    async def reconcile_all_active_bots(self) -> list[ReconcileReport]:
+        """运行期周期性全量对账全部托管中的实盘与官方模拟盘机器人。"""
+        reports: list[ReconcileReport] = []
+        for runtime in list(self._runtimes.values()):
+            if runtime.environment == AccountEnvironment.SHADOW or runtime.adapter is None:
+                continue
+            reports.append(
+                await self._reconcile_single_bot_truth(runtime, pause_on_conflict=True)
+            )
+        return reports
 
     # ------------------------------------------------------------------
     # 启动/停止/同步托管机器人
@@ -940,6 +1116,80 @@ class BotWorkerManager:
         )
         handled = 0
         ack_ids: list[str] = []
+        from alphalynx_engine.exchanges.types import OrderRequest, OrderTriggerType
+
+        async def _dispatch_terminal_cmd(cmd_obj: dict[str, Any]) -> None:
+            action = str(cmd_obj.get("action") or "")
+            payload = dict(cmd_obj.get("payload") or {})
+            if self._session_factory is None:
+                return
+            order_id_str = str(payload.get("order_id") or "")
+            if not order_id_str:
+                return
+            async with self._session_factory() as session, session.begin():
+                rec = await session.scalar(
+                    select(TerminalOrderRecord).where(
+                        TerminalOrderRecord.id == uuid.UUID(order_id_str)
+                    )
+                )
+                if rec is None:
+                    return
+                acc = await session.scalar(
+                    select(ExchangeAccount).where(ExchangeAccount.id == rec.exchange_account_id)
+                )
+                if acc is None or acc.env == AccountEnvironment.SHADOW.value:
+                    return
+                adapter: ExchangeAdapter | None = self._adapter_override
+                owns_adapter = False
+                if adapter is None and self._decryptor is not None:
+                    adapter = await ExchangeAdapterFactory.from_encrypted_account(
+                        acc, decryptor=self._decryptor
+                    )
+                    owns_adapter = True
+                if adapter is None:
+                    return
+                try:
+                    if action == "terminal_place_order":
+                        side_enum = OrderSide(rec.side)
+                        otype_map = {
+                            "market": OrderTriggerType.MARKET,
+                            "limit": OrderTriggerType.LIMIT,
+                            "conditional": OrderTriggerType.CONDITIONAL,
+                        }
+                        req = OrderRequest(
+                            symbol=rec.symbol,
+                            side=side_enum,
+                            order_type=otype_map.get(rec.order_type, OrderTriggerType.LIMIT),
+                            amount=rec.quantity,
+                            price=rec.price,
+                            stop_price=rec.stop_price or rec.sl_price,
+                            client_order_id=rec.client_order_id,
+                        )
+                        created = await adapter.create_order(req)
+                        rec.exchange_order_id = created.order_id
+                        rec.status = created.status if created.status in {"filled", "canceled", "rejected"} else "open"
+                    elif action == "terminal_cancel_order" and rec.exchange_order_id:
+                        await adapter.cancel_order(
+                            rec.exchange_order_id,
+                            rec.symbol,
+                            client_order_id=rec.client_order_id,
+                        )
+                        rec.status = "canceled"
+                    elif action == "terminal_amend_tpsl" and rec.exchange_order_id:
+                        await adapter.amend_order(
+                            rec.exchange_order_id,
+                            rec.symbol,
+                            stop_price=rec.sl_price,
+                            client_order_id=rec.client_order_id,
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    rec.status = "rejected"
+                    rec.risk_reason = f"交易所执行失败: {exc}"
+                finally:
+                    if owns_adapter:
+                        with contextlib.suppress(Exception):
+                            await adapter.close()
+
         for _stream, entries in records or []:
             for raw_id, fields in entries:
                 eid = raw_id.decode() if isinstance(raw_id, bytes) else str(raw_id)
@@ -949,6 +1199,12 @@ class BotWorkerManager:
                     continue
                 if isinstance(raw_cmd, bytes):
                     raw_cmd = raw_cmd.decode("utf-8")
+                parsed_json = json.loads(str(raw_cmd))
+                if isinstance(parsed_json, dict) and str(parsed_json.get("action") or "").startswith("terminal_"):
+                    await _dispatch_terminal_cmd(parsed_json)
+                    handled += 1
+                    ack_ids.append(eid)
+                    continue
                 cmd = BotControlCommand.model_validate_json(str(raw_cmd))
                 if self.owns_bot(cmd.bot_id) or cmd.bot_id in self._runtimes:
                     await self.handle_control_command(cmd, policy_lookup=policy_lookup)

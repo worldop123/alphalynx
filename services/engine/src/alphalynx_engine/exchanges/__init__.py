@@ -51,6 +51,7 @@ from alphalynx_engine.exchanges.rate_limiter import (
 )
 from alphalynx_engine.exchanges.types import (
     AccountConfigInfo,
+    AccountLedgerItem,
     ApiPermissionsResult,
     BalanceItem,
     FundingHistoryItem,
@@ -72,10 +73,12 @@ from alphalynx_engine.exchanges.types import (
     TimeInForce,
     TradeFill,
     UnifiedMarginSnapshot,
+    WalletBalanceItem,
 )
 
 __all__ = [
     "AccountConfigInfo",
+    "AccountLedgerItem",
     "ApiPermissionsResult",
     "BalanceItem",
     "BinanceAdapter",
@@ -126,6 +129,7 @@ __all__ = [
     "TokenBucket",
     "TradeFill",
     "UnifiedMarginSnapshot",
+    "WalletBalanceItem",
     "get_global_rate_limiter",
     "map_exchange_exception",
     "register_exchange_adapter",

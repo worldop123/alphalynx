@@ -186,7 +186,7 @@ export function AppShell({ children }: { children: ReactNode }): ReactElement {
   const setOnboardingDone = useAppStore((s) => s.setOnboardingDone);
   const unreadCount = useAppStore((s) => s.unreadNotifications);
 
-  const { wsBadgeState, latencyMs, apiClient } = useConsoleRealtime();
+  const { wsBadgeState, wsStatusDetail, latencyMs, apiClient } = useConsoleRealtime();
   const uiTxt = SHELL_TEXT[locale] ?? SHELL_TEXT["zh-CN"];
   const handleLocaleChange = (nextLocale: AppLocale): void => {
     setLocale(nextLocale);
@@ -382,7 +382,11 @@ export function AppShell({ children }: { children: ReactNode }): ReactElement {
                 <Menu className="h-4 w-4" />
               </button>
 
-              <LiveBadge state={wsBadgeState} latencyMs={latencyMs} />
+              <LiveBadge
+                state={wsBadgeState}
+                latencyMs={latencyMs}
+                {...(wsStatusDetail ? { labelOverride: wsStatusDetail } : {})}
+              />
 
               {/* 全局 模拟盘 / 实盘 切换 */}
               <div

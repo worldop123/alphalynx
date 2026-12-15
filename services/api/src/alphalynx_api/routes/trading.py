@@ -387,14 +387,29 @@ def _compute_bot_net_pnl_summary(b: Bot) -> dict[str, Any]:
     }
 
 
-def _bot_to_dict(b: Bot) -> dict[str, Any]:
+def _bot_to_dict(
+    b: Bot,
+    *,
+    sync_health: dict[str, Any] | None = None,
+    open_orders: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     dyn_raw = getattr(b, "dynamic_position_config_json", None)
+    is_shadow = b.environment == AccountEnvironment.SHADOW.value
+    data_source = "local_shadow" if is_shadow else f"{b.exchange}_{b.environment}_exchange"
     return {
         "id": str(b.id),
         "name": b.name,
         "exchange": b.exchange,
         "environment": b.environment,
         "is_simulated": (b.environment != AccountEnvironment.LIVE.value),
+        "is_shadow": is_shadow,
+        "data_source": data_source,
+        "exchange_ws_status": (
+            "shadow" if is_shadow else str((sync_health or {}).get("ws_status") or "unknown")
+        ),
+        "last_sync_at_ms": (sync_health or {}).get("last_reconcile_ts_ms")
+        or (sync_health or {}).get("last_msg_ts_ms"),
+        "open_orders": open_orders if open_orders is not None else [],
         "market_type": b.market_type,
         "symbol": b.symbol,
         "symbols": list(b.symbols_json or ([b.symbol] if b.symbol else [])),
@@ -1115,16 +1130,64 @@ async def preview_dynamic_harvest(
     )
 
 
+async def _load_bot_sync_meta(
+    request: Request, session: AsyncSession, bot: Bot
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    import json
+
+    if bot.environment == AccountEnvironment.SHADOW.value:
+        return None, []
+    kv = getattr(request.app.state, "kv_store", None) or getattr(request.app.state, "redis", None)
+    if kv is None or not hasattr(kv, "get"):
+        return None, []
+    accs = (
+        await session.scalars(
+            select(ExchangeAccount).where(
+                ExchangeAccount.user_id == bot.user_id,
+                ExchangeAccount.exchange == bot.exchange,
+                ExchangeAccount.env == bot.environment,
+            )
+        )
+    ).all()
+    if not accs:
+        return None, []
+    acc = accs[0]
+    health_data: dict[str, Any] | None = None
+    open_orders: list[dict[str, Any]] = []
+    try:
+        raw_h = await kv.get(f"account:snapshot:{acc.id}:health")
+        if raw_h is not None:
+            parsed_h = json.loads(raw_h.decode() if isinstance(raw_h, bytes) else str(raw_h))
+            if isinstance(parsed_h, dict) and isinstance(parsed_h.get("data"), dict):
+                health_data = parsed_h["data"]
+        raw_o = await kv.get(f"account:snapshot:{acc.id}:open_orders")
+        if raw_o is not None:
+            parsed_o = json.loads(raw_o.decode() if isinstance(raw_o, bytes) else str(raw_o))
+            rows = parsed_o.get("data") if isinstance(parsed_o, dict) else []
+            if isinstance(rows, list):
+                bid_str = str(bot.id)
+                open_orders = [
+                    o
+                    for o in rows
+                    if isinstance(o, dict) and (o.get("bot_id") == bid_str or o.get("symbol") == bot.symbol)
+                ]
+    except Exception:
+        pass
+    return health_data, open_orders
+
+
 @bots_router.get("/{bot_id}", response_model=ApiResponse[dict[str, Any]])
 async def get_bot_detail(
     bot_id: uuid.UUID,
+    request: Request,
     ctx: TenantUserContext = Depends(get_current_user),  # noqa: B008
     session: AsyncSession = Depends(get_rls_session),  # noqa: B008
 ) -> ApiResponse[dict[str, Any]]:
     bot = await session.scalar(select(Bot).where(Bot.id == bot_id, Bot.user_id == ctx.user_id))
     if bot is None:
         raise NotFoundError("机器人不存在")
-    return success_response(_bot_to_dict(bot))
+    health_data, open_orders = await _load_bot_sync_meta(request, session, bot)
+    return success_response(_bot_to_dict(bot, sync_health=health_data, open_orders=open_orders))
 
 
 class UpdateBotRequest(BaseModel):

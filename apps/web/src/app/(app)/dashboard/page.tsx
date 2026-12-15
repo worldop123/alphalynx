@@ -83,7 +83,9 @@ export default function DashboardOverviewPage(): ReactElement {
   const accessToken = useAppStore((s) => s.accessToken);
   const environment = useAppStore((s) => s.environment);
   const setPageContext = useAppStore((s) => s.setPageContext);
-  const { apiClient } = useConsoleRealtime();
+  const { apiClient, exchangeHealthList, syncExchangeAccount, wsStatusDetail } =
+    useConsoleRealtime();
+  const [syncingDashboard, setSyncingDashboard] = useState(false);
 
   const [range, setRange] = useState<"7d" | "30d" | "all">("7d");
   const [botsLoaded, setBotsLoaded] = useState(false);
@@ -325,6 +327,7 @@ export default function DashboardOverviewPage(): ReactElement {
   const recentTrades = apiRecentTrades;
   const simEnv = environment === "live" ? undefined : environment;
   const syncLabel = lastSyncMs > 0 ? formatFriendlyTime(lastSyncMs) : { relative: "刚刚", exact: "" };
+  const primaryHealth = exchangeHealthList[0];
 
   return (
     <div className="space-y-6">
@@ -332,7 +335,11 @@ export default function DashboardOverviewPage(): ReactElement {
         <div className="min-w-0">
           <h1 className="text-xl font-bold tracking-tight sm:text-2xl">资产与机器人总览</h1>
           <p className="text-xs text-[var(--lynx-text-muted)]">
-            实时查看当前资产变化、运行中的策略以及自动风控状态 ·{" "}
+            {primaryHealth
+              ? wsStatusDetail
+                ? `⚠️ ${wsStatusDetail}`
+                : `来自 ${primaryHealth.exchange.toUpperCase()} ${primaryHealth.env === "live" ? "实盘" : "模拟盘"}实时同步 · `
+              : "🏠 本地影子盘（非交易所真实资金） · "}
             <span title={syncLabel.exact} className="underline decoration-dotted">
               最近同步：{syncLabel.relative}
             </span>
@@ -340,6 +347,24 @@ export default function DashboardOverviewPage(): ReactElement {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {primaryHealth?.account_id ? (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={syncingDashboard}
+              onClick={() => {
+                setSyncingDashboard(true);
+                void syncExchangeAccount(primaryHealth.account_id)
+                  .then(() => {
+                    setLastSyncMs(Date.now());
+                    toast({ title: "已从交易所完成全钱包与持仓对账", variant: "success" });
+                  })
+                  .finally(() => setSyncingDashboard(false));
+              }}
+            >
+              {syncingDashboard ? "同步中..." : "立即同步"}
+            </Button>
+          ) : null}
           <div className="lynx-glass inline-flex flex-wrap items-center gap-2 rounded-xl px-3 py-1.5 text-xs">
             <ShieldCheck className="h-4 w-4 text-[#16C784]" />
             <TermTooltip term="最大回撤">

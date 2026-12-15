@@ -26,6 +26,7 @@ from alphalynx_engine.exchanges.exceptions import (
 from alphalynx_engine.exchanges.precision import validate_and_format_order
 from alphalynx_engine.exchanges.types import (
     AccountConfigInfo,
+    AccountLedgerItem,
     ApiPermissionsResult,
     MarginMode,
     OptionContractInfo,
@@ -35,6 +36,7 @@ from alphalynx_engine.exchanges.types import (
     OrderTriggerType,
     PositionMode,
     UnifiedMarginSnapshot,
+    WalletBalanceItem,
 )
 
 _OKX_ACCT_LEVEL_MAP = {
@@ -450,6 +452,155 @@ class OkxAdapter(CcxtAdapter):
             timestamp=_to_dt(row.get("uTime")),
             raw=dict(row),
         )
+
+    async def fetch_all_wallet_balances(self) -> list[WalletBalanceItem]:
+        """全钱包扫描：统一交易账户 + 资金账户 (/asset/balances) + 简单赚币。"""
+        items: list[WalletBalanceItem] = []
+        trading_bals = await self.fetch_balance()
+        for ccy, item in trading_bals.items():
+            items.append(
+                WalletBalanceItem(
+                    wallet_type="trading",
+                    currency=ccy,
+                    free=item.free,
+                    used=item.used,
+                    total=item.total,
+                    usd_value=item.equity,
+                    updated_at=item.timestamp,
+                )
+            )
+        try:
+            funding_rows = await self._okx_request("GET", "/api/v5/asset/balances", signed=True)
+            for row in funding_rows:
+                ccy = str(row.get("ccy") or "").upper()
+                bal = _to_dec_req(row.get("bal"), ZERO)
+                avail = _to_dec_req(row.get("availBal"), bal)
+                frozen = _to_dec_req(row.get("frozenBal"), max(ZERO, bal - avail))
+                if ccy and bal > ZERO:
+                    items.append(
+                        WalletBalanceItem(
+                            wallet_type="funding",
+                            currency=ccy,
+                            free=avail,
+                            used=frozen,
+                            total=bal,
+                            updated_at=utc_now(),
+                        )
+                    )
+        except Exception:
+            pass
+        return items
+
+    async def fetch_all_open_orders(self, symbol: str | None = None) -> list[OrderInfo]:
+        """同时拉取普通挂单 + OKX 策略/条件/止盈止损挂单 (`orders-algo-pending`)。"""
+        regular = await self.fetch_open_orders(symbol)
+        seen_ids = {o.order_id for o in regular}
+        inst_id = await self._resolve_inst_id(symbol) if symbol else None
+        for ord_type in ("conditional", "oco", "trigger", "move_order_stop"):
+            params: dict[str, Any] = {"ordType": ord_type}
+            if inst_id:
+                params["instId"] = inst_id
+            try:
+                rows = await self._okx_request(
+                    "GET", "/api/v5/trade/orders-algo-pending", params=params, signed=True
+                )
+            except Exception:
+                continue
+            for row in rows:
+                aid = str(row.get("algoId") or "")
+                if not aid or aid in seen_ids:
+                    continue
+                seen_ids.add(aid)
+                raw_inst = str(row.get("instId") or "")
+                sym_val = symbol or (
+                    f"{raw_inst[:-5].replace('-', '/')}:USDT"
+                    if raw_inst.endswith("-SWAP")
+                    else raw_inst.replace("-", "/")
+                )
+                side_raw = str(row.get("side") or "buy").lower()
+                side_val = OrderSide.SELL if side_raw == "sell" else OrderSide.BUY
+                sz_d = _to_dec_req(row.get("sz"), ZERO)
+                trig_d = _to_dec(
+                    row.get("tpTriggerPx") or row.get("slTriggerPx") or row.get("triggerPx")
+                )
+                px_d = _to_dec(row.get("tpOrdPx") or row.get("slOrdPx") or row.get("ordPx"))
+                ts_dt = _to_dt(row.get("uTime") or row.get("cTime"))
+                regular.append(
+                    OrderInfo(
+                        order_id=aid,
+                        client_order_id=row.get("algoClOrdId") or None,
+                        symbol=sym_val,
+                        side=side_val,
+                        order_type=str(row.get("ordType") or ord_type).lower(),
+                        status="open",
+                        amount=sz_d,
+                        filled=ZERO,
+                        remaining=sz_d,
+                        price=px_d,
+                        average_price=None,
+                        stop_price=trig_d,
+                        created_at=ts_dt,
+                        updated_at=ts_dt,
+                        reduce_only=bool(row.get("reduceOnly")),
+                        raw={**dict(row), "is_algo": True},
+                    )
+                )
+        return regular
+
+    async def fetch_account_bills(
+        self,
+        *,
+        since: datetime | None = None,
+        limit: int = 100,
+    ) -> list[AccountLedgerItem]:
+        """拉取 OKX 账单流水（资金费、强平清算、ADL、交割、返佣、充提划转）。"""
+        params: dict[str, Any] = {"limit": str(max(1, min(limit, 100)))}
+        if since is not None:
+            params["begin"] = str(int(since.timestamp() * 1000))
+        rows = await self._okx_request("GET", "/api/v5/account/bills", params=params, signed=True)
+        type_map = {
+            "8": "funding_fee",
+            "1": "transfer",
+            "2": "trade",
+            "3": "settlement",
+            "4": "liquidation",
+            "5": "liquidation",
+            "6": "liquidation",
+            "7": "fee",
+            "14": "adl",
+            "15": "adl",
+            "20": "rebate",
+        }
+        items: list[AccountLedgerItem] = []
+        for row in rows:
+            bill_id = str(row.get("billId") or "")
+            if not bill_id:
+                continue
+            raw_type = str(row.get("type") or "")
+            bill_type = type_map.get(raw_type, f"okx_type_{raw_type}" if raw_type else "other")
+            pnl_d = _to_dec_req(row.get("pnl"), ZERO)
+            fee_d = _to_dec_req(row.get("fee"), ZERO)
+            bal_chg = _to_dec_req(row.get("balChg"), ZERO)
+            amt = bal_chg if bal_chg != ZERO else (pnl_d + fee_d)
+            inst_id = str(row.get("instId") or "")
+            sym = (
+                f"{inst_id[:-5].replace('-', '/')}:USDT"
+                if inst_id.endswith("-SWAP")
+                else (inst_id.replace("-", "/") if inst_id else None)
+            )
+            items.append(
+                AccountLedgerItem(
+                    bill_id=bill_id,
+                    bill_type=bill_type,
+                    currency=str(row.get("ccy") or "USDT").upper(),
+                    amount=amt,
+                    symbol=sym,
+                    order_id=str(row.get("ordId")) if row.get("ordId") else None,
+                    timestamp=_to_dt(row.get("ts")),
+                    raw=dict(row),
+                )
+            )
+        return items
 
     async def close(self) -> None:
         if self._owns_http_client:

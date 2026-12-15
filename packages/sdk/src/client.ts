@@ -271,6 +271,10 @@ export class AlphaLynxApiClient {
     return this.request(`/api/v1/exchange-accounts/${accountId}`, { method: "DELETE" });
   }
 
+  public async syncExchangeAccount(accountId: string): Promise<ApiResponse<Record<string, unknown>>> {
+    return this.request(`/api/v1/exchange-accounts/${accountId}/sync`, { method: "POST" });
+  }
+
   public async getMarketAssets(): Promise<ApiResponse<Record<string, unknown>[]>> {
     return this.request("/api/v1/market-data/assets");
   }

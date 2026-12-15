@@ -10,28 +10,39 @@ import { cn, toDisplayNumber } from "../utils";
 export interface LiveBadgeProps {
   state: WsConnectionState;
   latencyMs: number | null;
-  className?: string;
+  labelOverride?: string | undefined;
+  title?: string | undefined;
+  className?: string | undefined;
 }
 
 /**
  * LiveBadge 实时连接指示灯（🟢 实时 · 120ms；断线自动变红并展示重连状态）。
  */
-export function LiveBadge({ state, latencyMs, className }: LiveBadgeProps): ReactElement {
+export function LiveBadge({
+  state,
+  latencyMs,
+  labelOverride,
+  title,
+  className,
+}: LiveBadgeProps): ReactElement {
   const { t } = useLynxUiTranslation();
   const isOnline = state === "connected";
   const isWarn = state === "connecting" || state === "reconnecting";
 
-  const label = isOnline
-    ? t("live")
-    : state === "connecting"
-      ? t("connecting")
-      : state === "reconnecting"
-        ? t("reconnecting")
-        : t("disconnected");
+  const label =
+    labelOverride ||
+    (isOnline
+      ? t("live")
+      : state === "connecting"
+        ? t("connecting")
+        : state === "reconnecting"
+          ? t("reconnecting")
+          : t("disconnected"));
 
   return (
     <span
       data-testid="lynx-live-badge"
+      title={title ?? label}
       className={cn(
         "lynx-glass inline-flex items-center gap-2 rounded-full px-3 py-1 text-xs font-medium",
         isOnline && "border-[#16C784]/40 text-[#16C784]",

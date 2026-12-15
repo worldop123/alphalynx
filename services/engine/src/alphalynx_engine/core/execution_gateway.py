@@ -18,6 +18,7 @@ from alphalynx_shared.enums import (
 from alphalynx_shared.types import ONE, ZERO, to_utc_ms, utc_now
 
 from alphalynx_engine.core.events import FillEvent, OrderUpdateEvent
+from alphalynx_engine.ssot import BOT_CID_PREFIX, TERMINAL_CID_PREFIX, build_bot_client_order_id
 from alphalynx_engine.exchanges.base import ExchangeAdapter
 from alphalynx_engine.exchanges.types import OrderRequest, OrderTriggerType
 from alphalynx_engine.execution.shadow import ShadowMatchingEngine
@@ -269,6 +270,12 @@ class BotExecutionGateway:
         if self._adapter is None:
             raise RuntimeError("实盘与交易所模拟盘模式必须提供 ExchangeAdapter")
 
+        raw_cid = effective_intent.intent_id or ""
+        if raw_cid.startswith((BOT_CID_PREFIX, TERMINAL_CID_PREFIX)):
+            canon_cid = raw_cid
+        else:
+            canon_cid = build_bot_client_order_id(effective_intent.bot_id, suffix=raw_cid)
+
         req = OrderRequest(
             symbol=effective_intent.symbol,
             side=effective_intent.side,
@@ -278,13 +285,13 @@ class BotExecutionGateway:
             stop_price=effective_intent.stop_loss_price,
             post_only=(effective_intent.order_type == OrderType.POST_ONLY),
             reduce_only=effective_intent.reduce_only,
-            client_order_id=effective_intent.intent_id,
+            client_order_id=canon_cid,
             params=dict(risk_res.stp_params),
         )
         created = await self._adapter.create_order(req)
         ord_ev = OrderUpdateEvent(
             order_id=created.order_id,
-            client_order_id=created.client_order_id or intent.intent_id,
+            client_order_id=created.client_order_id or canon_cid,
             symbol=created.symbol,
             side=created.side,
             order_type=created.order_type,
@@ -295,12 +302,26 @@ class BotExecutionGateway:
             average_price=created.average_price,
             ts_ms=to_utc_ms(created.updated_at),
         )
+        # 实盘与官方模拟盘禁止本地自生成虚假 Fill；仅当交易所原始回包明确携带真实 tradeId 时才立即入账，
+        # 否则等待私有 WebSocket trade_fill / REST fetch_my_trades 对账同步真实成交。
         live_fill_ev: FillEvent | None = None
+        raw_map = dict(created.raw or {})
+        raw_fills = raw_map.get("fills")
+        real_trade_id: str | None = None
+        if raw_map.get("tradeId") or raw_map.get("t"):
+            real_trade_id = str(raw_map.get("tradeId") or raw_map.get("t"))
+        elif isinstance(raw_fills, list) and len(raw_fills) == 1 and isinstance(raw_fills[0], dict):
+            tid = raw_fills[0].get("tradeId") or raw_fills[0].get("id")
+            if tid:
+                real_trade_id = str(tid)
+
         if created.filled > ZERO and created.average_price is not None:
+            # 若交易所同步回包未附带 tradeId，则以确定性的 ordfill:{order_id} 临时占位于对账层去重，绝不生成随机假 ID
+            fill_tid = real_trade_id or f"ordfill:{created.order_id}"
             live_fill_ev = FillEvent(
-                trade_id=f"fill-{uuid.uuid4().hex[:12]}",
+                trade_id=fill_tid,
                 order_id=created.order_id,
-                client_order_id=created.client_order_id or intent.intent_id,
+                client_order_id=created.client_order_id or canon_cid,
                 symbol=created.symbol,
                 side=created.side,
                 price=created.average_price,

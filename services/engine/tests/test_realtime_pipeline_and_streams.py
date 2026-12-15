@@ -265,6 +265,7 @@ async def test_binance_okx_and_ccxt_pro_private_stream_clients() -> None:
         "account",
         "positions",
         "orders",
+        "orders-algo",
         "balance_and_position",
     ]
     bal_pos = parse_okx_private_event(

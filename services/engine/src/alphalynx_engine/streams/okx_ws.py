@@ -145,6 +145,7 @@ def parse_okx_private_event(raw: dict[str, Any]) -> list[ParsedPrivateMessage]:
                         payload={
                             "trade_id": str(o.get("tradeId") or ""),
                             "order_id": str(o.get("ordId") or ""),
+                            "client_order_id": o.get("clOrdId") or None,
                             "symbol": inst_id,
                             "side": str(o.get("side") or "buy").lower(),
                             "price": Decimal(str(o.get("fillPx") or o.get("avgPx") or "0")),
@@ -155,6 +156,45 @@ def parse_okx_private_event(raw: dict[str, Any]) -> list[ParsedPrivateMessage]:
                         },
                     )
                 )
+    elif channel == "orders-algo":
+        for o in rows:
+            ts = int(o.get("uTime") or o.get("cTime") or now_ms)
+            inst_id = str(o.get("instId") or "")
+            raw_state = str(o.get("state") or "live").lower()
+            norm_status = {
+                "live": "open",
+                "pause": "paused",
+                "effective": "filled",
+                "partially_effective": "partially_filled",
+                "canceled": "canceled",
+                "cancelled": "canceled",
+                "order_failed": "rejected",
+                "partially_failed": "rejected",
+            }.get(raw_state, raw_state)
+            trig_raw = o.get("tpTriggerPx") or o.get("slTriggerPx") or o.get("triggerPx")
+            px_raw = o.get("tpOrdPx") or o.get("slOrdPx") or o.get("ordPx")
+            parsed.append(
+                ParsedPrivateMessage(
+                    event_type="order_update",
+                    exchange_ts=ts,
+                    symbol=inst_id,
+                    payload={
+                        "order": {
+                            "order_id": str(o.get("algoId") or ""),
+                            "client_order_id": o.get("algoClOrdId") or None,
+                            "symbol": inst_id,
+                            "side": str(o.get("side") or "buy").lower(),
+                            "order_type": str(o.get("ordType") or "conditional").lower(),
+                            "status": norm_status,
+                            "amount": Decimal(str(o.get("sz") or "0")),
+                            "filled": Decimal(str(o.get("actualSz") or "0")),
+                            "price": Decimal(str(px_raw)) if px_raw and str(px_raw) != "-1" else None,
+                            "stop_price": Decimal(str(trig_raw)) if trig_raw else None,
+                            "is_algo": True,
+                        }
+                    },
+                )
+            )
 
     return parsed
 
@@ -208,6 +248,7 @@ class OkxPrivateStreamClient:
                 {"channel": "account"},
                 {"channel": "positions", "instType": "ANY"},
                 {"channel": "orders", "instType": "ANY"},
+                {"channel": "orders-algo", "instType": "ANY"},
                 {"channel": "balance_and_position"},
             ],
         }

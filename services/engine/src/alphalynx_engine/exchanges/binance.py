@@ -8,6 +8,7 @@
 import hashlib
 import hmac
 import time
+from datetime import datetime
 from decimal import Decimal
 from typing import Any
 from urllib.parse import urlencode
@@ -22,6 +23,7 @@ from alphalynx_engine.exchanges.exceptions import ExchangeAuthError, map_exchang
 from alphalynx_engine.exchanges.precision import validate_and_format_order
 from alphalynx_engine.exchanges.types import (
     AccountConfigInfo,
+    AccountLedgerItem,
     ApiPermissionsResult,
     BalanceItem,
     MarginMode,
@@ -33,6 +35,7 @@ from alphalynx_engine.exchanges.types import (
     PositionItem,
     PositionMode,
     UnifiedMarginSnapshot,
+    WalletBalanceItem,
 )
 
 
@@ -598,6 +601,113 @@ class BinanceAdapter(CcxtAdapter):
             timestamp=utc_now(),
             raw={},
         )
+
+    async def fetch_all_wallet_balances(self) -> list[WalletBalanceItem]:
+        """全钱包扫描：Spot / USD-M Futures / Funding Wallet。"""
+        items: list[WalletBalanceItem] = []
+        trading_bals = await self.fetch_balance()
+        wallet_label = self.account_scope or "spot"
+        for ccy, item in trading_bals.items():
+            items.append(
+                WalletBalanceItem(
+                    wallet_type=wallet_label,
+                    currency=ccy,
+                    free=item.free,
+                    used=item.used,
+                    total=item.total,
+                    usd_value=item.equity,
+                    updated_at=item.timestamp,
+                )
+            )
+        # 补充 Futures / Spot 交叉查询与资金账户（若环境支持）
+        if self.account_scope != "usdm":
+            try:
+                f_rows = await self._binance_request("usdm", "GET", "/fapi/v2/balance", signed=True)
+                for row in f_rows:
+                    ccy = str(row.get("asset") or "").upper()
+                    bal = _to_dec_req(row.get("balance"), ZERO)
+                    avail = _to_dec_req(row.get("availableBalance"), bal)
+                    if ccy and bal > ZERO:
+                        items.append(
+                            WalletBalanceItem(
+                                wallet_type="usdm",
+                                currency=ccy,
+                                free=avail,
+                                used=max(ZERO, bal - avail),
+                                total=bal,
+                                updated_at=utc_now(),
+                            )
+                        )
+            except Exception:
+                pass
+        if self.env == AccountEnvironment.LIVE:
+            try:
+                fund_rows = await self._binance_request(
+                    "spot", "POST", "/sapi/v1/asset/get-funding-asset", signed=True
+                )
+                for row in fund_rows:
+                    ccy = str(row.get("asset") or "").upper()
+                    free = _to_dec_req(row.get("free"), ZERO)
+                    locked = _to_dec_req(row.get("locked") or row.get("freeze"), ZERO)
+                    total = free + locked
+                    if ccy and total > ZERO:
+                        items.append(
+                            WalletBalanceItem(
+                                wallet_type="funding",
+                                currency=ccy,
+                                free=free,
+                                used=locked,
+                                total=total,
+                                updated_at=utc_now(),
+                            )
+                        )
+            except Exception:
+                pass
+        return items
+
+    async def fetch_account_bills(
+        self,
+        *,
+        since: datetime | None = None,
+        limit: int = 100,
+    ) -> list[AccountLedgerItem]:
+        """拉取 Binance 合约收益/资金费流水 (/fapi/v1/income) 及实盘充提记录。"""
+        items: list[AccountLedgerItem] = []
+        params: dict[str, Any] = {"limit": max(1, min(limit, 1000))}
+        if since is not None:
+            params["startTime"] = int(since.timestamp() * 1000)
+        income_type_map = {
+            "FUNDING_FEE": "funding_fee",
+            "REALIZED_PNL": "realized_pnl",
+            "COMMISSION": "fee",
+            "COMMISSION_REBATE": "rebate",
+            "INSURANCE_CLEAR": "liquidation",
+            "TRANSFER": "transfer",
+        }
+        try:
+            rows = await self._binance_request(
+                "usdm", "GET", "/fapi/v1/income", params=params, signed=True
+            )
+            for idx, row in enumerate(rows):
+                tran_id = str(row.get("tranId") or row.get("time") or idx)
+                raw_type = str(row.get("incomeType") or "").upper()
+                bill_type = income_type_map.get(raw_type, raw_type.lower() or "other")
+                raw_sym = str(row.get("symbol") or "")
+                sym = f"{raw_sym[:-4]}/USDT:USDT" if raw_sym.endswith("USDT") else (raw_sym or None)
+                items.append(
+                    AccountLedgerItem(
+                        bill_id=f"bn-{tran_id}-{raw_type}",
+                        bill_type=bill_type,
+                        currency=str(row.get("asset") or "USDT").upper(),
+                        amount=_to_dec_req(row.get("income"), ZERO),
+                        symbol=sym,
+                        timestamp=_to_dt(row.get("time")),
+                        raw=dict(row),
+                    )
+                )
+        except Exception:
+            pass
+        return items
 
     async def close(self) -> None:
         if self._owns_http_client:

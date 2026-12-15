@@ -315,3 +315,30 @@ class UnifiedMarginSnapshot:
     liquidation_distance_pct: Decimal | None
     timestamp: datetime
     raw: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(slots=True, frozen=True)
+class WalletBalanceItem:
+    """全钱包扫描分账户资产明细（spot / trading / funding / usdm / coinm / margin / earn）。"""
+
+    wallet_type: str
+    currency: str
+    free: Decimal
+    used: Decimal
+    total: Decimal
+    usd_value: Decimal | None = None
+    updated_at: datetime | None = None
+
+
+@dataclass(slots=True, frozen=True)
+class AccountLedgerItem:
+    """交易所非交易流水与资金变动明细（资金费/清算/ADL/交割/返佣/充提/划转）。"""
+
+    bill_id: str
+    bill_type: str  # funding_fee | liquidation | adl | settlement | rebate | fee | deposit | withdraw | transfer
+    currency: str
+    amount: Decimal
+    symbol: str | None = None
+    order_id: str | None = None
+    timestamp: datetime | None = None
+    raw: dict[str, Any] = field(default_factory=dict)

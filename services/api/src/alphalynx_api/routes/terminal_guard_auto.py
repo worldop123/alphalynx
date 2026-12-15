@@ -416,7 +416,7 @@ async def place_terminal_orders(
         if leg_qty <= ZERO:
             continue
 
-        cid = f"term-{uuid.uuid4().hex[:14]}"
+        cid = f"ALXT_{str(acc.id).replace('-', '')[:8]}_{uuid.uuid4().hex[:8]}"
         intent = OrderIntent(
             intent_id=cid,
             tenant_id=str(ctx.tenant_id),
@@ -620,9 +620,11 @@ async def list_terminal_orders(
 
 @terminal_router.get("/workspace", response_model=ApiResponse[dict[str, Any]])
 async def get_terminal_workspace(
+    request: Request,
     ctx: TenantUserContext = Depends(get_current_user),  # noqa: B008
     session: AsyncSession = Depends(get_rls_session),  # noqa: B008
 ) -> ApiResponse[dict[str, Any]]:
+    """返回交易所真实持仓、全部挂单（自动区分 🤖 机器人与 👤 外部手动）及多钱包同步健康度。"""
     rows = (
         await session.scalars(
             select(TerminalOrderRecord)
@@ -631,11 +633,160 @@ async def get_terminal_workspace(
             .limit(100)
         )
     ).all()
-    items = [_terminal_order_to_dict(r) for r in rows]
+    db_items = [_terminal_order_to_dict(r) for r in rows]
+
+    accounts = (
+        await session.scalars(
+            select(ExchangeAccount).where(
+                ExchangeAccount.user_id == ctx.user_id,
+                ExchangeAccount.status == "active",
+            )
+        )
+    ).all()
+
+    kv = getattr(request.app.state, "kv_store", None) or getattr(request.app.state, "redis", None)
+    exchange_open_orders: list[dict[str, Any]] = []
+    exchange_positions: list[dict[str, Any]] = []
+    balances_by_account: list[dict[str, Any]] = []
+    all_wallets: list[dict[str, Any]] = []
+    account_health: list[dict[str, Any]] = []
+    seen_order_keys: set[str] = set()
+
+    async def _load_snap(acc_id: uuid.UUID, sec: str) -> dict[str, Any] | None:
+        if kv is None or not hasattr(kv, "get"):
+            return None
+        raw = await kv.get(f"account:snapshot:{acc_id}:{sec}")
+        if raw is None:
+            return None
+        text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+        doc = json.loads(text)
+        return doc if isinstance(doc, dict) else None
+
+    for acc in accounts:
+        bal_doc = await _load_snap(acc.id, "balances")
+        wal_doc = await _load_snap(acc.id, "all_wallets")
+        pos_doc = await _load_snap(acc.id, "positions")
+        ord_doc = await _load_snap(acc.id, "open_orders")
+        health_doc = await _load_snap(acc.id, "health")
+
+        h_data = (
+            health_doc.get("data")
+            if isinstance(health_doc, dict) and isinstance(health_doc.get("data"), dict)
+            else dict((acc.permissions or {}).get("sync_health") or {})
+        )
+        account_health.append(
+            {
+                "account_id": str(acc.id),
+                "exchange": acc.exchange,
+                "env": acc.env,
+                "label": acc.label,
+                "ws_status": h_data.get("ws_status") or acc.status,
+                "last_msg_ts_ms": h_data.get("last_msg_ts_ms") or 0,
+                "last_reconcile_ts_ms": h_data.get("last_reconcile_ts_ms") or 0,
+                "last_error": h_data.get("last_error"),
+            }
+        )
+        if bal_doc and bal_doc.get("data"):
+            balances_by_account.append(
+                {
+                    "account_id": str(acc.id),
+                    "exchange": acc.exchange,
+                    "env": acc.env,
+                    "label": acc.label,
+                    "balances": bal_doc.get("data"),
+                    "updated_at_ms": bal_doc.get("updated_at_ms"),
+                }
+            )
+        if wal_doc and isinstance(wal_doc.get("data"), list):
+            for w in wal_doc["data"]:
+                if isinstance(w, dict):
+                    all_wallets.append(
+                        {"account_id": str(acc.id), "exchange": acc.exchange, "env": acc.env, **w}
+                    )
+        if pos_doc and isinstance(pos_doc.get("data"), list):
+            for p in pos_doc["data"]:
+                if not isinstance(p, dict):
+                    continue
+                qty_val = p.get("contracts") or p.get("size") or "0"
+                try:
+                    if Decimal(str(qty_val)) == ZERO:
+                        continue
+                except Exception:
+                    continue
+                is_manual = bool(p.get("is_manual", not bool(p.get("bot_id"))))
+                exchange_positions.append(
+                    {
+                        "id": f"{acc.id}:{p.get('symbol')}:{p.get('side')}",
+                        "account_id": str(acc.id),
+                        "exchange": acc.exchange,
+                        "env": acc.env,
+                        "label": acc.label,
+                        **p,
+                        "size": str(qty_val),
+                        "is_manual": is_manual,
+                        "source": p.get("source")
+                        or ("👤 外部手动" if is_manual else "🤖 机器人执行"),
+                        "data_source": p.get("data_source") or f"{acc.exchange}_{acc.env}",
+                        "synced_at_ms": p.get("synced_at_ms") or pos_doc.get("updated_at_ms"),
+                    }
+                )
+        if ord_doc and isinstance(ord_doc.get("data"), list):
+            for o in ord_doc["data"]:
+                if not isinstance(o, dict):
+                    continue
+                oid = str(o.get("order_id") or "")
+                cid = str(o.get("client_order_id") or "")
+                if oid:
+                    seen_order_keys.add(oid)
+                if cid:
+                    seen_order_keys.add(cid)
+                is_manual = bool(o.get("is_manual", True))
+                exchange_open_orders.append(
+                    {
+                        "id": oid or cid or str(uuid.uuid4()),
+                        "order_id": oid,
+                        "exchange_account_id": str(acc.id),
+                        "exchange": acc.exchange,
+                        "env": acc.env,
+                        "label": acc.label,
+                        **o,
+                        "quantity": str(o.get("amount") or o.get("quantity") or "0"),
+                        "is_manual": is_manual,
+                        "source_label": o.get("source_label")
+                        or ("👤 外部手动" if is_manual else "🤖 机器人"),
+                        "data_source": o.get("data_source") or f"{acc.exchange}_{acc.env}",
+                        "synced_at_ms": o.get("synced_at_ms") or ord_doc.get("updated_at_ms"),
+                    }
+                )
+
+    merged_open = list(exchange_open_orders)
+    for local_ord in db_items:
+        if local_ord["status"] != "open":
+            continue
+        if (
+            local_ord.get("client_order_id") in seen_order_keys
+            or local_ord.get("exchange_order_id") in seen_order_keys
+        ):
+            continue
+        # 仅保留尚未被交易所同步覆盖的本地影子单或排队中指令
+        merged_open.append(
+            {
+                **local_ord,
+                "is_manual": False,
+                "source_label": "🏠 本地影子盘"
+                if local_ord.get("env") == "shadow"
+                else "⚡ 交易终端(待同步)",
+            }
+        )
+
     return success_response(
         {
-            "open_orders": [x for x in items if x["status"] == "open"],
-            "order_history": items,
+            "open_orders": merged_open,
+            "positions": exchange_positions,
+            "balances": balances_by_account,
+            "all_wallets": all_wallets,
+            "account_health": account_health,
+            "order_history": db_items,
         }
     )
 
