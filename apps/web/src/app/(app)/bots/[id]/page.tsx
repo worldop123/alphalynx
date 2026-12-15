@@ -133,11 +133,16 @@ export default function BotDetailPage(): ReactElement {
   const [cloning, setCloning] = useState(false);
   const [healing, setHealing] = useState(false);
 
-  const botStream = useConsoleChannel<{
-    status?: string;
-    equity_usdt?: string;
-    unrealized_pnl_usdt?: string;
-  }>(params.id ? `bot:${params.id}` : null);
+  const botStream = useConsoleChannel(params.id ? `bot:${params.id}` : null);
+  const botStreamPayload = useMemo(() => {
+    const raw = botStream.data;
+    if (!raw) return null;
+    const inner =
+      raw.payload && typeof raw.payload === "object"
+        ? (raw.payload as Record<string, unknown>)
+        : raw;
+    return inner;
+  }, [botStream.data]);
 
   useEffect(() => {
     if (!accessToken || !params.id) {
@@ -218,6 +223,58 @@ export default function BotDetailPage(): ReactElement {
 
   const botSymbol = liveBot?.symbol ?? "BTC/USDT:USDT";
   const botExchange = liveBot?.exchange ?? "okx";
+  const sanitizedBotSym = useMemo(() => botSymbol.replace(/[/:]/g, "-"), [botSymbol]);
+  const liveTickerStream = useConsoleChannel<{ last?: number }>(
+    `public:ticker.okx.${sanitizedBotSym}`
+  );
+  const liveTradesStream = useConsoleChannel<{
+    trades?: Array<{ id?: string; price: number; size?: number; amount?: number; side: "buy" | "sell"; timeLabel?: string }>;
+  }>(`public:trades.okx.${sanitizedBotSym}`);
+  const liveKlineStream = useConsoleChannel<{
+    bars?: Array<{ open_time_ms?: number; open?: number; high?: number; low?: number; close?: number }>;
+  }>(`public:kline.okx.${sanitizedBotSym}.15m`);
+
+  useEffect(() => {
+    const incoming = liveTradesStream.data?.trades;
+    if (Array.isArray(incoming) && incoming.length > 0) {
+      setRecentTrades(
+        incoming.slice(0, 16).map((t, idx) => ({
+          id: t.id ?? `rt-${String(idx)}`,
+          price: t.price,
+          size: t.size ?? t.amount ?? 0,
+          side: t.side === "sell" ? "sell" : "buy",
+          timeLabel: t.timeLabel ?? "",
+        }))
+      );
+    }
+  }, [liveTradesStream.data?.trades]);
+
+  const latestKlineBar = useMemo<KlineBar | null>(() => {
+    const streamBars = liveKlineStream.data?.bars;
+    const tail = Array.isArray(streamBars) && streamBars.length > 0 ? streamBars[streamBars.length - 1] : null;
+    const baseTail =
+      tail && typeof tail.open_time_ms === "number"
+        ? {
+            time: Math.floor(tail.open_time_ms / 1000),
+            open: tail.open ?? 0,
+            high: tail.high ?? 0,
+            low: tail.low ?? 0,
+            close: tail.close ?? 0,
+          }
+        : klineHistory[klineHistory.length - 1] ?? null;
+    if (!baseTail) return null;
+    const livePx = liveTickerStream.data?.last ?? 0;
+    if (Number.isFinite(livePx) && livePx > 0) {
+      return {
+        time: baseTail.time,
+        open: baseTail.open,
+        high: Math.max(baseTail.high, livePx),
+        low: Math.min(baseTail.low, livePx),
+        close: livePx,
+      };
+    }
+    return baseTail;
+  }, [klineHistory, liveKlineStream.data?.bars, liveTickerStream.data?.last]);
 
   useEffect(() => {
     setPageContext({
@@ -263,21 +320,24 @@ export default function BotDetailPage(): ReactElement {
     };
   }, [apiClient, botExchange, botSymbol]);
 
-  const statusNow = botStream.data?.status ?? liveBot?.status ?? "paused";
+  const statusNow = asStr(botStreamPayload?.status, liveBot?.status ?? "paused");
   const allocatedUsdt = Number(liveBot?.allocated_equity_usdt ?? 500);
-  const liveEquity = botStream.data?.equity_usdt
-    ? Number(botStream.data.equity_usdt)
+  const liveEquity = botStreamPayload?.equity_usdt
+    ? Number(botStreamPayload.equity_usdt)
     : Number(liveBot?.current_equity_usdt ?? allocatedUsdt);
-  const pnlUsdt = botStream.data?.unrealized_pnl_usdt
-    ? Number(botStream.data.unrealized_pnl_usdt)
+  const pnlUsdt = botStreamPayload?.unrealized_pnl_usdt
+    ? Number(botStreamPayload.unrealized_pnl_usdt)
     : Number(liveBot?.unrealized_pnl_usdt ?? liveEquity - allocatedUsdt);
   const netPnlSummary = liveBot?.net_pnl_summary;
   const estCloseNetUsdt = netPnlSummary
     ? Number(netPnlSummary.est_close_net_usdt)
     : pnlUsdt - Number(liveBot?.total_fees_usdt ?? 0) + Number(liveBot?.total_funding_usdt ?? 0);
   const breakevenPctHint = netPnlSummary?.breakeven_threshold_pct ?? "0.18";
-  const roiPct = Number(liveBot?.total_return_pct ?? 0);
-  const lastPrice = klineHistory[klineHistory.length - 1]?.close ?? 0;
+  const roiPct =
+    botStreamPayload?.equity_usdt && allocatedUsdt > 0
+      ? ((liveEquity - allocatedUsdt) / allocatedUsdt) * 100
+      : Number(liveBot?.total_return_pct ?? 0);
+  const lastPrice = latestKlineBar?.close ?? klineHistory[klineHistory.length - 1]?.close ?? 0;
 
   const stopLossPct = Number(liveBot?.strategy_params?.stop_loss_pct ?? 5);
   const takeProfitPct = Number(liveBot?.strategy_params?.take_profit_pct ?? 10);
@@ -706,6 +766,7 @@ export default function BotDetailPage(): ReactElement {
           {klineHistory.length > 0 ? (
             <KlineChart
               data={klineHistory}
+              latestBar={latestKlineBar}
               takeProfitPrice={tpPrice}
               stopLossPrice={slPrice}
               height={320}
@@ -721,7 +782,15 @@ export default function BotDetailPage(): ReactElement {
           <TradesTape trades={recentTrades} />
           <div className="lynx-glass rounded-2xl p-4">
             <h2 className="mb-2 text-xs font-bold">资金变化曲线</h2>
-            <EquityCurve data={equityPoints} height={160} />
+            <EquityCurve
+              data={equityPoints}
+              latestPoint={
+                liveEquity > 0
+                  ? { time: Math.floor(Number(botStreamPayload?.computed_at_ms ?? Date.now()) / 1000), value: liveEquity }
+                  : null
+              }
+              height={160}
+            />
           </div>
         </div>
       </div>

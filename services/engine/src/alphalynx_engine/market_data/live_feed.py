@@ -530,8 +530,143 @@ async def fetch_live_trades(
                                 }
                             )
                         return out
+                elif candidate == "bybit":
+                    category = "linear" if _is_perp(symbol) else "spot"
+                    r = await client.get(
+                        "https://api.bybit.com/v5/market/recent-trade",
+                        params={"category": category, "symbol": ex_sym, "limit": min(limit, 60)},
+                    )
+                    rows = (r.json().get("result", {}).get("list") or []) if r.status_code == 200 else []
+                    if rows:
+                        out = []
+                        for row in rows:
+                            ts_ms = int(row.get("time") or to_utc_ms(utc_now()))
+                            dt = datetime.fromtimestamp(ts_ms / 1000, tz=UTC).astimezone()
+                            out.append(
+                                {
+                                    "id": str(row.get("execId") or ts_ms),
+                                    "price": float(_d(row.get("price")) / divisor),
+                                    "size": float(_d(row.get("size"))),
+                                    "side": "buy" if str(row.get("side")).lower() == "buy" else "sell",
+                                    "timestamp_ms": ts_ms,
+                                    "timeLabel": dt.strftime("%H:%M:%S"),
+                                }
+                            )
+                        return out
             except Exception as exc:  # noqa: BLE001
                 logger.warning("live_trades_fetch_failed", exchange=candidate, symbol=symbol, error=str(exc))
+    finally:
+        if owns:
+            await client.aclose()
+    return []
+
+
+async def fetch_live_option_chain(
+    *,
+    exchange: str = "okx",
+    underlying: str = "BTC",
+    http_client: httpx.AsyncClient | None = None,
+) -> list[dict[str, Any]]:
+    """抓取真实期权链合约列表（行权价、到期天数 DTE、Delta、IV 与 USDT 买卖盘报价）。"""
+    owns = http_client is None
+    client = http_client or httpx.AsyncClient(timeout=6.0)
+    base = underlying.strip().upper().split("/")[0].split("-")[0] or "BTC"
+    uly = f"{base}-USD"
+    now_dt = datetime.now(UTC)
+    _ = exchange
+
+    try:
+        r_idx, r_sum, r_tik = await asyncio.gather(
+            client.get("https://www.okx.com/api/v5/market/index-tickers", params={"instId": uly}),
+            client.get("https://www.okx.com/api/v5/public/opt-summary", params={"uly": uly}),
+            client.get(
+                "https://www.okx.com/api/v5/market/tickers",
+                params={"instType": "OPTION", "uly": uly},
+            ),
+            return_exceptions=True,
+        )
+        idx_raw = _safe_json_get(r_idx)
+        spot_px = 0.0
+        if isinstance(idx_raw, dict) and idx_raw.get("data"):
+            spot_px = float(_d((idx_raw["data"][0] or {}).get("idxPx")))
+
+        tik_raw = _safe_json_get(r_tik)
+        tik_map: dict[str, dict[str, Any]] = {}
+        if isinstance(tik_raw, dict):
+            for t in tik_raw.get("data") or []:
+                iid = str(t.get("instId") or "")
+                if iid:
+                    tik_map[iid] = t
+
+        sum_raw = _safe_json_get(r_sum)
+        items_by_key: dict[tuple[str, float, str], dict[str, Any]] = {}
+        for row in (sum_raw.get("data") or []) if isinstance(sum_raw, dict) else []:
+            inst_id = str(row.get("instId") or "")
+            parts = inst_id.split("-")
+            if len(parts) < 5:
+                continue
+            uly_quote = parts[1].upper()
+            is_usdt_margined = "_UM" in uly_quote or "USDT" in uly_quote
+            exp_code = parts[2]
+            strike_str = parts[3]
+            cp = parts[4].upper()
+            try:
+                strike_val = float(strike_str)
+                exp_dt = datetime.strptime(exp_code, "%y%m%d").replace(hour=8, tzinfo=UTC)
+            except Exception:
+                continue
+            dte_days = max(1, int((exp_dt - now_dt).total_seconds() // 86400) + 1)
+            right = "call" if cp == "C" else "put"
+
+            trow = tik_map.get(inst_id, {})
+            fwd_px = spot_px or float(_d(row.get("fwdPx"))) or 1.0
+            mult = 1.0 if is_usdt_margined else fwd_px
+            raw_bid = float(_d(trow.get("bidPx")))
+            raw_ask = float(_d(trow.get("askPx")))
+            raw_last = float(_d(trow.get("last")))
+            raw_mark = float(_d(row.get("markPx")))
+            mark_val = raw_mark or raw_last or ((raw_bid + raw_ask) / 2.0 if (raw_bid > 0 and raw_ask > 0) else 0.0)
+            if mark_val <= 0:
+                mark_val = (0.002 * fwd_px) if is_usdt_margined else 0.002
+            bid_val = raw_bid if raw_bid > 0 else mark_val * 0.98
+            ask_val = raw_ask if raw_ask > 0 else mark_val * 1.02
+            mark_usdt = round(mark_val * mult, 2)
+            bid_usdt = round(bid_val * mult, 2)
+            ask_usdt = round(ask_val * mult, 2)
+            delta_val = float(_d(row.get("delta")))
+            if abs(delta_val) < 1e-6:
+                dist = (strike_val - fwd_px) / max(fwd_px, 1.0)
+                est_d = max(0.05, min(0.95, 0.5 - dist * 3.5))
+                delta_val = est_d if right == "call" else -(1.0 - est_d)
+            iv_pct = round(float(_d(row.get("markVol"))) * 100.0, 2)
+
+            dedupe_k = (exp_code, strike_val, cp)
+            candidate_item = {
+                "symbol": f"{base}-{exp_code}-{int(strike_val) if strike_val.is_integer() else strike_val}-{cp}",
+                "inst_id": inst_id,
+                "underlying": base,
+                "option_type": right,
+                "right": right,
+                "strike": strike_val,
+                "expiry_code": exp_code,
+                "dte_days": dte_days,
+                "delta": round(delta_val, 4),
+                "iv": iv_pct,
+                "mark_price": max(0.5, mark_usdt),
+                "bid": max(0.5, bid_usdt),
+                "ask": max(0.5, ask_usdt),
+                "spot_price": fwd_px,
+                "is_live": True,
+            }
+            # 优先使用标准币本位合约（与 CCXT OKX 统一下单标识兼容），无则保留 USD_UM
+            if dedupe_k not in items_by_key or not is_usdt_margined:
+                items_by_key[dedupe_k] = candidate_item
+        items = list(items_by_key.values())
+        if items:
+            items.sort(key=lambda x: (x["dte_days"], abs(x["strike"] - (spot_px or x["strike"]))))
+            return items
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("live_option_chain_fetch_failed", underlying=base, error=str(exc))
     finally:
         if owns:
             await client.aclose()

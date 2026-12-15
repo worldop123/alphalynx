@@ -498,6 +498,20 @@ export class AlphaLynxApiClient {
     return this.request(`/api/v1/exchange-accounts/funding-diagnosis?${sp.toString()}`);
   }
 
+  public async getAccountEquityCurve(range = "7d"): Promise<
+    ApiResponse<{
+      range: string;
+      points: Array<{
+        time: number;
+        value: number;
+        unrealized_pnl_usdt: number;
+        daily_pnl_usdt: number;
+      }>;
+    }>
+  > {
+    return this.request(`/api/v1/exchange-accounts/equity-curve?range=${encodeURIComponent(range)}`);
+  }
+
   public async getPublicRadarPreview(): Promise<ApiResponse<Record<string, unknown>>> {
     return this.request("/api/v1/realtime/public-radar-preview");
   }

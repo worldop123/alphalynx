@@ -39,8 +39,27 @@ import {
   MODE_CARDS,
   createBotSchema,
 } from "../../../../lib/console/data";
-import { useConsoleRealtime } from "../../../../lib/realtime/consoleContext";
+import { useConsoleChannel, useConsoleRealtime } from "../../../../lib/realtime/consoleContext";
 import { useAppStore } from "../../../../store/useAppStore";
+
+interface BackendStrategyMeta {
+  key: string;
+  name: string;
+  category: string;
+  supported_markets: string[];
+  risk_level: string;
+  min_capital_usdt: string;
+  guide_zh?: {
+    principle?: string;
+    applicable_market?: string;
+    risk?: string;
+    capital_advice?: string;
+  };
+  default_params?: Record<string, unknown>;
+  params_schema?: {
+    properties?: Record<string, { title?: string; description?: string; default?: unknown; type?: string }>;
+  };
+}
 
 const SHADOW_ACCOUNT_ID = "00000000-0000-0000-0000-000000000000";
 const DRAFT_STORAGE_KEY = "alphalynx_bot_wizard_draft_v1";
@@ -329,6 +348,19 @@ function CreateBotWizardInner(): ReactElement {
   const [launching, setLaunching] = useState<boolean>(false);
   const [pendingDraft, setPendingDraft] = useState<WizardDraftPayload | null>(null);
   const draftInitializedRef = useRef<boolean>(false);
+  const [strategyCatalog, setStrategyCatalog] = useState<BackendStrategyMeta[]>(() =>
+    ALL_17_STRATEGIES.map((s) => ({
+      key: s.code,
+      name: s.name,
+      category: s.category,
+      supported_markets: ["spot", "linear_perp", "inverse_perp"],
+      risk_level: "medium",
+      min_capital_usdt: String(s.minCapitalUsdt),
+      guide_zh: { principle: s.description },
+      default_params: {},
+    }))
+  );
+  const [strategySearch, setStrategySearch] = useState<string>("");
   const [fundingDiag, setFundingDiag] = useState<{
     sufficient: boolean;
     active_available_usdt: number;
@@ -342,9 +374,91 @@ function CreateBotWizardInner(): ReactElement {
     [templateId]
   );
 
-  const selectedStrategy = useMemo(
-    () => ALL_17_STRATEGIES.find((s) => s.code === strategyCode) ?? ALL_17_STRATEGIES[0],
-    [strategyCode]
+  const selectedStrategyMeta = useMemo(
+    () => strategyCatalog.find((s) => s.key === strategyCode) ?? strategyCatalog[0],
+    [strategyCatalog, strategyCode]
+  );
+  const selectedStrategy = useMemo(() => {
+    const f17 = ALL_17_STRATEGIES.find((s) => s.code === strategyCode);
+    if (f17) return f17;
+    const props = selectedStrategyMeta?.params_schema?.properties ?? {};
+    const derivedSchema = Object.entries(props).slice(0, 4).map(([k, v]) => ({
+      key: k,
+      label: v.title ?? k,
+      type: "number" as const,
+      defaultValue: v.default !== undefined ? asStr(v.default, "") : "",
+      tooltip: v.description ?? "",
+    }));
+    const fallbackItem = ALL_17_STRATEGIES[0];
+    return {
+      code: selectedStrategyMeta?.key ?? strategyCode,
+      name: selectedStrategyMeta?.name ?? strategyCode,
+      batch: fallbackItem?.batch ?? "MVP",
+      category: selectedStrategyMeta?.category ?? "quant",
+      riskLevel: fallbackItem?.riskLevel ?? "中",
+      markets: selectedStrategyMeta?.supported_markets ?? ["spot", "linear_perp"],
+      minCapitalUsdt: Number(selectedStrategyMeta?.min_capital_usdt ?? 50),
+      regime: fallbackItem?.regime ?? "全天候",
+      allowedModes: fallbackItem?.allowedModes ?? ["steady", "balanced", "aggressive"],
+      description: selectedStrategyMeta?.guide_zh?.principle ?? "后端全自动量化策略引擎实时托管执行",
+      principleSteps: fallbackItem?.principleSteps ?? [],
+      sampleBacktest: fallbackItem?.sampleBacktest ?? {
+        returnPct: 0,
+        annualizedPct: 0,
+        maxDrawdownPct: 0,
+        sharpe: 0,
+        winRatePct: 0,
+      },
+      paramSchema: derivedSchema,
+    };
+  }, [selectedStrategyMeta, strategyCode]);
+
+  const compatibleStrategies = useMemo(() => {
+    const q = strategySearch.trim().toLowerCase();
+    return strategyCatalog.filter((s) => {
+      const mOk =
+        !Array.isArray(s.supported_markets) ||
+        s.supported_markets.length === 0 ||
+        s.supported_markets.includes(marketType);
+      if (!mOk) return false;
+      if (!q) return true;
+      return (
+        s.name.toLowerCase().includes(q) ||
+        s.key.toLowerCase().includes(q) ||
+        s.category.toLowerCase().includes(q)
+      );
+    });
+  }, [marketType, strategyCatalog, strategySearch]);
+
+  const handleMarketTypeSwitch = useCallback(
+    (nextMt: "spot" | "linear_perp" | "inverse_perp" | "delivery" | "option") => {
+      setMarketType(nextMt);
+      const baseCoin = (symbol.split("/")[0]?.split("-")[0] ?? "BTC").toUpperCase();
+      if (nextMt === "spot") setSymbol(`${baseCoin}/USDT`);
+      else if (nextMt === "linear_perp") setSymbol(`${baseCoin}/USDT:USDT`);
+      else if (nextMt === "inverse_perp") setSymbol(`${baseCoin}/USD:${baseCoin}`);
+      else if (nextMt === "delivery") setSymbol(`${baseCoin}/USDT:261226`);
+      else setSymbol(`${baseCoin}-261225-95000-C`);
+
+      const cur = strategyCatalog.find((s) => s.key === strategyCode);
+      const supports =
+        cur && Array.isArray(cur.supported_markets) && cur.supported_markets.includes(nextMt);
+      if (!supports) {
+        const preferredOrder: Record<string, string[]> = {
+          option: ["covered_call", "cash_secured_put", "option_iron_condor", "option_volatility_arb"],
+          delivery: ["basis_arbitrage", "basis_rollover"],
+          inverse_perp: ["ai_autopilot_trader", "futures_grid", "trend_following"],
+          linear_perp: ["ai_autopilot_trader", "futures_grid", "funding_arbitrage", "trend_following"],
+          spot: ["spot_grid", "smart_dca", "ai_autopilot_trader"],
+        };
+        const candidates = preferredOrder[nextMt] ?? [];
+        const match =
+          candidates.find((k) => strategyCatalog.some((s) => s.key === k)) ??
+          strategyCatalog.find((s) => s.supported_markets.includes(nextMt))?.key;
+        if (match) setStrategyCode(match);
+      }
+    },
+    [strategyCatalog, strategyCode, symbol]
   );
 
   const activeAccount = useMemo(
@@ -353,6 +467,17 @@ function CreateBotWizardInner(): ReactElement {
   );
   const isShadowSelected = !activeAccount || activeAccount.env === "shadow" || accountId === SHADOW_ACCOUNT_ID;
   const activeExchange = isShadowSelected ? shadowExchange : activeAccount.exchange;
+  const liveCreateTickerCh = useMemo(
+    () => `public:ticker.${(activeExchange || "okx").toLowerCase()}.${symbol.replace(/[/:]/g, "-")}`,
+    [activeExchange, symbol]
+  );
+  const liveCreateTicker = useConsoleChannel<{ last?: number | string }>(liveCreateTickerCh);
+  useEffect(() => {
+    const px = Number(liveCreateTicker.data?.last ?? 0);
+    if (Number.isFinite(px) && px > 0) {
+      setLiveSpotPrice(px);
+    }
+  }, [liveCreateTicker.data]);
   const isMultiSymbolStrategy =
     strategyCode === "rebalance" || strategyCode === "stat_arb" || strategyCode === "funding_arbitrage";
   const isOptionsMode =
@@ -545,6 +670,14 @@ function CreateBotWizardInner(): ReactElement {
       exchange: "okx",
       env: "shadow",
     };
+    void apiClient
+      .listStrategies()
+      .then((res) => {
+        if (Array.isArray(res.data) && res.data.length > 0) {
+          setStrategyCatalog(res.data as unknown as BackendStrategyMeta[]);
+        }
+      })
+      .catch(() => {});
     if (!accessToken) {
       setAccountsList([shadowOption]);
       return;
@@ -894,8 +1027,29 @@ function CreateBotWizardInner(): ReactElement {
               ? selectedSymbols
               : [parsed.data.symbol];
 
+        const rawStratParams: Record<string, unknown> = {
+          ...(selectedStrategyMeta?.default_params ?? {}),
+          ...paramValues,
+          ...(strategyCode === "spot_grid" || strategyCode === "futures_grid"
+            ? { grid_count: gridCount, grid_range_pct: gridRangePct }
+            : {}),
+          stop_loss_pct: stopLossPct,
+          take_profit_pct: takeProfitPct,
+          margin_mode: marginMode,
+          post_only: postOnly,
+          atr_multiplier: Number(atrMult) || 2.2,
+        };
+        const allowedKeys = selectedStrategyMeta?.params_schema?.properties
+          ? new Set(Object.keys(selectedStrategyMeta.params_schema.properties))
+          : null;
+        const filteredStratParams = allowedKeys
+          ? Object.fromEntries(
+              Object.entries(rawStratParams).filter(([k]) => allowedKeys.has(k))
+            )
+          : rawStratParams;
+
         const created = await apiClient.createBot({
-          name: `${parsed.data.symbol.split("/")[0]?.split("-")[0] ?? "BOT"}-${selectedTemplate?.title.split("（")[0] ?? parsed.data.strategyCode}`,
+          name: `${parsed.data.symbol.split("/")[0]?.split("-")[0] ?? "BOT"}-${selectedStrategy.name.split("（")[0] ?? parsed.data.strategyCode}`,
           credential_id: matchedCredId,
           profile_id: profileId,
           exchange: activeExchange,
@@ -921,16 +1075,7 @@ function CreateBotWizardInner(): ReactElement {
           dynamic_position_config: dynamicHarvest,
           notification_mode: "smart_summary",
           strategy_code: parsed.data.strategyCode,
-          strategy_params: {
-            ...paramValues,
-            grid_count: gridCount,
-            grid_range_pct: gridRangePct,
-            stop_loss_pct: stopLossPct,
-            take_profit_pct: takeProfitPct,
-            margin_mode: marginMode,
-            post_only: postOnly,
-            atr_multiplier: Number(atrMult) || 2.2,
-          },
+          strategy_params: filteredStratParams,
           allocated_equity_usdt: String(parsed.data.allocatedCapitalUsdt),
         });
         await apiClient.startBot(created.data.id);
@@ -971,7 +1116,7 @@ function CreateBotWizardInner(): ReactElement {
         ...(credId ? { credential_id: credId } : {}),
         allocated_equity_usdt: allocatedUsdt || "500",
         trading_mode: tradingMode === "custom" ? "ai_managed" : tradingMode,
-        market_type: marketType === "spot" ? "spot" : "linear_perp",
+        market_type: marketType,
         auto_start: true,
       });
       const botObj = (res.data as { bot?: { id?: string; name?: string } }).bot;
@@ -1149,7 +1294,7 @@ function CreateBotWizardInner(): ReactElement {
                   key={mt.id}
                   type="button"
                   onClick={() => {
-                    setMarketType(mt.id);
+                    handleMarketTypeSwitch(mt.id);
                   }}
                   className={`min-h-[36px] rounded-lg border px-3 text-xs font-medium transition ${
                     marketType === mt.id
@@ -1503,6 +1648,53 @@ function CreateBotWizardInner(): ReactElement {
               ))}
             </div>
 
+            {/* 全部量化策略选择（按当前市场类型自动筛选适配） */}
+            <div className="space-y-2 rounded-xl border border-[var(--lynx-glass-border)] bg-[var(--lynx-surface)]/45 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[#00E5FF]">
+                  全部量化策略库（当前市场可用 {compatibleStrategies.length} / 共 {strategyCatalog.length} 种）
+                </span>
+                <input
+                  type="text"
+                  value={strategySearch}
+                  onChange={(e) => {
+                    setStrategySearch(e.target.value);
+                  }}
+                  placeholder="搜索策略名或代码（如 期权 / 费率 / 网格 / AI）..."
+                  className="h-8 w-full rounded-lg border border-[var(--lynx-glass-border)] bg-[var(--lynx-bg)] px-2.5 text-xs text-[var(--lynx-text)] sm:w-64"
+                />
+              </div>
+              <select
+                value={strategyCode}
+                onChange={(e) => {
+                  setStrategyCode(e.target.value);
+                }}
+                className="min-h-[42px] w-full rounded-xl border border-[var(--lynx-glass-border)] bg-[var(--lynx-bg)] px-3 py-2 text-xs font-medium text-[var(--lynx-text)]"
+              >
+                {compatibleStrategies.map((s) => (
+                  <option key={s.key} value={s.key}>
+                    {s.name} ({s.key}) · 最低 {s.min_capital_usdt}U · {s.category}
+                  </option>
+                ))}
+              </select>
+              {selectedStrategyMeta ? (
+                <div className="rounded-lg bg-[var(--lynx-bg)]/60 px-3 py-2 text-[11px] leading-relaxed text-[var(--lynx-text-muted)]">
+                  <span className="font-semibold text-[var(--lynx-text)]">{selectedStrategyMeta.name}</span>：
+                  {selectedStrategyMeta.guide_zh?.principle ?? selectedStrategy.description}
+                  <div className="mt-1 flex flex-wrap gap-1.5">
+                    {selectedStrategyMeta.supported_markets.map((sm) => (
+                      <span
+                        key={sm}
+                        className="rounded border border-[var(--lynx-glass-border)] px-1.5 py-0.5 text-[10px]"
+                      >
+                        {sm}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+
             {/* 推荐方案直观开关：智能收割与净利保护 */}
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#16C784]/35 bg-[#16C784]/10 p-3 text-xs">
               <div>
@@ -1612,9 +1804,9 @@ function CreateBotWizardInner(): ReactElement {
                       }}
                       className="min-h-[44px] w-full rounded-xl border border-[var(--lynx-glass-border)] bg-[var(--lynx-surface)] px-3 py-2 text-[var(--lynx-text)]"
                     >
-                      {ALL_17_STRATEGIES.map((s) => (
-                        <option key={s.code} value={s.code}>
-                          {s.name}
+                      {compatibleStrategies.map((s) => (
+                        <option key={s.key} value={s.key}>
+                          {s.name} ({s.key})
                         </option>
                       ))}
                     </select>
@@ -1705,7 +1897,7 @@ function CreateBotWizardInner(): ReactElement {
                   />
                 </div>
 
-                {selectedStrategy?.paramSchema.slice(0, 3).map((field) => {
+                {selectedStrategy.paramSchema.slice(0, 3).map((field) => {
                   const val = paramValues[field.key] ?? String(field.defaultValue);
                   return (
                     <div key={field.key}>

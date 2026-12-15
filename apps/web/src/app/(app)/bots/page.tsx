@@ -35,6 +35,10 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useState, type ReactElement } from "react";
 import { useConsoleChannel, useConsoleRealtime } from "../../../lib/realtime/consoleContext";
+import {
+  mergeUserStreamEvent,
+  type UserStreamSnapshot,
+} from "../../../lib/realtime/userStreamMerge";
 import { useAppStore } from "../../../store/useAppStore";
 
 type BotStatusType = "running" | "paused" | "stopped";
@@ -105,6 +109,7 @@ export default function BotsListPage(): ReactElement {
   const router = useRouter();
   const { toast } = useLynxToast();
   const { apiClient } = useConsoleRealtime();
+  const userId = useAppStore((s) => s.userId);
   const accessToken = useAppStore((s) => s.accessToken);
   const setPageContext = useAppStore((s) => s.setPageContext);
 
@@ -120,9 +125,67 @@ export default function BotsListPage(): ReactElement {
   const [batchLoading, setBatchLoading] = useState(false);
 
   const firstBotId = bots[0]?.id;
-  const botStream = useConsoleChannel<{ bot_id?: string; equity_usdt?: string }>(
-    firstBotId ? `bot:${firstBotId}` : null
+  const botStream = useConsoleChannel(firstBotId ? `bot:${firstBotId}` : null);
+  const userStream = useConsoleChannel<UserStreamSnapshot>(
+    accessToken && userId && userId !== "demo-user-001" ? `user:${userId}` : null,
+    { mergeFn: mergeUserStreamEvent }
   );
+  const quotesStream = useConsoleChannel<{
+    quotes?: Array<{ base?: string; symbol?: string; price?: number }>;
+  }>("public:market.quotes");
+
+  useEffect(() => {
+    const raw = botStream.data;
+    if (!raw) return;
+    const payload = (raw.payload && typeof raw.payload === "object"
+      ? raw.payload
+      : raw) as Record<string, unknown>;
+    const bid = asStr(payload.bot_id ?? raw.bot_id, "");
+    const nextEq = Number(payload.equity_usdt ?? 0);
+    const nextUpnl = Number(payload.unrealized_pnl_usdt ?? 0);
+    if (!bid || !(nextEq > 0)) return;
+    setBots((prev) =>
+      prev.map((b) =>
+        b.id !== bid
+          ? b
+          : {
+              ...b,
+              pnlUsdt: nextUpnl,
+              roiPct: b.allocatedUsdt > 0 ? ((nextEq - b.allocatedUsdt) / b.allocatedUsdt) * 100 : b.roiPct,
+              sparkline: [...b.sparkline.slice(-11), nextEq],
+            }
+      )
+    );
+  }, [botStream.data]);
+
+  useEffect(() => {
+    const accs = userStream.data?.accounts;
+    if (!Array.isArray(accs) || accs.length === 0) return;
+    const posByBot = new Map<string, number>();
+    for (const acc of accs) {
+      for (const p of acc.positions ?? []) {
+        const bid = asStr(p.bot_id, "");
+        const upnl = Number(p.unrealized_pnl_usdt ?? p.gross_unrealized_pnl_usdt ?? 0);
+        if (bid && Number.isFinite(upnl)) {
+          posByBot.set(bid, (posByBot.get(bid) ?? 0) + upnl);
+        }
+      }
+    }
+    if (posByBot.size === 0) return;
+    setBots((prev) =>
+      prev.map((b) => {
+        const upnl = posByBot.get(b.id);
+        if (upnl === undefined) return b;
+        const eq = b.allocatedUsdt + upnl;
+        return {
+          ...b,
+          pnlUsdt: upnl,
+          roiPct: b.allocatedUsdt > 0 ? (upnl / b.allocatedUsdt) * 100 : b.roiPct,
+          sparkline: [...b.sparkline.slice(-11), eq],
+        };
+      })
+    );
+  }, [userStream.data, quotesStream.data]);
 
   useEffect(() => {
     setPageContext({ route: "/bots", title: "我的交易机器人" });

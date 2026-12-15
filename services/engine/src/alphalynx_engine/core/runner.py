@@ -1208,7 +1208,12 @@ class BotWorkerManager:
                             order_type=otype_map.get(rec.order_type, OrderTriggerType.LIMIT),
                             amount=rec.quantity,
                             price=rec.price,
-                            stop_price=rec.stop_price or rec.sl_price,
+                            stop_price=rec.stop_price,
+                            trigger_price=(
+                                (rec.stop_price or rec.sl_price)
+                                if rec.order_type == "conditional"
+                                else None
+                            ),
                             client_order_id=rec.client_order_id,
                         )
                         created = await adapter.create_order(req)

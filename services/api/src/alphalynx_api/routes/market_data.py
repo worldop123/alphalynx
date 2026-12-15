@@ -126,6 +126,25 @@ async def _kv_set_json(kv_store: Any, key: str, value: Any, ttl_seconds: int) ->
         logger.debug("market_kv_cache_write_failed", key=key, error_type=type(exc).__name__)
 
 
+async def _register_hot_watch(kv_store: Any, exchange: str, symbol: str) -> None:
+    """将前端正在浏览的币对写入 Redis 热点监听表，驱动 market-data 每秒高频推流。"""
+    if kv_store is None:
+        return
+    raw_redis = getattr(kv_store, "_redis", None)
+    if raw_redis is None or not hasattr(raw_redis, "hset"):
+        return
+    ex = exchange.strip().lower() or "okx"
+    sym = symbol.strip().upper()
+    if not sym:
+        return
+    try:
+        import time
+
+        await raw_redis.hset("market:hot_watch", f"{ex}|{sym}", str(time.time()))
+    except Exception:
+        pass
+
+
 @router.get("/quotes", response_model=ApiResponse[dict[str, Any]])
 async def get_live_market_quotes(request: Request) -> ApiResponse[dict[str, Any]]:
     """获取全市场主流币种多所实时行情汇总（优先读 Redis，缓存缺失时实时向交易所抓取）。"""
@@ -247,6 +266,10 @@ async def query_klines(
 ) -> ApiResponse[list[dict[str, Any]]]:
     """查询 TimescaleDB ohlcv 超表中的 K 线历史（DB 无记录时自动向交易所实时回源）。"""
     ex_norm = exchange.strip().lower()
+    kv = getattr(request.app.state, "market_kv_store", None) or getattr(
+        request.app.state, "kv_store", None
+    )
+    await _register_hot_watch(kv, ex_norm, symbol)
     stmt = select(OhlcvBar).where(
         OhlcvBar.exchange == ex_norm,
         OhlcvBar.symbol == symbol,
@@ -259,26 +282,36 @@ async def query_klines(
     rows = (await session.scalars(stmt.order_by(OhlcvBar.open_time.desc()).limit(limit))).all()
     ordered = list(reversed(rows))
     if ordered:
-        return success_response(
-            [
-                _json_safe(
-                    {
-                        "open_time_ms": int(bar.open_time.timestamp() * 1000),
-                        "open": bar.open,
-                        "high": bar.high,
-                        "low": bar.low,
-                        "close": bar.close,
-                        "volume": bar.volume,
-                        "is_closed": bar.is_closed,
-                    }
-                )
-                for bar in ordered
-            ]
+        out_bars = [
+            _json_safe(
+                {
+                    "open_time_ms": int(bar.open_time.timestamp() * 1000),
+                    "open": bar.open,
+                    "high": bar.high,
+                    "low": bar.low,
+                    "close": bar.close,
+                    "volume": bar.volume,
+                    "is_closed": bar.is_closed,
+                }
+            )
+            for bar in ordered
+        ]
+        # 若 Redis 缓存拥有更鲜活的未收盘 K 线，则合并覆盖尾部 K 线
+        fresh_kline = await _read_redis_latest(
+            kv, data_type="kline", exchange=ex_norm, symbol=symbol, timeframe=timeframe
         )
-
-    kv = getattr(request.app.state, "market_kv_store", None) or getattr(
-        request.app.state, "kv_store", None
-    )
+        fresh_bars = fresh_kline.get("bars") if isinstance(fresh_kline, dict) else None
+        if isinstance(fresh_bars, list) and fresh_bars:
+            by_ts = {int(b["open_time_ms"]): b for b in out_bars if "open_time_ms" in b}
+            for fb in fresh_bars:
+                if isinstance(fb, dict) and fb.get("open_time_ms") is not None:
+                    by_ts[int(fb["open_time_ms"])] = {
+                        **fb,
+                        "is_closed": bool(fb.get("is_closed", False)),
+                    }
+            merged = [by_ts[ts] for ts in sorted(by_ts.keys())][-limit:]
+            return success_response(merged)
+        return success_response(out_bars)
     cache_key = _latest_redis_key("klines_rest", ex_norm, symbol, timeframe)
     cached_klines = await _kv_get_json(kv, cache_key)
     if isinstance(cached_klines, list) and cached_klines:
@@ -320,6 +353,7 @@ async def get_latest_ticker(
     kv = getattr(request.app.state, "market_kv_store", None) or getattr(
         request.app.state, "kv_store", None
     )
+    await _register_hot_watch(kv, exchange, symbol)
     data = await _read_redis_latest(kv, data_type="ticker", exchange=exchange, symbol=symbol)
     if data is not None:
         return success_response(data)
@@ -355,6 +389,14 @@ async def get_live_orderbook(
     kv = getattr(request.app.state, "market_kv_store", None) or getattr(
         request.app.state, "kv_store", None
     )
+    await _register_hot_watch(kv, exchange, symbol)
+    stream_latest = await _read_redis_latest(
+        kv, data_type="orderbook", exchange=exchange, symbol=symbol
+    )
+    if isinstance(stream_latest, dict) and (
+        stream_latest.get("bids") or stream_latest.get("asks")
+    ):
+        return success_response(stream_latest)
     cache_key = _latest_redis_key("orderbook_rest", exchange, symbol)
     cached = await _kv_get_json(kv, cache_key)
     if isinstance(cached, dict) and (cached.get("bids") or cached.get("asks")):
@@ -362,7 +404,7 @@ async def get_live_orderbook(
     live_feed = importlib.import_module("alphalynx_engine.market_data.live_feed")
     book = await live_feed.fetch_live_orderbook(exchange=exchange, symbol=symbol, limit=limit)
     if book.get("bids") or book.get("asks"):
-        await _kv_set_json(kv, cache_key, book, 5)
+        await _kv_set_json(kv, cache_key, book, 3)
     return success_response(book)
 
 
@@ -377,6 +419,10 @@ async def get_live_trades(
     kv = getattr(request.app.state, "market_kv_store", None) or getattr(
         request.app.state, "kv_store", None
     )
+    await _register_hot_watch(kv, exchange, symbol)
+    stream_latest = await _read_redis_latest(kv, data_type="trade", exchange=exchange, symbol=symbol)
+    if isinstance(stream_latest, dict) and isinstance(stream_latest.get("trades"), list) and stream_latest["trades"]:
+        return success_response(stream_latest["trades"][:limit])
     cache_key = _latest_redis_key("trades_rest", exchange, symbol)
     cached = await _kv_get_json(kv, cache_key)
     if isinstance(cached, list) and cached:
@@ -384,7 +430,7 @@ async def get_live_trades(
     live_feed = importlib.import_module("alphalynx_engine.market_data.live_feed")
     trades = await live_feed.fetch_live_trades(exchange=exchange, symbol=symbol, limit=limit)
     if trades:
-        await _kv_set_json(kv, cache_key, trades, 5)
+        await _kv_set_json(kv, cache_key, trades, 3)
     return success_response(trades[:limit])
 
 
@@ -843,11 +889,83 @@ async def get_options_ladder(
         expiry_bucket, 4
     )
     bucket_labels = {
-        "this_week": "本周五到期",
-        "next_week": "下周五到期",
-        "this_month": "本月底到期",
-        "next_quarter": "下季度到期",
+        "this_week": "近期到期（本周）",
+        "next_week": "下周期到期",
+        "this_month": "本月到期",
+        "next_quarter": "季度到期",
     }
+    target_opt = "put" if option_type.lower() == "put" else "call"
+    # 优先从真实交易所实时抓取期权链合约（支持实时买卖盘报价、Delta、IV）
+    kv = getattr(request.app.state, "market_kv_store", None) or getattr(
+        request.app.state, "kv_store", None
+    )
+    live_chain = await _kv_get_json(kv, f"market:latest:option_chain:{base_u}")
+    if not isinstance(live_chain, list) or not live_chain:
+        live_feed = importlib.import_module("alphalynx_engine.market_data.live_feed")
+        live_chain = await live_feed.fetch_live_option_chain(
+            exchange="okx", underlying=base_u
+        )
+        if live_chain:
+            await _kv_set_json(kv, f"market:latest:option_chain:{base_u}", live_chain, 20)
+
+    if isinstance(live_chain, list) and live_chain:
+        filtered = [c for c in live_chain if str(c.get("option_type")).lower() == target_opt]
+        # 按到期天数分组选出最贴近所选 bucket 的到期日
+        expiries = sorted({int(c.get("dte_days") or 7) for c in filtered})
+        if expiries:
+            chosen_dte = min(expiries, key=lambda d: abs(d - bucket_days))
+            bucket_contracts = [c for c in filtered if int(c.get("dte_days") or 0) == chosen_dte]
+            live_spot = float(bucket_contracts[0].get("spot_price") or spot_px or 0)
+            if live_spot > 0:
+                spot_px = live_spot
+            bucket_contracts.sort(key=lambda c: abs(float(c.get("strike") or 0) - spot_px))
+            top_contracts = sorted(bucket_contracts[:7], key=lambda c: float(c.get("strike") or 0))
+            contracts_out: list[dict[str, Any]] = []
+            for c in top_contracts:
+                strike = float(c["strike"])
+                premium = float(c.get("mark_price") or c.get("ask") or 1.0)
+                delta_abs = min(0.98, max(0.02, abs(float(c.get("delta") or 0.3))))
+                if abs(strike - spot_px) / max(spot_px, 1e-6) < 0.015:
+                    moneyness = "平值 ATM"
+                elif (target_opt == "call" and strike < spot_px) or (
+                    target_opt == "put" and strike > spot_px
+                ):
+                    moneyness = "价内 ITM"
+                else:
+                    moneyness = "虚值 OTM"
+                breakeven = round(
+                    strike + premium if target_opt == "call" else strike - premium, 2
+                )
+                contracts_out.append(
+                    {
+                        "symbol": str(c["symbol"]),
+                        "inst_id": str(c.get("inst_id") or c["symbol"]),
+                        "strike": strike,
+                        "option_type": target_opt,
+                        "moneyness": moneyness,
+                        "est_delta": round(delta_abs, 2),
+                        "iv": float(c.get("iv") or 0),
+                        "implied_win_prob_pct": round((1.0 - delta_abs) * 100.0, 1),
+                        "premium_usdt": round(premium, 2),
+                        "bid_usdt": float(c.get("bid") or premium),
+                        "ask_usdt": float(c.get("ask") or premium),
+                        "breakeven_price": breakeven,
+                        "dte_days": int(c.get("dte_days") or chosen_dte),
+                        "expiry_label": f"{bucket_labels.get(expiry_bucket, '近期到期')} ({c.get('expiry_code')})",
+                        "is_live": True,
+                    }
+                )
+            if contracts_out:
+                return success_response(
+                    {
+                        "underlying": base_u,
+                        "spot_price": spot_px,
+                        "expiry_bucket": expiry_bucket,
+                        "expiry_label": contracts_out[0]["expiry_label"],
+                        "contracts": contracts_out,
+                    }
+                )
+
     expiry_date_code = {
         "this_week": "261218",
         "next_week": "261225",

@@ -293,7 +293,7 @@ async def test_market_data_bus_and_centrifugo_bridge() -> None:
 
     commands = captured_batches[0]["commands"]
     assert len(commands) == 4
-    first_data = commands[0]["params"]["data"]
+    first_data = (commands[0].get("publish") or commands[0].get("params"))["data"]
     assert first_data["is_simulated"] is True
     assert first_data["seq"] == 1
     assert first_data["payload"]["last_price"] == "95000.50"

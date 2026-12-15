@@ -14,7 +14,7 @@ from typing import Any
 from urllib.parse import urlencode
 
 import httpx
-from alphalynx_shared.enums import AccountEnvironment, MarketType
+from alphalynx_shared.enums import AccountEnvironment, MarketType, OrderSide
 from alphalynx_shared.types import HUNDRED, ONE, ZERO, from_utc_ms, utc_now
 
 from alphalynx_engine.exchanges.ccxt_adapter import CcxtAdapter, _to_dec, _to_dec_req, _to_dt
@@ -253,7 +253,42 @@ class BinanceAdapter(CcxtAdapter):
 
     async def fetch_balance(self, account_type: str | None = None) -> dict[str, BalanceItem]:
         if not self.use_papi and account_type != "papi":
-            return await super().fetch_balance(account_type)
+            balances = await super().fetch_balance(account_type)
+            if self.account_scope in {"spot", "default"} and account_type in {None, "spot", "default"}:
+                try:
+                    f_rows = await self._binance_request("usdm", "GET", "/fapi/v2/balance", signed=True)
+                    if isinstance(f_rows, list):
+                        for row in f_rows:
+                            ccy = str(row.get("asset") or "").upper()
+                            bal = _to_dec_req(row.get("balance"), ZERO)
+                            avail = _to_dec_req(row.get("availableBalance"), bal)
+                            upnl = _to_dec_req(row.get("crossUnPnl"), ZERO)
+                            if not ccy or (bal <= ZERO and upnl == ZERO):
+                                continue
+                            used = max(ZERO, bal - avail)
+                            eq = bal + upnl
+                            existing = balances.get(ccy)
+                            if existing is not None:
+                                balances[ccy] = BalanceItem(
+                                    currency=ccy,
+                                    free=existing.free + avail,
+                                    used=existing.used + used,
+                                    total=existing.total + bal,
+                                    equity=(existing.equity or existing.total) + eq,
+                                    unrealized_pnl=existing.unrealized_pnl + upnl,
+                                )
+                            else:
+                                balances[ccy] = BalanceItem(
+                                    currency=ccy,
+                                    free=avail,
+                                    used=used,
+                                    total=bal,
+                                    equity=eq,
+                                    unrealized_pnl=upnl,
+                                )
+                except Exception:
+                    pass
+            return balances
 
         rows = await self._binance_request("papi", "GET", "/papi/v1/balance", signed=True)
         result: dict[str, BalanceItem] = {}
@@ -374,7 +409,94 @@ class BinanceAdapter(CcxtAdapter):
                     )
                 )
             return items
+        if self.account_scope in {"spot", "default"}:
+            # Spot 默认账户同时同步 USD-M Futures 真实持仓，避免单一 Key 绑定漏掉永续仓位
+            items: list[PositionItem] = []
+            try:
+                f_rows = await self._binance_request("usdm", "GET", "/fapi/v2/positionRisk", signed=True)
+                for pos in f_rows if isinstance(f_rows, list) else []:
+                    amt = _to_dec_req(pos.get("positionAmt"), ZERO)
+                    if amt == ZERO:
+                        continue
+                    raw_sym = str(pos.get("symbol") or "")
+                    sym = (
+                        f"{raw_sym[:-4]}/USDT:USDT"
+                        if raw_sym.endswith("USDT")
+                        else (f"{raw_sym[:-4]}/USDC:USDC" if raw_sym.endswith("USDC") else raw_sym)
+                    )
+                    if symbols and sym not in symbols:
+                        continue
+                    pos_side = str(pos.get("positionSide") or "BOTH").upper()
+                    resolved_side = (
+                        pos_side.lower()
+                        if pos_side in {"LONG", "SHORT"}
+                        else ("long" if amt > ZERO else "short")
+                    )
+                    items.append(
+                        PositionItem(
+                            symbol=sym,
+                            side=resolved_side,
+                            contracts=abs(amt),
+                            notional=abs(_to_dec_req(pos.get("notional"))),
+                            entry_price=_to_dec_req(pos.get("entryPrice")),
+                            mark_price=_to_dec_req(pos.get("markPrice")),
+                            liquidation_price=_to_dec(pos.get("liquidationPrice")),
+                            leverage=_to_dec_req(pos.get("leverage"), ONE),
+                            margin_mode=(
+                                MarginMode.ISOLATED
+                                if str(pos.get("marginType") or "").lower() == "isolated"
+                                else MarginMode.CROSS
+                            ),
+                            unrealized_pnl=_to_dec_req(pos.get("unRealizedProfit")),
+                            margin=_to_dec_req(pos.get("isolatedMargin")),
+                            timestamp=_to_dt(pos.get("updateTime")),
+                        )
+                    )
+            except Exception:
+                pass
+            return items
         return await super().fetch_positions(symbols)
+
+    async def fetch_all_open_orders(self, symbol: str | None = None) -> list[OrderInfo]:
+        """聚合查询 Binance Spot 与 USD-M Futures 真实未成交挂单。"""
+        orders = await self.fetch_open_orders(symbol)
+        seen_ids = {o.order_id for o in orders}
+        if self.account_scope in {"spot", "default"}:
+            try:
+                params = {"symbol": self._to_binance_symbol(symbol)} if symbol else {}
+                f_rows = await self._binance_request("usdm", "GET", "/fapi/v1/openOrders", params=params, signed=True)
+                for row in f_rows if isinstance(f_rows, list) else []:
+                    oid = str(row.get("orderId") or "")
+                    if not oid or oid in seen_ids:
+                        continue
+                    seen_ids.add(oid)
+                    raw_sym = str(row.get("symbol") or "")
+                    sym = f"{raw_sym[:-4]}/USDT:USDT" if raw_sym.endswith("USDT") else raw_sym
+                    orig_qty = _to_dec_req(row.get("origQty"), ZERO)
+                    exec_qty = _to_dec_req(row.get("executedQty"), ZERO)
+                    orders.append(
+                        OrderInfo(
+                            order_id=oid,
+                            client_order_id=row.get("clientOrderId"),
+                            symbol=sym,
+                            side=OrderSide.SELL if str(row.get("side") or "").upper() == "SELL" else OrderSide.BUY,
+                            order_type=str(row.get("type") or "limit").lower(),
+                            status="open",
+                            amount=orig_qty,
+                            filled=exec_qty,
+                            remaining=max(ZERO, orig_qty - exec_qty),
+                            price=_to_dec(row.get("price")),
+                            average_price=_to_dec(row.get("avgPrice")),
+                            stop_price=_to_dec(row.get("stopPrice")),
+                            created_at=_to_dt(row.get("time")),
+                            updated_at=_to_dt(row.get("updateTime")),
+                            reduce_only=bool(row.get("reduceOnly")),
+                            raw=dict(row),
+                        )
+                    )
+            except Exception:
+                pass
+        return orders
 
     async def create_order(self, request: OrderRequest) -> OrderInfo:
         if not self.use_papi and self.account_scope != "eapi":

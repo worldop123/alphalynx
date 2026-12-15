@@ -34,6 +34,10 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } 
 import { AmountUnitInput } from "../../../components/AmountUnitInput";
 import { SymbolSelector, type MarketCatalogItem } from "../../../components/SymbolSelector";
 import { useConsoleChannel, useConsoleRealtime } from "../../../lib/realtime/consoleContext";
+import {
+  mergeUserStreamEvent,
+  type UserStreamSnapshot,
+} from "../../../lib/realtime/userStreamMerge";
 import { useAppStore } from "../../../store/useAppStore";
 
 interface TerminalAccountLeg {
@@ -134,11 +138,101 @@ export default function LynxTerminalPage(): ReactElement {
   const [accounts, setAccounts] = useState<TerminalAccountLeg[]>([]);
   const [orders, setOrders] = useState<TerminalOrderItem[]>([]);
 
-  const activeTickerSub = useConsoleChannel<{ last?: number }>(
-    `public:ticker.okx.${selectedSymbol.replace(/[/:]/g, "-")}`
+  const sanitizedChannelSym = useMemo(
+    () => selectedSymbol.replace(/[/:]/g, "-"),
+    [selectedSymbol]
   );
+  const activeTickerSub = useConsoleChannel<{ last?: number; symbol?: string }>(
+    `public:ticker.okx.${sanitizedChannelSym}`
+  );
+  const activeOrderbookSub = useConsoleChannel<{
+    bids?: Array<{ price: number; size: number } | [number, number]>;
+    asks?: Array<{ price: number; size: number } | [number, number]>;
+  }>(`public:orderbook.okx.${sanitizedChannelSym}`);
+  const activeTradesSub = useConsoleChannel<{ trades?: TapeTrade[] }>(
+    `public:trades.okx.${sanitizedChannelSym}`
+  );
+  const activeKlineSub = useConsoleChannel<{
+    bars?: Array<{ open_time_ms?: number; open?: number; high?: number; low?: number; close?: number }>;
+  }>(`public:kline.okx.${sanitizedChannelSym}.15m`);
+  const quotesSub = useConsoleChannel<{ quotes?: LiveTerminalQuote[] }>("public:market.quotes");
+
+  useEffect(() => {
+    const incomingQuotes = quotesSub.data?.quotes;
+    if (Array.isArray(incomingQuotes) && incomingQuotes.length > 0) {
+      setLiveQuotes(incomingQuotes);
+    }
+  }, [quotesSub.data?.quotes]);
+
+  useEffect(() => {
+    const ob = activeOrderbookSub.data;
+    if (!ob || (!Array.isArray(ob.bids) && !Array.isArray(ob.asks))) return;
+    let cumBid = 0;
+    const bids: DepthLevel[] = (ob.bids ?? []).map((b) => {
+      const price = Array.isArray(b) ? b[0] : b.price;
+      const size = Array.isArray(b) ? b[1] : b.size;
+      cumBid += size;
+      return { price, size, total: Number(cumBid.toFixed(4)) };
+    });
+    let cumAsk = 0;
+    const asks: DepthLevel[] = (ob.asks ?? []).map((a) => {
+      const price = Array.isArray(a) ? a[0] : a.price;
+      const size = Array.isArray(a) ? a[1] : a.size;
+      cumAsk += size;
+      return { price, size, total: Number(cumAsk.toFixed(4)) };
+    });
+    if (bids.length > 0 || asks.length > 0) {
+      setDepthData({ bids, asks });
+    }
+  }, [activeOrderbookSub.data]);
+
+  useEffect(() => {
+    const incomingTrades = activeTradesSub.data?.trades;
+    if (Array.isArray(incomingTrades) && incomingTrades.length > 0) {
+      setTradesData(
+        incomingTrades.slice(0, 20).map((t, idx) => ({
+          id: t.id || `rt-${String(idx)}`,
+          price: t.price,
+          size: t.size,
+          side: t.side === "sell" ? "sell" : "buy",
+          timeLabel: t.timeLabel,
+        }))
+      );
+    }
+  }, [activeTradesSub.data?.trades]);
+
   const baseMarketRow = liveQuotes.find((r) => r.symbol === selectedSymbol);
   const refPrice = Number(activeTickerSub.data?.last ?? baseMarketRow?.price ?? (priceInput || "0"));
+
+  const latestKlineBar = useMemo<KlineBar | null>(() => {
+    const streamBars = activeKlineSub.data?.bars;
+    const tail =
+      Array.isArray(streamBars) && streamBars.length > 0
+        ? streamBars[streamBars.length - 1]
+        : null;
+    const baseTail =
+      tail && typeof tail.open_time_ms === "number"
+        ? {
+            time: Math.floor(tail.open_time_ms / 1000),
+            open: tail.open ?? 0,
+            high: tail.high ?? 0,
+            low: tail.low ?? 0,
+            close: tail.close ?? 0,
+          }
+        : klines[klines.length - 1] ?? null;
+    if (!baseTail) return null;
+    const livePx = activeTickerSub.data?.last ?? baseMarketRow?.price ?? 0;
+    if (Number.isFinite(livePx) && livePx > 0) {
+      return {
+        time: baseTail.time,
+        open: baseTail.open,
+        high: Math.max(baseTail.high, livePx),
+        low: Math.min(baseTail.low, livePx),
+        close: livePx,
+      };
+    }
+    return baseTail;
+  }, [activeKlineSub.data?.bars, activeTickerSub.data?.last, baseMarketRow?.price, klines]);
 
   useEffect(() => {
     if (baseMarketRow?.price && syncedSymbolRef.current !== selectedSymbol) {
@@ -167,9 +261,9 @@ export default function LynxTerminalPage(): ReactElement {
     const loadPublicMarket = async (): Promise<void> => {
       const [qRes, kRes, obRes, trRes] = await Promise.allSettled([
         apiClient.getMarketQuotes(),
-        apiClient.getMarketKlines("binance", selectedSymbol, "15m", 60),
-        apiClient.getMarketOrderbook("okx", selectedSymbol, 8),
-        apiClient.getMarketTrades("okx", selectedSymbol, 12),
+        apiClient.getMarketKlines("okx", selectedSymbol, "15m", 80),
+        apiClient.getMarketOrderbook("okx", selectedSymbol, 12),
+        apiClient.getMarketTrades("okx", selectedSymbol, 20),
       ]);
       if (cancelled) {
         return;
@@ -275,17 +369,55 @@ export default function LynxTerminalPage(): ReactElement {
     );
   }, []);
 
-  const userStream = useConsoleChannel<Record<string, unknown>>(
-    accessToken && userId && userId !== "demo-user-001" ? `user:${userId}` : null
+  const userStream = useConsoleChannel<UserStreamSnapshot>(
+    accessToken && userId && userId !== "demo-user-001" ? `user:${userId}` : null,
+    { mergeFn: mergeUserStreamEvent }
   );
 
   useEffect(() => {
     const d = userStream.data;
-    if (!d || !accessToken) return;
-    if (Array.isArray(d.open_orders) || Array.isArray(d.positions)) {
-      applyWorkspaceSnapshot(d);
+    if (!d || !accessToken || !Array.isArray(d.accounts) || d.accounts.length === 0) return;
+    const streamPositions = d.accounts.flatMap((acc) => acc.positions ?? []);
+    const streamOrders = d.accounts.flatMap((acc) => acc.open_orders ?? []);
+    if (streamPositions.length > 0 || streamOrders.length > 0) {
+      applyWorkspaceSnapshot({
+        positions: streamPositions,
+        open_orders: streamOrders,
+        order_history: [],
+      });
     }
   }, [accessToken, applyWorkspaceSnapshot, userStream.data]);
+
+  const liveMarkByBase = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const q of liveQuotes) {
+      const b = q.symbol.split("/")[0]?.split("-")[0]?.toUpperCase();
+      if (b && q.price > 0) map.set(b, q.price);
+    }
+    const curBase = selectedSymbol.split("/")[0]?.split("-")[0]?.toUpperCase();
+    const activePx = activeTickerSub.data?.last ?? 0;
+    if (curBase && Number.isFinite(activePx) && activePx > 0) {
+      map.set(curBase, activePx);
+    }
+    return map;
+  }, [activeTickerSub.data?.last, liveQuotes, selectedSymbol]);
+
+  const livePositions = useMemo(() => {
+    return positions.map((p) => {
+      const baseCoin = (p.symbol.split("/")[0]?.split("-")[0] ?? "").toUpperCase();
+      const liveMark = liveMarkByBase.get(baseCoin);
+      const sz = Number(p.size);
+      const ep = Number(p.entryPrice);
+      if (!liveMark || liveMark <= 0 || ep <= 0 || sz <= 0) return p;
+      const isShort = p.side === "SHORT" || p.side === "SELL";
+      const upnl = (isShort ? ep - liveMark : liveMark - ep) * sz;
+      return {
+        ...p,
+        markPrice: liveMark.toFixed(liveMark < 10 ? 4 : 2),
+        unrealizedPnl: upnl.toFixed(2),
+      };
+    });
+  }, [liveMarkByBase, positions]);
 
   useEffect(() => {
     if (!accessToken) {
@@ -314,8 +446,8 @@ export default function LynxTerminalPage(): ReactElement {
           );
         }
       }
-      if (wsRes.status === "fulfilled" && wsRes.value.data) {
-        applyWorkspaceSnapshot(wsRes.value.data as Record<string, unknown>);
+      if (wsRes.status === "fulfilled") {
+        applyWorkspaceSnapshot(wsRes.value.data);
       }
     });
     return () => {
@@ -413,6 +545,13 @@ export default function LynxTerminalPage(): ReactElement {
               ratio_pct: String(a.ratioPct),
             })),
             symbol: selectedSymbol,
+            market_type: selectedSymbol.includes(":")
+              ? selectedSymbol.includes(":26") || selectedSymbol.includes(":27")
+                ? "delivery"
+                : "linear_perp"
+              : selectedSymbol.endsWith("-C") || selectedSymbol.endsWith("-P")
+                ? "option"
+                : "spot",
             side,
             order_type: orderType,
             quantity: previewMetrics.qty,
@@ -552,10 +691,45 @@ export default function LynxTerminalPage(): ReactElement {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <div className="flex rounded-lg border border-[var(--lynx-glass-border)] bg-[var(--lynx-surface)]/50 p-0.5 text-[11px]">
+            {(
+              [
+                { label: "现货", sym: "BTC/USDT" },
+                { label: "合约", sym: "BTC/USDT:USDT" },
+                { label: "期权", sym: "BTC-261225-95000-C" },
+              ] as const
+            ).map((mt) => {
+              const isSelected =
+                (mt.label === "现货" && !selectedSymbol.includes(":") && !selectedSymbol.endsWith("-C") && !selectedSymbol.endsWith("-P")) ||
+                (mt.label === "合约" && selectedSymbol.includes(":")) ||
+                (mt.label === "期权" && (selectedSymbol.endsWith("-C") || selectedSymbol.endsWith("-P")));
+              return (
+                <button
+                  key={mt.label}
+                  type="button"
+                  onClick={() => {
+                    syncedSymbolRef.current = "";
+                    setSelectedSymbol(mt.sym);
+                  }}
+                  className={`rounded-md px-2.5 py-1 font-medium transition ${
+                    isSelected ? "bg-[#00E5FF] text-[#0B0F17]" : "text-[var(--lynx-text-muted)] hover:text-[var(--lynx-text)]"
+                  }`}
+                >
+                  {mt.label}
+                </button>
+              );
+            })}
+          </div>
           <div className="w-56">
             <SymbolSelector
               exchange={accounts[0]?.exchange ?? "okx"}
-              marketType={selectedSymbol.includes(":") ? "linear_perp" : "spot"}
+              marketType={
+                selectedSymbol.endsWith("-C") || selectedSymbol.endsWith("-P")
+                  ? "option"
+                  : selectedSymbol.includes(":")
+                    ? "linear_perp"
+                    : "spot"
+              }
               capitalUsdt={Number(usdtAmountInput) || 100}
               value={selectedSymbol}
               onChange={(sym, item) => {
@@ -717,6 +891,7 @@ export default function LynxTerminalPage(): ReactElement {
             <CardContent>
               <KlineChart
                 data={klines}
+                latestBar={latestKlineBar}
                 takeProfitPrice={tp1Input ? Number(tp1Input) : null}
                 stopLossPrice={slInput ? Number(slInput) : null}
                 liquidationPrice={previewMetrics.liqPx !== "—" ? Number(previewMetrics.liqPx) : null}
@@ -1068,10 +1243,12 @@ export default function LynxTerminalPage(): ReactElement {
                     void syncExchangeAccount(firstAccountId)
                       .then(() => apiClient.getTerminalWorkspace())
                       .then((ws) => {
-                        if (ws.data) applyWorkspaceSnapshot(ws.data as Record<string, unknown>);
+                        applyWorkspaceSnapshot(ws.data);
                         toast({ title: "已从交易所同步最新持仓与挂单", variant: "success" });
                       })
-                      .finally(() => setSyncingNow(false));
+                      .finally(() => {
+                        setSyncingNow(false);
+                      });
                   }}
                 >
                   {syncingNow ? "同步中..." : "立即同步"}
@@ -1080,14 +1257,14 @@ export default function LynxTerminalPage(): ReactElement {
             </div>
 
             <TabsContent value="positions">
-              {positions.length === 0 ? (
+              {livePositions.length === 0 ? (
                 <EmptyState
                   title="当前账户暂无交易所持仓"
                   description="机器人下单或您在交易所 App 手动开仓后，真实持仓与来源标记将秒级同步到这里。"
                 />
               ) : (
                 <div className="space-y-2 py-2 text-xs">
-                  {positions.map((p) => (
+                  {livePositions.map((p) => (
                     <div
                       key={p.id}
                       className="flex flex-col justify-between gap-2 rounded-lg border border-[var(--lynx-glass-border)] px-3 py-2 font-mono sm:flex-row sm:items-center"

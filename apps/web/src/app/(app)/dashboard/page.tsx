@@ -27,8 +27,12 @@ import {
 import { AlertTriangle, Bot, Compass, Radar, ShieldCheck, Smartphone, Sparkles, Zap } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useMemo, useState, type ReactElement } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import { useConsoleChannel, useConsoleRealtime } from "../../../lib/realtime/consoleContext";
+import {
+  mergeUserStreamEvent,
+  type UserStreamSnapshot,
+} from "../../../lib/realtime/userStreamMerge";
 import { useAppStore } from "../../../store/useAppStore";
 
 interface LivePositionRow {
@@ -63,10 +67,13 @@ function radarTypeLabel(rawType: string): string {
   return RADAR_TYPE_MAP[rawType] ?? rawType;
 }
 
-function buildEquityPoints(range: "7d" | "30d" | "all", liveEq: number): EquityCurvePoint[] {
-  const count = range === "7d" ? 12 : range === "30d" ? 24 : 36;
-  const nowSec = Math.floor(Date.now() / 1000);
-  const startTs = nowSec - count * 3600;
+function buildBaselineEquityPoints(
+  range: "7d" | "30d" | "all",
+  liveEq: number,
+  nowSecRef: number
+): EquityCurvePoint[] {
+  const count = range === "7d" ? 8 : range === "30d" ? 16 : 24;
+  const startTs = nowSecRef - count * 3600;
   return Array.from({ length: count }, (_, i) => ({
     time: startTs + i * 3600,
     value: Number(liveEq.toFixed(2)),
@@ -113,16 +120,26 @@ export default function DashboardOverviewPage(): ReactElement {
   >([]);
   const [exchangeCount, setExchangeCount] = useState<number>(0);
   const [exchangeSlices, setExchangeSlices] = useState<Array<{ name: string; value: number }>>([]);
+  const [apiEquityPoints, setApiEquityPoints] = useState<EquityCurvePoint[]>([]);
+  const [liveEquitySeries, setLiveEquitySeries] = useState<EquityCurvePoint[]>([]);
+  const mountSecRef = useRef<number>(Math.floor(Date.now() / 1000));
 
   const userChannel =
     accessToken && userId && userId !== "demo-user-001" ? `user:${userId}` : null;
 
-  const userStream = useConsoleChannel<{
-    accounts?: Array<{
-      pnl?: { equity_usdt?: string; today_pnl_usdt?: string; cumulative_pnl_usdt?: string };
-    }>;
-  }>(userChannel);
-  const tickerStream = useConsoleChannel<{ last?: string }>("public:ticker.okx.BTC-USDT-USDT");
+  const userStream = useConsoleChannel<UserStreamSnapshot>(userChannel, {
+    mergeFn: mergeUserStreamEvent,
+  });
+  const tickerStream = useConsoleChannel<{ last?: string; timestamp_ms?: number }>(
+    "public:ticker.okx.BTC-USDT-USDT"
+  );
+  const quotesStream = useConsoleChannel<{
+    updated_at_ms?: number;
+    quotes?: Array<{ base?: string; symbol?: string; price?: number; fundingPct?: number }>;
+  }>("public:market.quotes");
+  const tradesStream = useConsoleChannel<{
+    trades?: Array<{ id?: string; price: number; size?: number; amount?: number; side: "buy" | "sell"; timeLabel?: string }>;
+  }>("public:trades.okx.BTC-USDT-USDT");
   const radarStream = useConsoleChannel<{ opportunities?: Array<Record<string, unknown>> }>(
     "radar:opportunities"
   );
@@ -185,7 +202,8 @@ export default function DashboardOverviewPage(): ReactElement {
       apiClient.listRadarOpportunities(),
       apiClient.getTerminalWorkspace(),
       apiClient.listExchangeAccounts(),
-    ]).then(([botsRes, radRes, wsRes, accRes]) => {
+      apiClient.getAccountEquityCurve(range === "all" ? "90d" : range),
+    ]).then(([botsRes, radRes, wsRes, accRes, eqRes]) => {
       if (cancelled) {
         return;
       }
@@ -257,11 +275,19 @@ export default function DashboardOverviewPage(): ReactElement {
           }))
         );
       }
+      if (eqRes.status === "fulfilled" && Array.isArray(eqRes.value.data.points)) {
+        setApiEquityPoints(
+          eqRes.value.data.points.map((pt) => ({
+            time: pt.time,
+            value: pt.value,
+          }))
+        );
+      }
     });
     return () => {
       cancelled = true;
     };
-  }, [accessToken, apiClient]);
+  }, [accessToken, apiClient, range]);
 
   const handleQuickShadowDemo = async (): Promise<void> => {
     setStartingDemo(true);
@@ -293,20 +319,130 @@ export default function DashboardOverviewPage(): ReactElement {
     }
   };
 
+  const livePriceByBase = useMemo(() => {
+    const map = new Map<string, number>();
+    if (apiBtcPrice > 0) map.set("BTC", apiBtcPrice);
+    for (const q of quotesStream.data?.quotes ?? []) {
+      const b = (q.base ?? q.symbol?.split("/")[0] ?? "").toUpperCase();
+      const px = q.price ?? 0;
+      if (b && Number.isFinite(px) && px > 0) map.set(b, px);
+    }
+    const btcRt = Number(tickerStream.data?.last ?? 0);
+    if (Number.isFinite(btcRt) && btcRt > 0) map.set("BTC", btcRt);
+    return map;
+  }, [apiBtcPrice, quotesStream.data?.quotes, tickerStream.data?.last]);
+
+  const displayedPositions = useMemo(() => {
+    const streamPositionsRaw = (userStream.data?.accounts ?? []).flatMap((acc) =>
+      (acc.positions ?? []).map((p, idx) => ({ p, acc, idx }))
+    );
+    const baseList: LivePositionRow[] =
+      streamPositionsRaw.length > 0
+        ? streamPositionsRaw.map(({ p, acc, idx }) => {
+            const sym = asStr(p.symbol, "BTC/USDT:USDT");
+            const sideStr = asStr(p.side, "LONG").toUpperCase();
+            return {
+              id: asStr(p.id, `${acc.account_id}-${sym}-${String(idx)}`),
+              symbol: sym,
+              exchange: asStr(p.exchange ?? acc.exchange, "okx"),
+              side: sideStr === "SHORT" || sideStr === "SELL" ? "SHORT" : "LONG",
+              leverage: asNum(p.leverage, 1),
+              isManualAppOrder: Boolean(p.is_manual ?? false),
+              source: asStr(p.source, p.is_manual ? "交易所 App 手动仓" : "AlphaLynx 自动执行"),
+              unrealizedPnl: asNum(p.gross_unrealized_pnl_usdt ?? p.unrealized_pnl_usdt, 0),
+              netPnlUsdt: asNum(p.net_pnl_usdt ?? p.unrealized_pnl_usdt, 0),
+              estCloseNetUsdt: asNum(p.est_close_net_usdt ?? p.net_pnl_usdt ?? p.unrealized_pnl_usdt, 0),
+              trueBreakevenPrice: asNum(p.true_breakeven_price ?? p.entry_price, 0),
+              estExitFeeUsdt: asNum(p.est_exit_fee_usdt, 0),
+              size: asNum(p.size ?? p.contracts, 0),
+              entryPrice: asNum(p.entry_price, 0),
+              markPrice: asNum(p.mark_price, 0),
+              liqDistancePct: asNum(p.liq_distance_pct ?? p.liquidation_distance_pct, 50),
+            };
+          })
+        : apiPositions;
+
+    return baseList.map((pos) => {
+      const baseCoin = (pos.symbol.split("/")[0]?.split("-")[0] ?? "").toUpperCase();
+      const liveMark = livePriceByBase.get(baseCoin);
+      if (!liveMark || liveMark <= 0 || pos.entryPrice <= 0 || pos.size <= 0) {
+        return pos;
+      }
+      const signedDiff = pos.side === "LONG" ? liveMark - pos.entryPrice : pos.entryPrice - liveMark;
+      const newUpnl = signedDiff * pos.size;
+      const pnlDelta = newUpnl - pos.unrealizedPnl;
+      return {
+        ...pos,
+        markPrice: liveMark,
+        unrealizedPnl: Number(newUpnl.toFixed(4)),
+        netPnlUsdt: Number((pos.netPnlUsdt + pnlDelta).toFixed(4)),
+        estCloseNetUsdt: Number((pos.estCloseNetUsdt + pnlDelta).toFixed(4)),
+      };
+    });
+  }, [apiPositions, livePriceByBase, userStream.data?.accounts]);
+
+  const userSummary = userStream.data?.user_summary;
   const firstPnl = userStream.data?.accounts?.[0]?.pnl;
-  const streamEquity = firstPnl?.equity_usdt ? Number(firstPnl.equity_usdt) : 0;
+  const accountsSumEquity = (userStream.data?.accounts ?? []).reduce((sum, acc) => {
+    const eq = Number(acc.pnl?.equity_usdt ?? 0);
+    return sum + (Number.isFinite(eq) ? eq : 0);
+  }, 0);
+  const accountsSumDaily = (userStream.data?.accounts ?? []).reduce((sum, acc) => {
+    const dp = Number(acc.pnl?.daily_pnl_usdt ?? acc.pnl?.today_pnl_usdt ?? 0);
+    return sum + (Number.isFinite(dp) ? dp : 0);
+  }, 0);
+  const streamEquity = Number(userSummary?.equity_usdt ?? firstPnl?.equity_usdt ?? accountsSumEquity);
   const liveEquity = streamEquity > 0 ? streamEquity : apiBotsCount.shadowEquity;
-  const todayPnl = firstPnl?.today_pnl_usdt ? Number(firstPnl.today_pnl_usdt) : apiBotsCount.shadowPnl;
-  const cumulativePnl = firstPnl?.cumulative_pnl_usdt
-    ? Number(firstPnl.cumulative_pnl_usdt)
-    : apiBotsCount.shadowPnl;
+  const todayPnl = Number(
+    userSummary?.daily_pnl_usdt ??
+      firstPnl?.daily_pnl_usdt ??
+      firstPnl?.today_pnl_usdt ??
+      (accountsSumDaily || apiBotsCount.shadowPnl)
+  );
+  const cumulativePnl = Number(
+    firstPnl?.cumulative_pnl_usdt ?? userSummary?.daily_pnl_usdt ?? todayPnl
+  );
   const runningBotsCount = apiBotsCount.running;
   const totalBotsCount = apiBotsCount.total;
-  const btcPrice = tickerStream.data?.last ? Number(tickerStream.data.last) : apiBtcPrice;
+  const btcPrice = livePriceByBase.get("BTC") ?? apiBtcPrice;
 
-  const equityHistory = useMemo(
-    () => buildEquityPoints(range, liveEquity),
-    [liveEquity, range]
+  // 随着实时行情 / 账户推送动态追加权益走势最新点，确保无需刷新即可看到曲线波动与延续
+  useEffect(() => {
+    if (!(liveEquity > 0)) return;
+    const sec = Math.floor((userStream.data?.last_event_ts_ms ?? quotesStream.data?.updated_at_ms ?? Date.now()) / 1000);
+    setLiveEquitySeries((prev) => {
+      const last = prev[prev.length - 1];
+      if (last && last.time === sec && last.value === Number(liveEquity.toFixed(2))) {
+        return prev;
+      }
+      if (last && sec <= last.time) {
+        return [...prev.slice(0, -1), { time: last.time, value: Number(liveEquity.toFixed(2)) }];
+      }
+      const next = [...prev, { time: sec, value: Number(liveEquity.toFixed(2)) }];
+      return next.length > 180 ? next.slice(-180) : next;
+    });
+  }, [liveEquity, quotesStream.data?.updated_at_ms, userStream.data?.last_event_ts_ms]);
+
+  const equityHistory = useMemo(() => {
+    const basePts =
+      apiEquityPoints.length >= 2
+        ? apiEquityPoints
+        : buildBaselineEquityPoints(range, liveEquity, mountSecRef.current);
+    const merged = [...basePts];
+    for (const lp of liveEquitySeries) {
+      const tail = merged[merged.length - 1];
+      if (!tail || lp.time > tail.time) {
+        merged.push(lp);
+      } else if (lp.time === tail.time) {
+        merged[merged.length - 1] = lp;
+      }
+    }
+    return merged;
+  }, [apiEquityPoints, liveEquity, liveEquitySeries, range]);
+
+  const latestEquityPoint = useMemo(
+    () => equityHistory[equityHistory.length - 1] ?? null,
+    [equityHistory]
   );
 
   const liveRadarTop5 = useMemo(() => {
@@ -323,8 +459,19 @@ export default function DashboardOverviewPage(): ReactElement {
     return apiRadarOpps;
   }, [apiRadarOpps, radarStream.data]);
 
-  const displayedPositions = apiPositions;
-  const recentTrades = apiRecentTrades;
+  const recentTrades = useMemo(() => {
+    const incoming = tradesStream.data?.trades;
+    if (Array.isArray(incoming) && incoming.length > 0) {
+      return incoming.slice(0, 12).map((t, idx) => ({
+        id: t.id ?? `rt-${String(idx)}`,
+        price: t.price,
+        size: t.size ?? t.amount ?? 0,
+        side: t.side === "sell" ? ("sell" as const) : ("buy" as const),
+        timeLabel: t.timeLabel ?? "",
+      }));
+    }
+    return apiRecentTrades;
+  }, [apiRecentTrades, tradesStream.data?.trades]);
   const simEnv = environment === "live" ? undefined : environment;
   const syncLabel = lastSyncMs > 0 ? formatFriendlyTime(lastSyncMs) : { relative: "刚刚", exact: "" };
   const primaryHealth = exchangeHealthList[0];
@@ -359,7 +506,9 @@ export default function DashboardOverviewPage(): ReactElement {
                     setLastSyncMs(Date.now());
                     toast({ title: "已从交易所完成全钱包与持仓对账", variant: "success" });
                   })
-                  .finally(() => setSyncingDashboard(false));
+                  .finally(() => {
+                    setSyncingDashboard(false);
+                  });
               }}
             >
               {syncingDashboard ? "同步中..." : "立即同步"}
@@ -435,7 +584,7 @@ export default function DashboardOverviewPage(): ReactElement {
           }
           tone="profit"
           simulatedEnv={simEnv}
-          sparkline={[liveEquity, liveEquity]}
+          sparkline={equityHistory.slice(-16).map((p) => p.value)}
         />
         <div className="lynx-glass rounded-2xl p-4">
           <div className="text-xs text-[var(--lynx-text-muted)]">今日实时盈亏</div>
@@ -503,7 +652,7 @@ export default function DashboardOverviewPage(): ReactElement {
           </div>
           <EquityCurve
             data={equityHistory}
-            latestPoint={{ time: Math.floor(Date.now() / 1000), value: liveEquity }}
+            latestPoint={latestEquityPoint}
             height={260}
           />
         </div>

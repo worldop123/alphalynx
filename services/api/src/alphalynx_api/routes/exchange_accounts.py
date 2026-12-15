@@ -579,3 +579,129 @@ async def diagnose_cross_account_funding(
             "human_message": "".join(parts),
         }
     )
+
+
+@router.get("/equity-curve", response_model=ApiResponse[dict[str, Any]])
+async def get_user_equity_curve(
+    range_key: str = Query(default="7d", alias="range"),
+    ctx: TenantUserContext = Depends(get_current_user),  # noqa: B008
+    session: AsyncSession = Depends(get_rls_session),  # noqa: B008
+) -> ApiResponse[dict[str, Any]]:
+    """获取当前用户的真实账户净值时间序列曲线（读取 EquitySnapshot 时序快照）。"""
+    from datetime import timedelta
+    from alphalynx_shared.db.models import EquitySnapshot
+
+    range_days = {"1d": 1, "7d": 7, "30d": 30, "90d": 90}.get(range_key, 7)
+    cutoff = utc_now() - timedelta(days=range_days)
+
+    user_snaps = (
+        await session.scalars(
+            select(EquitySnapshot)
+            .where(
+                EquitySnapshot.user_id == ctx.user_id,
+                EquitySnapshot.scope == "user",
+                EquitySnapshot.snapshot_at >= cutoff,
+            )
+            .order_by(EquitySnapshot.snapshot_at.asc())
+            .limit(400)
+        )
+    ).all()
+
+    if not user_snaps:
+        user_snaps = (
+            await session.scalars(
+                select(EquitySnapshot)
+                .where(
+                    EquitySnapshot.user_id == ctx.user_id,
+                    EquitySnapshot.scope == "account",
+                    EquitySnapshot.snapshot_at >= cutoff,
+                )
+                .order_by(EquitySnapshot.snapshot_at.asc())
+                .limit(400)
+            )
+        ).all()
+
+    points: list[dict[str, Any]] = []
+    # 当同一分钟存在多个 account 快照时按分钟桶聚合净值
+    by_bucket: dict[int, dict[str, float]] = {}
+    for snap in user_snaps:
+        ts_sec = int(snap.snapshot_at.timestamp())
+        bucket = (ts_sec // 60) * 60
+        if snap.scope == "user":
+            by_bucket[bucket] = {
+                "time": float(ts_sec),
+                "value": float(snap.equity_usdt),
+                "unrealized_pnl": float(snap.unrealized_pnl_usdt),
+                "daily_pnl": float(snap.daily_pnl_usdt),
+            }
+        else:
+            existing = by_bucket.get(bucket)
+            if existing is None:
+                by_bucket[bucket] = {
+                    "time": float(ts_sec),
+                    "value": float(snap.equity_usdt),
+                    "unrealized_pnl": float(snap.unrealized_pnl_usdt),
+                    "daily_pnl": float(snap.daily_pnl_usdt),
+                }
+            else:
+                existing["value"] += float(snap.equity_usdt)
+                existing["unrealized_pnl"] += float(snap.unrealized_pnl_usdt)
+                existing["daily_pnl"] += float(snap.daily_pnl_usdt)
+
+    for b_ts in sorted(by_bucket.keys()):
+        row = by_bucket[b_ts]
+        points.append(
+            {
+                "time": int(row["time"]),
+                "value": round(row["value"], 2),
+                "unrealized_pnl_usdt": round(row["unrealized_pnl"], 2),
+                "daily_pnl_usdt": round(row["daily_pnl"], 2),
+            }
+        )
+
+    # 若库内快照不足 2 点，补充当前账户真实快照起点+最新点以呈现连续实时基线
+    if len(points) < 2:
+        accounts = (
+            await session.scalars(
+                select(ExchangeAccount).where(
+                    ExchangeAccount.user_id == ctx.user_id,
+                    ExchangeAccount.status == "active",
+                )
+            )
+        ).all()
+        cur_eq = sum(
+            float((acc.permissions or {}).get("cached_equity_usdt") or 0.0) for acc in accounts
+        )
+        now_sec = int(utc_now().timestamp())
+        if len(points) == 1:
+            if points[0]["time"] < now_sec - 30:
+                points.append(
+                    {
+                        "time": now_sec,
+                        "value": round(cur_eq if cur_eq > 0 else points[0]["value"], 2),
+                        "unrealized_pnl_usdt": 0.0,
+                        "daily_pnl_usdt": 0.0,
+                    }
+                )
+        elif cur_eq > 0:
+            points = [
+                {
+                    "time": now_sec - 3600,
+                    "value": round(cur_eq, 2),
+                    "unrealized_pnl_usdt": 0.0,
+                    "daily_pnl_usdt": 0.0,
+                },
+                {
+                    "time": now_sec,
+                    "value": round(cur_eq, 2),
+                    "unrealized_pnl_usdt": 0.0,
+                    "daily_pnl_usdt": 0.0,
+                },
+            ]
+
+    return success_response(
+        {
+            "range": range_key,
+            "points": points,
+        }
+    )

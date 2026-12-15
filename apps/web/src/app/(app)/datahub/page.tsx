@@ -51,7 +51,7 @@ export default function DataHubOverviewPage(): ReactElement {
       setMacroImpacts(Array.isArray(macroRes.data) ? macroRes.data : []);
       setBlackSwans(Array.isArray(bsRes.data) ? bsRes.data : []);
       setLineage(Array.isArray(linRes.data) ? linRes.data : []);
-      if (newsRes && newsRes.data) {
+      if (newsRes?.data) {
         setNewsFeed(newsRes.data);
       }
     } catch (err) {
@@ -203,7 +203,7 @@ export default function DataHubOverviewPage(): ReactElement {
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 text-xs">
-            <Badge variant={Boolean(newsFeed?.halt_new_longs) ? "loss" : "profit"}>
+            <Badge variant={newsFeed?.halt_new_longs ? "loss" : "profit"}>
               动荡等级: {asStr(newsFeed?.turbulence_regime, "CALM")}
             </Badge>
             <Badge variant="cyan">

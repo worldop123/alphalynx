@@ -7,6 +7,7 @@ import {
   EquityCurve,
   MonthlyHeatmap,
   PnLText,
+  asStr,
   useLynxToast,
 } from "@alphalynx/ui";
 import { AlertCircle, FlaskConical, PlayCircle } from "lucide-react";
@@ -93,10 +94,10 @@ function BacktestLabInner(): ReactElement {
         if (res.data.id) {
           const det = await apiClient.getBacktest(res.data.id);
           const payload = det.data as unknown as Record<string, unknown>;
-          const st = String(payload.status ?? "queued");
+          const st = asStr(payload.status, "queued");
           setJobStatus(st);
           setProgress(Number(payload.progress_pct ?? (st === "completed" ? 100 : 35)));
-          if (payload.metrics && typeof payload.metrics === "object" && Object.keys(payload.metrics as object).length > 0) {
+          if (payload.metrics && typeof payload.metrics === "object" && Object.keys(payload.metrics).length > 0) {
             setReportMetrics(payload.metrics as Record<string, unknown>);
           }
           if (Array.isArray(payload.trades)) {
@@ -322,27 +323,27 @@ function BacktestLabInner(): ReactElement {
         {[
           {
             label: "总收益率",
-            val: reportMetrics ? `${String(reportMetrics.total_return_pct ?? "0")}%` : "--",
+            val: reportMetrics ? `${asStr(reportMetrics.total_return_pct, "0")}%` : "--",
             color: "text-[#16C784]",
           },
           {
             label: "夏普比率",
-            val: reportMetrics ? String(reportMetrics.sharpe_ratio ?? "--") : "--",
+            val: reportMetrics ? asStr(reportMetrics.sharpe_ratio, "--") : "--",
             color: "text-[#00E5FF]",
           },
           {
             label: "最大回撤",
-            val: reportMetrics ? `-${String(reportMetrics.max_drawdown_pct ?? "0")}%` : "--",
+            val: reportMetrics ? `-${asStr(reportMetrics.max_drawdown_pct, "0")}%` : "--",
             color: "text-[#EA3943]",
           },
           {
             label: "盈亏比",
-            val: reportMetrics ? String(reportMetrics.profit_factor ?? "--") : "--",
+            val: reportMetrics ? asStr(reportMetrics.profit_factor, "--") : "--",
             color: "text-[#00E5FF]",
           },
           {
             label: "胜率",
-            val: reportMetrics ? `${String(reportMetrics.win_rate_pct ?? "--")}%` : "--",
+            val: reportMetrics ? `${asStr(reportMetrics.win_rate_pct, "--")}%` : "--",
             color: "text-[var(--lynx-text)]",
           },
           {
@@ -412,19 +413,19 @@ function BacktestLabInner(): ReactElement {
               </tr>
             ) : (
               reportTrades.map((t, idx) => (
-                <tr key={`${String(t.time ?? idx)}-${String(idx)}`}>
-                  <td className="lynx-mono-num py-2">{String(t.time ?? t.entry_time ?? "--")}</td>
+                <tr key={`${asStr(t.time, String(idx))}-${String(idx)}`}>
+                  <td className="lynx-mono-num py-2">{asStr(t.time ?? t.entry_time, "--")}</td>
                   <td className="py-2">
-                    <Badge variant={String(t.side ?? "LONG") === "SHORT" ? "loss" : "profit"}>
-                      {String(t.side ?? "LONG")}
+                    <Badge variant={asStr(t.side, "LONG") === "SHORT" ? "loss" : "profit"}>
+                      {asStr(t.side, "LONG")}
                     </Badge>
                   </td>
-                  <td className="lynx-mono-num py-2 text-right">${String(t.entry ?? t.entry_price ?? 0)}</td>
-                  <td className="lynx-mono-num py-2 text-right">${String(t.exit ?? t.exit_price ?? 0)}</td>
+                  <td className="lynx-mono-num py-2 text-right">${asStr(t.entry ?? t.entry_price, "0")}</td>
+                  <td className="lynx-mono-num py-2 text-right">${asStr(t.exit ?? t.exit_price, "0")}</td>
                   <td className="lynx-mono-num py-2 text-right text-[var(--lynx-text-muted)]">
-                    {String(t.fee ?? 0)} U
+                    {asStr(t.fee, "0")} U
                   </td>
-                  <td className="lynx-mono-num py-2 text-right text-[#16C784]">{String(t.funding ?? 0)} U</td>
+                  <td className="lynx-mono-num py-2 text-right text-[#16C784]">{asStr(t.funding, "0")} U</td>
                   <td className="py-2 text-right">
                     <PnLText value={Number(t.pnl ?? t.net_pnl ?? 0)} suffix="U" />
                   </td>

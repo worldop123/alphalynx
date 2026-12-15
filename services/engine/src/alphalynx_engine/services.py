@@ -118,7 +118,7 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                 return
 
             bus = RedisEventBus(redis_client, maxlen=cfg.redis_stream_maxlen)
-            seq_tracker = ChannelSequenceTracker()
+            seq_tracker = ChannelSequenceTracker(redis_client=redis_client)
             snapshots = AccountStateSnapshotStore(redis_client)
             normalizer = EventNormalizer(
                 bus=bus,
@@ -157,6 +157,12 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
 
                 from alphalynx_engine.core.events import BarEvent
                 from alphalynx_engine.market_data.live_feed import fetch_live_klines
+                import httpx
+                from decimal import Decimal
+                from alphalynx_engine.core.aux_provider import EngineAuxiliaryProvider, parse_quotes_summary
+                from alphalynx_engine.core.events import BarEvent, FundingEvent, OrderBookEvent, TickEvent, TimerEvent
+                from alphalynx_engine.market_data.live_feed import fetch_live_klines
+                from alphalynx_engine.market_data.storage import redis_latest_key
                 from alphalynx_engine.quant.auto_trainer import (
                     run_closed_loop_demo_training_and_benchmark,
                 )
@@ -174,6 +180,9 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                     normalizer=normalizer,
                     shield=shield,
                 )
+                aux_provider = EngineAuxiliaryProvider()
+                aux_http = httpx.AsyncClient(timeout=8.0, follow_redirects=True)
+                close_callbacks.append(aux_http.aclose)
                 loop_tick = 0
                 trainer_task: asyncio.Task[Any] | None = None
                 last_train_ts = 0.0
@@ -249,13 +258,41 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                                         ),
                                     }
 
+                            quotes_summary = parse_quotes_summary(
+                                await redis_client.get("market:latest:quotes_summary")
+                            )
+                            user_bound_exchanges: dict[str, list[str]] = {}
+                            with contextlib.suppress(Exception):
+                                async with session_factory() as session:
+                                    acc_rows = (
+                                        await session.scalars(
+                                            select(ExchangeAccount).where(
+                                                ExchangeAccount.status == "active"
+                                            )
+                                        )
+                                    ).all()
+                                    for acc_row in acc_rows:
+                                        user_bound_exchanges.setdefault(
+                                            str(acc_row.user_id), []
+                                        ).append(acc_row.exchange)
+
                             kline_cache: dict[tuple[str, str, str], list[Any]] = {}
+                            ob_cache: dict[tuple[str, str], OrderBookEvent | None] = {}
                             for runtime in list(manager._runtimes.values()):
                                 if runtime.bot.status not in {"running", "paper"}:
                                     continue
                                 if news_patch and runtime.bot.strategy_code == "ai_autopilot_trader":
                                     with contextlib.suppress(Exception):
                                         runtime.strategy.update_params(news_patch)
+                                with contextlib.suppress(Exception):
+                                    await aux_provider.populate_runtime_aux(
+                                        runtime=runtime,
+                                        quotes_summary=quotes_summary,
+                                        bound_exchanges=user_bound_exchanges.get(
+                                            str(runtime.bot.user_id)
+                                        ),
+                                        http_client=aux_http,
+                                    )
                                 tf = str((runtime.bot.strategy_params or {}).get("timeframe") or "1h")
                                 bot_syms = list(runtime.bot.symbols_json or [runtime.bot.symbol])[:4]
                                 for sym in bot_syms:
@@ -266,6 +303,7 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                                             symbol=sym,
                                             timeframe=tf,
                                             limit=80,
+                                            http_client=aux_http,
                                         )
                                     bars = kline_cache[ck]
                                     if bars:
@@ -285,19 +323,87 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                                                     )
                                                 )
                                         last_kb = bars[-1]
+                                        bar_ts_ms = int(last_kb.timestamp.timestamp() * 1000)
                                         try:
                                             await runtime.dispatch_event(
                                                 BarEvent(
                                                     exchange=runtime.bot.exchange,
                                                     symbol=sym,
                                                     timeframe=tf,
-                                                    open_time_ms=int(last_kb.timestamp.timestamp() * 1000),
+                                                    open_time_ms=bar_ts_ms,
                                                     open=last_kb.open,
                                                     high=last_kb.high,
                                                     low=last_kb.low,
                                                     close=last_kb.close,
                                                     volume=last_kb.volume,
                                                 )
+                                            )
+                                            await runtime.dispatch_event(
+                                                TickEvent(
+                                                    exchange=runtime.bot.exchange,
+                                                    symbol=sym,
+                                                    last=last_kb.close,
+                                                    volume_24h=last_kb.volume,
+                                                    ts_ms=bar_ts_ms,
+                                                )
+                                            )
+                                            # 为盘口做市/套利策略分发最新盘口事件，为费率套利分发资金费率事件
+                                            ob_key = (runtime.bot.exchange, sym)
+                                            if ob_key not in ob_cache:
+                                                ob_event: OrderBookEvent | None = None
+                                                raw_ob = await redis_client.get(
+                                                    redis_latest_key("orderbook", runtime.bot.exchange, sym)
+                                                ) or await redis_client.get(
+                                                    redis_latest_key("orderbook", "okx", sym)
+                                                )
+                                                if raw_ob:
+                                                    with contextlib.suppress(Exception):
+                                                        ob_doc = json.loads(
+                                                            raw_ob.decode()
+                                                            if isinstance(raw_ob, bytes)
+                                                            else str(raw_ob)
+                                                        )
+                                                        bids = tuple(
+                                                            (
+                                                                Decimal(str(b["price"] if isinstance(b, dict) else b[0])),
+                                                                Decimal(str(b["size"] if isinstance(b, dict) else b[1])),
+                                                            )
+                                                            for b in (ob_doc.get("bids") or [])[:10]
+                                                        )
+                                                        asks = tuple(
+                                                            (
+                                                                Decimal(str(a["price"] if isinstance(a, dict) else a[0])),
+                                                                Decimal(str(a["size"] if isinstance(a, dict) else a[1])),
+                                                            )
+                                                            for a in (ob_doc.get("asks") or [])[:10]
+                                                        )
+                                                        if bids and asks:
+                                                            ob_event = OrderBookEvent(
+                                                                exchange=runtime.bot.exchange,
+                                                                symbol=sym,
+                                                                bids=bids,
+                                                                asks=asks,
+                                                                ts_ms=int(ob_doc.get("timestamp_ms") or bar_ts_ms),
+                                                            )
+                                                ob_cache[ob_key] = ob_event
+                                            if ob_cache.get(ob_key) is not None:
+                                                await runtime.dispatch_event(ob_cache[ob_key])  # type: ignore[arg-type]
+
+                                            fr_map = runtime.ctx.get_auxiliary_data("funding_rates") or {}
+                                            perp_lookup = sym if ":" in sym else f"{sym.split('/')[0]}/USDT:USDT"
+                                            fr_val = fr_map.get(perp_lookup) or fr_map.get(sym)
+                                            if fr_val is not None:
+                                                await runtime.dispatch_event(
+                                                    FundingEvent(
+                                                        exchange=runtime.bot.exchange,
+                                                        symbol=sym,
+                                                        funding_rate=Decimal(str(fr_val)),
+                                                        mark_price=last_kb.close,
+                                                        ts_ms=bar_ts_ms,
+                                                    )
+                                                )
+                                            await runtime.dispatch_event(
+                                                TimerEvent(timer_id=f"tick-{loop_tick}", ts_ms=bar_ts_ms)
                                             )
                                         except Exception as exc:  # noqa: BLE001
                                             logger.warning(
@@ -407,13 +513,18 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
 
             if role == "market-data":
                 import json
+                from datetime import UTC, datetime
+                from decimal import Decimal
 
                 import httpx
 
+                from alphalynx_engine.exchanges.types import OrderBookLevel, OrderBookSnapshot, TickerInfo
                 from alphalynx_engine.market_data.live_feed import (
                     TRACKED_MARKETS,
                     fetch_live_klines,
                     fetch_live_multi_exchange_quotes,
+                    fetch_live_orderbook,
+                    fetch_live_trades,
                 )
 
                 store = MarketDataStore(
@@ -424,28 +535,166 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                 )
                 collector = CcxtProMarketCollector(store=store)
                 close_callbacks.append(collector.close)
-                http_cli = httpx.AsyncClient(timeout=12.0, follow_redirects=True)
+                http_cli = httpx.AsyncClient(timeout=8.0, follow_redirects=True)
                 close_callbacks.append(http_cli.aclose)
                 cycle = 0
+                default_hot: list[tuple[str, str]] = [
+                    ("okx", "BTC/USDT:USDT"),
+                    ("okx", "ETH/USDT:USDT"),
+                    ("okx", "SOL/USDT:USDT"),
+                    ("okx", "BTC/USDT"),
+                    ("okx", "ETH/USDT"),
+                ]
+
+                async def _collect_hot_targets() -> list[tuple[str, str]]:
+                    targets: list[tuple[str, str]] = []
+                    seen: set[tuple[str, str]] = set()
+                    now_ts = time.time()
+                    # 读取前端或运行中机器人注册的热点监听标的（180s TTL，按最近活跃时间倒序优先）
+                    raw_hot = await redis_client.hgetall("market:hot_watch")
+                    hot_items: list[tuple[float, str]] = []
+                    for raw_k, raw_v in (raw_hot or {}).items():
+                        key_s = raw_k.decode() if isinstance(raw_k, bytes) else str(raw_k)
+                        ts_s = raw_v.decode() if isinstance(raw_v, bytes) else str(raw_v)
+                        try:
+                            ts_f = float(ts_s)
+                            if now_ts - ts_f > 180.0:
+                                await redis_client.hdel("market:hot_watch", key_s)
+                                continue
+                            hot_items.append((ts_f, key_s))
+                        except Exception:
+                            continue
+                    hot_items.sort(key=lambda x: x[0], reverse=True)
+                    for _, key_s in hot_items:
+                        if "|" in key_s:
+                            ex_part, sym_part = key_s.split("|", 1)
+                            pair = (ex_part.strip().lower(), sym_part.strip().upper())
+                            if pair not in seen:
+                                seen.add(pair)
+                                targets.append(pair)
+                    # 同时覆盖数据库中当前正在运行的机器人标的
+                    if cycle % 10 == 0:
+                        with contextlib.suppress(Exception):
+                            async with session_factory() as session:
+                                run_bots = (
+                                    await session.scalars(
+                                        select(Bot).where(Bot.status.in_(["running", "paper"]))
+                                    )
+                                ).all()
+                            for rb in run_bots:
+                                for bsym in (rb.symbols_json or [rb.symbol])[:2]:
+                                    bpair = (rb.exchange.strip().lower(), str(bsym).strip().upper())
+                                    if bpair not in seen:
+                                        seen.add(bpair)
+                                        targets.append(bpair)
+                                    await redis_client.hset(
+                                        "market:hot_watch", f"{bpair[0]}|{bpair[1]}", str(now_ts)
+                                    )
+                    for dpair in default_hot:
+                        if dpair not in seen:
+                            seen.add(dpair)
+                            targets.append(dpair)
+                    return targets[:10]
+
+                async def _sync_symbol_realtime(ex_name: str, sym: str, fetch_kline: bool) -> None:
+                    ob_res, tr_res = await asyncio.gather(
+                        fetch_live_orderbook(exchange=ex_name, symbol=sym, limit=15, http_client=http_cli),
+                        fetch_live_trades(exchange=ex_name, symbol=sym, limit=25, http_client=http_cli),
+                        return_exceptions=True,
+                    )
+                    if isinstance(ob_res, dict) and (ob_res.get("bids") or ob_res.get("asks")):
+                        bids = tuple(
+                            OrderBookLevel(
+                                price=Decimal(str(b["price"])), amount=Decimal(str(b["size"]))
+                            )
+                            for b in ob_res.get("bids") or []
+                        )
+                        asks = tuple(
+                            OrderBookLevel(
+                                price=Decimal(str(a["price"])), amount=Decimal(str(a["size"]))
+                            )
+                            for a in ob_res.get("asks") or []
+                        )
+                        ts_ms = int(ob_res.get("timestamp_ms") or time.time() * 1000)
+                        await store.publish_orderbook(
+                            ex_name,
+                            OrderBookSnapshot(
+                                symbol=sym,
+                                bids=bids,
+                                asks=asks,
+                                timestamp=datetime.fromtimestamp(ts_ms / 1000.0, tz=UTC),
+                            ),
+                        )
+                        # 同时由盘口中间价推算即时 Ticker 更新（保障 1s 级无间断跳价）
+                        if bids and asks:
+                            mid = (bids[0].price + asks[0].price) / Decimal("2")
+                            await store.publish_ticker(
+                                ex_name,
+                                TickerInfo(
+                                    symbol=sym,
+                                    last=mid,
+                                    bid=bids[0].price,
+                                    ask=asks[0].price,
+                                    high_24h=None,
+                                    low_24h=None,
+                                    volume_24h=None,
+                                    quote_volume_24h=None,
+                                    timestamp=utc_now(),
+                                ),
+                            )
+                    if isinstance(tr_res, list) and tr_res:
+                        await store.publish_trades(ex_name, sym, tr_res)
+                    if fetch_kline:
+                        candles = await fetch_live_klines(
+                            exchange=ex_name, symbol=sym, timeframe="15m", limit=3, http_client=http_cli
+                        )
+                        if candles:
+                            await store.publish_ohlcv(ex_name, sym, "15m", candles, persist=False)
+
                 while not stop_event.is_set():
                     try:
-                        fetched = await fetch_live_multi_exchange_quotes(http_client=http_cli)
-                        summary = {
-                            "updated_at_ms": fetched["updated_at_ms"],
-                            "updated_at": fetched["updated_at"],
-                            "quotes": fetched["quotes"],
-                            "fear_greed": fetched.get("fear_greed"),
-                        }
-                        if summary["quotes"]:
-                            await redis_client.set(
-                                "market:latest:quotes_summary",
-                                json.dumps(summary, separators=(",", ":")),
-                                ex=60,
-                            )
-                        for ex_name, t_info in fetched.get("ticker_infos") or []:
-                            await store.publish_ticker(ex_name, t_info)
+                        hot_targets = await _collect_hot_targets()
+                        # 1. 每 1 秒：推送盘口深度 + 逐笔成交 + 实时盘中 K 线形成（每 2 秒同步一次 15m/1h forming bar）
+                        await asyncio.gather(
+                            *(
+                                _sync_symbol_realtime(ex_n, sym_n, fetch_kline=(cycle % 2 == 0))
+                                for ex_n, sym_n in hot_targets
+                            ),
+                            return_exceptions=True,
+                        )
 
-                        if cycle % 6 == 0:
+                        # 2. 每 2 秒：刷新全市场多所行情矩阵并广播至 public:market.quotes + 个币 Ticker（现货与合约同步推）
+                        if cycle % 2 == 0:
+                            fetched = await fetch_live_multi_exchange_quotes(http_client=http_cli)
+                            summary = {
+                                "updated_at_ms": fetched["updated_at_ms"],
+                                "updated_at": fetched["updated_at"],
+                                "quotes": fetched["quotes"],
+                                "fear_greed": fetched.get("fear_greed"),
+                            }
+                            if summary["quotes"]:
+                                await store.publish_quotes_summary(summary)
+                            for ex_name, t_info in fetched.get("ticker_infos") or []:
+                                await store.publish_ticker(ex_name, t_info)
+                                if ":" in t_info.symbol:
+                                    spot_sym = t_info.symbol.split(":", 1)[0]
+                                    await store.publish_ticker(
+                                        ex_name,
+                                        TickerInfo(
+                                            symbol=spot_sym,
+                                            last=t_info.last,
+                                            bid=t_info.bid,
+                                            ask=t_info.ask,
+                                            high_24h=t_info.high_24h,
+                                            low_24h=t_info.low_24h,
+                                            volume_24h=t_info.volume_24h,
+                                            quote_volume_24h=t_info.quote_volume_24h,
+                                            timestamp=t_info.timestamp,
+                                        ),
+                                    )
+
+                        # 3. 每 30 秒：将主力品种最新 60 根 15m/1h K 线持久化至 TimescaleDB
+                        if cycle % 30 == 0:
                             for spec in TRACKED_MARKETS[:6]:
                                 for tf in ("15m", "1h"):
                                     candles = await fetch_live_klines(
@@ -467,10 +716,12 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                             error=str(exc),
                         )
                     with contextlib.suppress(TimeoutError):
-                        await asyncio.wait_for(stop_event.wait(), timeout=8.0)
+                        await asyncio.wait_for(stop_event.wait(), timeout=1.0)
                 return
 
             if role == "pnl":
+                from decimal import Decimal
+
                 from alphalynx_engine.realtime.normalizer import StandardRealtimeEvent
 
                 pnl_service = RealtimePnlService(
@@ -478,72 +729,87 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                     session_factory=session_factory,
                 )
                 await bus.ensure_consumer_group("pnl-engine")
-                # 启动时优先从数据库与 Redis 账户快照恢复已有真实账本
-                with contextlib.suppress(Exception):
-                    async with session_factory() as session:
-                        active_accounts = (
-                            await session.scalars(
-                                select(ExchangeAccount).where(ExchangeAccount.status == "active")
-                            )
-                        ).all()
-                    for acc in active_accounts:
-                        acc_id = str(acc.id)
-                        snap = await snapshots.get_full_account_snapshot(acc_id)
-                        bals = snap.get("balances")
-                        poss = snap.get("positions")
-                        if bals:
-                            await pnl_service.handle_event(
-                                StandardRealtimeEvent(
-                                    type="balance_snapshot",
-                                    exchange=acc.exchange,
-                                    env=acc.env,
-                                    account_id=acc_id,
-                                    payload={"balances": bals},
-                                    exchange_ts=0,
-                                    recv_ts=0,
-                                    seq=1,
-                                    channel=f"user:{acc.user_id}",
-                                    user_id=str(acc.user_id),
-                                ),
-                                tenant_id=str(acc.tenant_id),
-                            )
-                        if isinstance(poss, list):
-                            await pnl_service.handle_event(
-                                StandardRealtimeEvent(
-                                    type="position_snapshot",
-                                    exchange=acc.exchange,
-                                    env=acc.env,
-                                    account_id=acc_id,
-                                    payload={"positions": poss},
-                                    exchange_ts=0,
-                                    recv_ts=0,
-                                    seq=2,
-                                    channel=f"user:{acc.user_id}",
-                                    user_id=str(acc.user_id),
-                                ),
-                                tenant_id=str(acc.tenant_id),
-                            )
+
+                async def _sync_accounts_to_pnl() -> None:
+                    with contextlib.suppress(Exception):
+                        async with session_factory() as session:
+                            active_accounts = (
+                                await session.scalars(
+                                    select(ExchangeAccount).where(ExchangeAccount.status == "active")
+                                )
+                            ).all()
+                        for acc in active_accounts:
+                            acc_id = str(acc.id)
+                            snap = await snapshots.get_full_account_snapshot(acc_id)
+                            bals = snap.get("balances")
+                            poss = snap.get("positions")
+                            if bals:
+                                await pnl_service.handle_event(
+                                    StandardRealtimeEvent(
+                                        type="balance_snapshot",
+                                        exchange=acc.exchange,
+                                        env=acc.env,
+                                        account_id=acc_id,
+                                        payload={"balances": bals},
+                                        exchange_ts=0,
+                                        recv_ts=0,
+                                        seq=1,
+                                        channel=f"user:{acc.user_id}",
+                                        user_id=str(acc.user_id),
+                                    ),
+                                    tenant_id=str(acc.tenant_id),
+                                )
+                            if isinstance(poss, list):
+                                await pnl_service.handle_event(
+                                    StandardRealtimeEvent(
+                                        type="position_snapshot",
+                                        exchange=acc.exchange,
+                                        env=acc.env,
+                                        account_id=acc_id,
+                                        payload={"positions": poss},
+                                        exchange_ts=0,
+                                        recv_ts=0,
+                                        seq=2,
+                                        channel=f"user:{acc.user_id}",
+                                        user_id=str(acc.user_id),
+                                    ),
+                                    tenant_id=str(acc.tenant_id),
+                                )
+
+                await _sync_accounts_to_pnl()
 
                 async def _consume_pnl_batch(envelopes: list[Any]) -> None:
                     for env in envelopes:
                         raw_p = env.payload if isinstance(env.payload, dict) else {}
-                        if "type" not in raw_p:
-                            continue
-                        with contextlib.suppress(Exception):
-                            std_ev = StandardRealtimeEvent.model_validate(raw_p)
-                            await pnl_service.handle_event(std_ev)
+                        if "type" in raw_p:
+                            with contextlib.suppress(Exception):
+                                std_ev = StandardRealtimeEvent.model_validate(raw_p)
+                                await pnl_service.handle_event(std_ev)
+                        elif getattr(env, "event_type", "") in {"ticker", "mark_price"}:
+                            ex_n = str(raw_p.get("exchange") or "").strip().lower()
+                            sym_n = str(raw_p.get("symbol") or "").strip()
+                            raw_px = raw_p.get("mark_price") or raw_p.get("last")
+                            if ex_n and sym_n and raw_px is not None:
+                                with contextlib.suppress(Exception):
+                                    px = Decimal(str(raw_px))
+                                    if px > 0:
+                                        pnl_service.update_mark_price(ex_n, sym_n, px)
 
+                pnl_cycle = 0
                 while not stop_event.is_set():
                     try:
                         await bus.pump_once(
                             group_name="pnl-engine",
                             consumer_name=worker_id,
                             handler=_consume_pnl_batch,
-                            count=200,
+                            count=250,
                             block_ms=50,
                         )
+                        if pnl_cycle > 0 and pnl_cycle % 150 == 0:
+                            await _sync_accounts_to_pnl()
                         await pnl_service.flush_throttled()
                         await pnl_service.persist_minute_snapshots()
+                        pnl_cycle += 1
                     except Exception as exc:  # noqa: BLE001
                         logger.warning("pnl_flush_error", error_type=type(exc).__name__)
                     with contextlib.suppress(TimeoutError):

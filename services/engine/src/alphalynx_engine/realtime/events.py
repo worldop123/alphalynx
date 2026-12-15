@@ -76,13 +76,20 @@ class RealtimeEnvelope(BaseModel):
 
 
 class ChannelSequenceTracker:
-    """进程内异步安全的频道单调递增序列号分配器。"""
+    """跨进程（Redis INCR）与单测兜底异步安全的频道单调递增序列号分配器。"""
 
-    def __init__(self) -> None:
+    def __init__(self, redis_client: Any = None) -> None:
+        self._redis = redis_client
         self._counters: dict[str, int] = defaultdict(int)
         self._lock = asyncio.Lock()
 
     async def next_seq(self, channel: str) -> int:
+        if self._redis is not None and hasattr(self._redis, "incr"):
+            try:
+                val = await self._redis.incr(f"realtime:seq:{channel}")
+                return int(val)
+            except Exception:
+                pass
         async with self._lock:
             self._counters[channel] += 1
             return self._counters[channel]

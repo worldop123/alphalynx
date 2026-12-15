@@ -44,14 +44,14 @@ export function LiveBadge({
       data-testid="lynx-live-badge"
       title={title ?? label}
       className={cn(
-        "lynx-glass inline-flex items-center gap-2 rounded-full px-3 py-1 text-xs font-medium",
+        "lynx-glass inline-flex min-w-0 max-w-[175px] shrink items-center gap-2 whitespace-nowrap rounded-full px-3 py-1 text-xs font-medium sm:max-w-[260px]",
         isOnline && "border-[#16C784]/40 text-[#16C784]",
         isWarn && "border-amber-500/40 text-amber-400",
         !isOnline && !isWarn && "border-[#EA3943]/50 bg-[#EA3943]/10 text-[#EA3943]",
         className
       )}
     >
-      <span className="relative flex h-2 w-2">
+      <span className="relative flex h-2 w-2 shrink-0">
         {isOnline || isWarn ? (
           <span
             className={cn(
@@ -67,7 +67,7 @@ export function LiveBadge({
           )}
         />
       </span>
-      <span>{label}</span>
+      <span className="truncate">{label}</span>
       {isOnline && latencyMs !== null ? (
         <span className="lynx-mono-num text-[11px] opacity-90">· {latencyMs}ms</span>
       ) : null}

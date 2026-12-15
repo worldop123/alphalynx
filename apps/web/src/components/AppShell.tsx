@@ -187,7 +187,7 @@ export function AppShell({ children }: { children: ReactNode }): ReactElement {
   const unreadCount = useAppStore((s) => s.unreadNotifications);
 
   const { wsBadgeState, wsStatusDetail, latencyMs, apiClient } = useConsoleRealtime();
-  const uiTxt = SHELL_TEXT[locale] ?? SHELL_TEXT["zh-CN"];
+  const uiTxt = SHELL_TEXT[locale];
   const handleLocaleChange = (nextLocale: AppLocale): void => {
     setLocale(nextLocale);
     if (useAppStore.getState().accessToken) {
@@ -370,14 +370,14 @@ export function AppShell({ children }: { children: ReactNode }): ReactElement {
         {/* 顶部栏：实时 LiveBadge + 全局模拟盘/实盘切换 + 涨跌色/主题/语言 + 通知 + 用户菜单 */}
         <header className="lynx-glass sticky top-0 z-30 border-b border-[var(--lynx-glass-border)] px-3 py-2 sm:px-6 sm:py-2.5">
           <div className="flex items-center justify-between gap-2">
-            <div className="flex min-w-0 items-center gap-1.5 sm:gap-2.5">
+            <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden sm:gap-2.5">
               <button
                 type="button"
                 aria-label="Open menu"
                 onClick={() => {
                   setMobileMenuOpen(true);
                 }}
-                className="inline-flex min-h-[40px] min-w-[40px] items-center justify-center rounded-lg border border-[var(--lynx-glass-border)] lg:hidden"
+                className="inline-flex min-h-[40px] min-w-[40px] shrink-0 items-center justify-center rounded-lg border border-[var(--lynx-glass-border)] lg:hidden"
               >
                 <Menu className="h-4 w-4" />
               </button>
@@ -392,7 +392,7 @@ export function AppShell({ children }: { children: ReactNode }): ReactElement {
               <div
                 role="group"
                 aria-label="Trading Environment Switch"
-                className="inline-flex rounded-lg border border-[var(--lynx-glass-border)] bg-black/25 p-0.5 text-[11px] sm:text-xs"
+                className="inline-flex shrink-0 rounded-lg border border-[var(--lynx-glass-border)] bg-black/25 p-0.5 text-[11px] sm:text-xs"
               >
                 <button
                   type="button"

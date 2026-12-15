@@ -293,17 +293,18 @@ async def get_channel_snapshot(
     )
     now_ms = to_utc_ms(utc_now())
 
-    # 1. 优先读取 Redis 频道快照（含单调递增 seq）
-    cached = await _redis_get_json(kv, f"realtime:snapshot:{channel}")
-    if cached is not None:
-        return success_response(
-            ChannelSnapshotResponse(
-                channel=channel,
-                seq=int(cached.get("seq") or 0),
-                ts_ms=int(cached.get("ts_ms") or now_ms),
-                snapshot=dict(cached.get("data") or {}),
+    # 1. 优先读取 Redis 频道快照（含单调递增 seq；user: 频道始终聚合全账户实时快照）
+    if not channel.startswith("user:"):
+        cached = await _redis_get_json(kv, f"realtime:snapshot:{channel}")
+        if cached is not None:
+            return success_response(
+                ChannelSnapshotResponse(
+                    channel=channel,
+                    seq=int(cached.get("seq") or 0),
+                    ts_ms=int(cached.get("ts_ms") or now_ms),
+                    snapshot=dict(cached.get("data") or {}),
+                )
             )
-        )
 
     # 2. 按频道命名空间回退构建结构化快照
     if channel.startswith("user:"):
@@ -447,12 +448,28 @@ async def get_channel_snapshot(
             )
         )
 
-    # public:* 或 admin:* 回退查询 Redis 最新公共行情 key（如 public.ticker.okx.BTC-USDT）
+    # public:* 或 admin:* 回退查询 Redis 最新公共行情 key（如 public:market.quotes / public:trades.okx.BTC-USDT）
     if channel.startswith("public:") and kv is not None:
+        if channel == "public:market.quotes":
+            q_snap = await _redis_get_json(kv, "market:latest:quotes_summary")
+            if q_snap is not None:
+                return success_response(
+                    ChannelSnapshotResponse(
+                        channel=channel,
+                        seq=0,
+                        ts_ms=int(q_snap.get("updated_at_ms") or now_ms),
+                        snapshot=q_snap,
+                    )
+                )
         suffix = channel.removeprefix("public:")
         segments = suffix.split(".")
         if len(segments) >= 3:
-            d_type = "kline" if segments[0] == "kline" else segments[0]
+            raw_t = segments[0]
+            d_type = (
+                "trade"
+                if raw_t == "trades"
+                else ("orderbook" if raw_t == "depth" else ("kline" if raw_t == "kline" else raw_t))
+            )
             ex_name = segments[1]
             sym_part = segments[2]
             tf_part = segments[3] if len(segments) >= 4 else None

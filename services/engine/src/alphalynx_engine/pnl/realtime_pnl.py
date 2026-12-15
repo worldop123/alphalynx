@@ -254,11 +254,12 @@ class RealtimePnlService:
         return affected
 
     async def handle_event(self, event: StandardRealtimeEvent, *, tenant_id: str = "") -> None:
-        """统一消费标准化事件（mark_price / position_* / balance_*）。"""
-        if event.type == "mark_price" and event.symbol:
-            px = _d(event.payload.get("mark_price"))
-            if px > ZERO:
-                self.update_mark_price(event.exchange, event.symbol, px)
+        """统一消费标准化事件（mark_price / ticker / position_* / balance_*）。"""
+        if event.type in {"mark_price", "ticker"}:
+            sym = event.symbol or str(event.payload.get("symbol") or "")
+            px = _d(event.payload.get("mark_price") or event.payload.get("last"))
+            if sym and px > ZERO:
+                self.update_mark_price(event.exchange, sym, px)
             return
 
         if not event.account_id or not event.user_id:

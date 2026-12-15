@@ -9,8 +9,9 @@ import {
   useRealtimeConnectionStore,
   type RealtimeChannelState,
   type RealtimeConnectionStatus,
+  type RealtimeEnvelopeDto,
 } from "@alphalynx/sdk";
-import type { WsConnectionState } from "@alphalynx/ui";
+import { asStr, type WsConnectionState } from "@alphalynx/ui";
 import {
   createContext,
   useCallback,
@@ -177,20 +178,20 @@ export function ConsoleRealtimeProvider({ children }: { children: ReactNode }): 
         }
         const next: Record<string, ExchangeSyncHealthItem> = {};
         for (const row of res.data) {
-          const aid = String(row.id ?? "");
+          const aid = asStr(row.id, "");
           if (!aid) continue;
           const sh = (row.sync_health ?? {}) as Record<string, unknown>;
-          const envVal = String(row.env ?? "demo");
+          const envVal = asStr(row.env, "demo");
           if (envVal === "shadow") continue;
           next[aid] = {
             account_id: aid,
-            exchange: String(row.exchange ?? "okx"),
+            exchange: asStr(row.exchange, "okx"),
             env: envVal,
-            ...(row.label ? { label: String(row.label) } : {}),
-            ws_status: String(sh.ws_status ?? row.status ?? "active"),
+            ...(row.label ? { label: asStr(row.label) } : {}),
+            ws_status: asStr(sh.ws_status ?? row.status, "active"),
             last_msg_ts_ms: Number(sh.last_msg_ts_ms ?? 0),
             last_reconcile_ts_ms: Number(sh.last_reconcile_ts_ms ?? 0),
-            last_error: sh.last_error ? String(sh.last_error) : null,
+            last_error: sh.last_error ? asStr(sh.last_error) : null,
           };
         }
         setHealthMap(next);
@@ -202,8 +203,12 @@ export function ConsoleRealtimeProvider({ children }: { children: ReactNode }): 
   }, [accessToken, apiClient]);
 
   useEffect(() => {
-    const timer = window.setInterval(() => setNowTickMs(Date.now()), 5000);
-    return () => window.clearInterval(timer);
+    const timer = window.setInterval(() => {
+      setNowTickMs(Date.now());
+    }, 5000);
+    return () => {
+      window.clearInterval(timer);
+    };
   }, []);
 
   useEffect(() => {
@@ -211,60 +216,73 @@ export function ConsoleRealtimeProvider({ children }: { children: ReactNode }): 
       return undefined;
     }
     const unsubRadar = client.subscribeChannel("radar:opportunities", () => undefined);
-    const userCh = userId && userId !== "demo-user-001" ? `user:${userId}` : null;
-    const unsubUser = userCh
-      ? client.subscribeChannel(userCh, (msg: unknown) => {
-          const doc = (msg ?? {}) as Record<string, unknown>;
-          const evType = String(doc.type ?? doc.event_type ?? "");
-          const payload = (doc.payload ?? doc) as Record<string, unknown>;
-          if (evType === "private_stream_status" || evType === "api_key_invalid") {
-            const aid = String(payload.account_id ?? doc.account_id ?? "");
-            if (!aid) return;
-            setHealthMap((prev) => ({
-              ...prev,
-              [aid]: {
-                account_id: aid,
-                exchange: String(payload.exchange ?? prev[aid]?.exchange ?? "okx"),
-                env: String(payload.env ?? prev[aid]?.env ?? "demo"),
-                ...(payload.label
-                  ? { label: String(payload.label) }
-                  : prev[aid]?.label
-                    ? { label: prev[aid].label }
-                    : {}),
-                ws_status: evType === "api_key_invalid" ? "invalid" : String(payload.ws_status ?? "connected"),
-                last_msg_ts_ms: Number(payload.last_msg_ts_ms ?? Date.now()),
-                last_reconcile_ts_ms: Number(payload.last_reconcile_ts_ms ?? prev[aid]?.last_reconcile_ts_ms ?? 0),
-                last_error: payload.last_error ? String(payload.last_error) : payload.reason ? String(payload.reason) : null,
-              },
-            }));
-          } else if (
-            evType === "balance_update" ||
-            evType === "position_update" ||
-            evType === "order_update" ||
-            evType === "manual_order_sync"
-          ) {
-            const aid = String(payload.account_id ?? doc.account_id ?? "");
-            if (aid) {
-              setHealthMap((prev) =>
-                prev[aid]
-                  ? { ...prev, [aid]: { ...prev[aid], ws_status: "connected", last_msg_ts_ms: Date.now() } }
-                  : prev
-              );
-            }
-          }
-        })
-      : () => undefined;
     return () => {
       unsubRadar();
-      unsubUser();
       client.disconnect();
+    };
+  }, [client]);
+
+  useEffect(() => {
+    if (!client) {
+      return undefined;
+    }
+    const userCh = userId && userId !== "demo-user-001" ? `user:${userId}` : null;
+    if (!userCh) {
+      return undefined;
+    }
+    const unsubUser = client.subscribeChannel(userCh, (msg: unknown) => {
+      const doc = (msg ?? {}) as Record<string, unknown>;
+      const evType = asStr(doc.type ?? doc.event_type, "");
+      const payload = (doc.payload ?? doc) as Record<string, unknown>;
+      if (evType === "private_stream_status" || evType === "api_key_invalid") {
+        const aid = asStr(payload.account_id ?? doc.account_id, "");
+        if (!aid) return;
+        setHealthMap((prev) => ({
+          ...prev,
+          [aid]: {
+            account_id: aid,
+            exchange: asStr(payload.exchange, prev[aid]?.exchange ?? "okx"),
+            env: asStr(payload.env, prev[aid]?.env ?? "demo"),
+            ...(payload.label
+              ? { label: asStr(payload.label) }
+              : prev[aid]?.label
+                ? { label: prev[aid].label }
+                : {}),
+            ws_status: evType === "api_key_invalid" ? "invalid" : asStr(payload.ws_status, "connected"),
+            last_msg_ts_ms: Number(payload.last_msg_ts_ms ?? Date.now()),
+            last_reconcile_ts_ms: Number(payload.last_reconcile_ts_ms ?? prev[aid]?.last_reconcile_ts_ms ?? 0),
+            last_error: payload.last_error
+              ? asStr(payload.last_error)
+              : payload.reason
+                ? asStr(payload.reason)
+                : null,
+          },
+        }));
+      } else if (
+        evType === "balance_update" ||
+        evType === "position_update" ||
+        evType === "order_update" ||
+        evType === "manual_order_sync"
+      ) {
+        const aid = asStr(payload.account_id ?? doc.account_id, "");
+        if (aid) {
+          setHealthMap((prev) =>
+            prev[aid]
+              ? { ...prev, [aid]: { ...prev[aid], ws_status: "connected", last_msg_ts_ms: Date.now() } }
+              : prev
+          );
+        }
+      }
+    });
+    return () => {
+      unsubUser();
     };
   }, [client, userId]);
 
   const syncExchangeAccount = useCallback(
     async (accountId: string): Promise<Record<string, unknown> | null> => {
       const res = await apiClient.syncExchangeAccount(accountId);
-      const data = (res.data ?? {}) as Record<string, unknown>;
+      const data = res.data;
       const snap = (data.snapshot ?? {}) as Record<string, unknown>;
       const h = (snap.health ?? null) as Record<string, unknown> | null;
       if (h) {
@@ -272,12 +290,12 @@ export function ConsoleRealtimeProvider({ children }: { children: ReactNode }): 
           ...prev,
           [accountId]: {
             account_id: accountId,
-            exchange: String(h.exchange ?? prev[accountId]?.exchange ?? "okx"),
-            env: String(h.env ?? prev[accountId]?.env ?? "demo"),
-            ws_status: String(h.ws_status ?? "connected"),
+            exchange: asStr(h.exchange, prev[accountId]?.exchange ?? "okx"),
+            env: asStr(h.env, prev[accountId]?.env ?? "demo"),
+            ws_status: asStr(h.ws_status, "connected"),
             last_msg_ts_ms: Number(h.last_msg_ts_ms ?? Date.now()),
             last_reconcile_ts_ms: Number(h.last_reconcile_ts_ms ?? Date.now()),
-            last_error: h.last_error ? String(h.last_error) : null,
+            last_error: h.last_error ? asStr(h.last_error) : null,
           },
         }));
       }
@@ -306,7 +324,7 @@ export function ConsoleRealtimeProvider({ children }: { children: ReactNode }): 
         const envName = h.env === "live" ? "实盘" : "模拟盘";
         const lastTs = Math.max(h.last_msg_ts_ms || 0, h.last_reconcile_ts_ms || 0);
         const ageSec = lastTs > 0 ? Math.max(1, Math.round((nowTickMs - lastTs) / 1000)) : null;
-        const staleHint = ageSec !== null ? ` · 数据停留在 ${ageSec} 秒前` : "";
+        const staleHint = ageSec !== null ? ` · 数据停留在 ${String(ageSec)} 秒前` : "";
         if (st === "reconnecting") {
           return {
             wsBadgeState: "reconnecting",
@@ -363,7 +381,7 @@ const FALLBACK_CONSOLE_REALTIME: ConsoleRealtimeContextValue = {
   wsBadgeState: "disconnected",
   wsStatusDetail: null,
   exchangeHealthList: [],
-  syncExchangeAccount: async () => null,
+  syncExchangeAccount: () => Promise.resolve(null),
 };
 
 export function useConsoleRealtime(): ConsoleRealtimeContextValue {
@@ -378,8 +396,14 @@ export function useConsoleRealtime(): ConsoleRealtimeContextValue {
  * 控制台统一实时数据订阅 Hook：底层直接复用 @alphalynx/sdk 的 useRealtime（Centrifugo 增量 + 快照断档恢复）。
  */
 export function useConsoleChannel<T = Record<string, unknown>>(
-  channel: string | null | undefined
+  channel: string | null | undefined,
+  options?: {
+    mergeFn?: (prev: T | null, incoming: T, envelope: RealtimeEnvelopeDto<T>) => T;
+  }
 ): RealtimeChannelState<T> {
   const { client } = useConsoleRealtime();
-  return useRealtime<T>(channel, { client });
+  return useRealtime<T>(
+    channel,
+    options?.mergeFn ? { client, merge: options.mergeFn } : { client }
+  );
 }

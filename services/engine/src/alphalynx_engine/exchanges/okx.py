@@ -158,14 +158,24 @@ class OkxAdapter(CcxtAdapter):
         return await self._execute(f"okx:{method}:{path}", _call)
 
     async def _resolve_inst_id(self, symbol: str) -> str:
-        """将统一交易对（如 BTC/USDT:USDT）映射为 OKX instId（如 BTC-USDT-SWAP）。"""
+        """将统一交易对（如 BTC/USDT:USDT 或期权/交割合约）映射为 OKX instId。"""
         if symbol in self._markets_cache:
             return self._markets_cache[symbol].exchange_symbol
         if "/" not in symbol and "-" in symbol:
+            parts = symbol.split("-")
+            if len(parts) == 4 and parts[3] in {"C", "P"}:
+                return f"{parts[0]}-USD-{parts[1]}-{parts[2]}-{parts[3]}"
             return symbol
         markets = await self.load_markets()
         if symbol in markets:
             return markets[symbol].exchange_symbol
+        if ":" in symbol and "-" in symbol.split(":", 1)[1]:
+            # 期权或交割合约如 BTC/USD:BTC-261225-90000-C -> BTC-USD-261225-90000-C
+            base_part = symbol.split(":", 1)[0].replace("/", "-")
+            tail = symbol.split(":", 1)[1]
+            if "-" in tail:
+                _, rest = tail.split("-", 1)
+                return f"{base_part}-{rest}"
         base_part = symbol.split(":")[0].replace("/", "-")
         return f"{base_part}-SWAP" if ":" in symbol else base_part
 

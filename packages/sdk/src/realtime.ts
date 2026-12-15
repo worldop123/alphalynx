@@ -59,6 +59,7 @@ export interface CentrifugeLike {
   connect(): void;
   disconnect(): void;
   getSubscription?(channel: string): ChannelSubscriptionLike | null | undefined;
+  removeSubscription?(subscription: ChannelSubscriptionLike | null): void;
   newSubscription(
     channel: string,
     options?: { getToken?: () => Promise<string> }
@@ -358,6 +359,7 @@ export class AlphaLynxRealtimeClient {
     entry.listeners.delete(listener);
     if (entry.listeners.size === 0) {
       entry.sub.unsubscribe();
+      this.client?.removeSubscription?.(entry.sub);
       this.entries.delete(channel);
     }
   }

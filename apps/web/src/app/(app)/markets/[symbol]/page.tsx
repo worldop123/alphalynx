@@ -69,10 +69,13 @@ export default function SymbolDetailPage(): ReactElement {
   const depthStream = useConsoleChannel<{
     bids?: Array<{ price: number; size: number }>;
     asks?: Array<{ price: number; size: number }>;
-  }>(`public:depth.okx.${params.symbol}`);
+  }>(`public:orderbook.okx.${params.symbol}`);
   const tradesStream = useConsoleChannel<{
     trades?: Array<{ id: string; price: number; size: number; side: "buy" | "sell"; timeLabel: string }>;
   }>(`public:trades.okx.${params.symbol}`);
+  const klineStream = useConsoleChannel<{
+    bars?: Array<{ open_time_ms?: number; open?: number; high?: number; low?: number; close?: number }>;
+  }>(`public:kline.okx.${params.symbol}.15m`);
 
   useEffect(() => {
     let cancelled = false;
@@ -80,7 +83,7 @@ export default function SymbolDetailPage(): ReactElement {
       const [qRes, tRes, kRes, obRes, trRes, oiRes] = await Promise.allSettled([
         apiClient.getMarketQuotes(),
         apiClient.getMarketTicker("okx", displaySymbol),
-        apiClient.getMarketKlines("binance", displaySymbol, "15m", 60),
+        apiClient.getMarketKlines("okx", displaySymbol, "15m", 60),
         apiClient.getMarketOrderbook("okx", displaySymbol, 8),
         apiClient.getMarketTrades("okx", displaySymbol, 12),
         apiClient.getMarketOiLongShort(displaySymbol, "1h", 8),
@@ -142,6 +145,32 @@ export default function SymbolDetailPage(): ReactElement {
     : apiLastPx ?? quoteRow?.price ?? (apiKlines[apiKlines.length - 1]?.close ?? 0);
 
   const klineHistory = useMemo<KlineBar[]>(() => apiKlines, [apiKlines]);
+  const latestKlineBar = useMemo<KlineBar | null>(() => {
+    const streamBars = klineStream.data?.bars;
+    const tail = Array.isArray(streamBars) && streamBars.length > 0 ? streamBars[streamBars.length - 1] : null;
+    const baseTail =
+      tail && typeof tail.open_time_ms === "number"
+        ? {
+            time: Math.floor(tail.open_time_ms / 1000),
+            open: tail.open ?? 0,
+            high: tail.high ?? 0,
+            low: tail.low ?? 0,
+            close: tail.close ?? 0,
+          }
+        : klineHistory[klineHistory.length - 1] ?? null;
+    if (!baseTail) return null;
+    const livePx = Number(tickerStream.data?.last ?? 0);
+    if (Number.isFinite(livePx) && livePx > 0) {
+      return {
+        time: baseTail.time,
+        open: baseTail.open,
+        high: Math.max(baseTail.high, livePx),
+        low: Math.min(baseTail.low, livePx),
+        close: livePx,
+      };
+    }
+    return baseTail;
+  }, [klineHistory, klineStream.data?.bars, tickerStream.data?.last]);
   const chartMarkers = useMemo(
     () =>
       klineHistory[30]?.time
@@ -245,8 +274,18 @@ export default function SymbolDetailPage(): ReactElement {
     };
   }, []);
 
-  const bids = depthStream.data?.bids?.length ? depthStream.data.bids : apiBook.bids;
-  const asks = depthStream.data?.asks?.length ? depthStream.data.asks : apiBook.asks;
+  const bids = useMemo(() => {
+    const raw = depthStream.data?.bids?.length ? depthStream.data.bids : apiBook.bids;
+    return raw.map((b) =>
+      Array.isArray(b) ? { price: Number(b[0]), size: Number(b[1]) } : b
+    );
+  }, [apiBook.bids, depthStream.data?.bids]);
+  const asks = useMemo(() => {
+    const raw = depthStream.data?.asks?.length ? depthStream.data.asks : apiBook.asks;
+    return raw.map((a) =>
+      Array.isArray(a) ? { price: Number(a[0]), size: Number(a[1]) } : a
+    );
+  }, [apiBook.asks, depthStream.data?.asks]);
   const trades = tradesStream.data?.trades?.length ? tradesStream.data.trades : apiTrades;
 
   return (
@@ -291,6 +330,7 @@ export default function SymbolDetailPage(): ReactElement {
           </div>
           <KlineChart
             data={klineHistory}
+            latestBar={latestKlineBar}
             markers={chartMarkers}
             height={340}
           />

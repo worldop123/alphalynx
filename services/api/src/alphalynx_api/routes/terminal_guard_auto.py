@@ -416,7 +416,9 @@ async def place_terminal_orders(
         if leg_qty <= ZERO:
             continue
 
-        cid = f"ALXT_{str(acc.id).replace('-', '')[:8]}_{uuid.uuid4().hex[:8]}"
+        from alphalynx_engine.ssot import build_terminal_client_order_id
+
+        cid = build_terminal_client_order_id(str(acc.id))
         intent = OrderIntent(
             intent_id=cid,
             tenant_id=str(ctx.tenant_id),

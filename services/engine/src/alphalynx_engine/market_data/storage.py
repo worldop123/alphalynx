@@ -142,8 +142,8 @@ class MarketDataStore:
             payload={
                 "exchange": exchange,
                 "symbol": book.symbol,
-                "bids": [[lvl.price, lvl.amount] for lvl in book.bids],
-                "asks": [[lvl.price, lvl.amount] for lvl in book.asks],
+                "bids": [{"price": float(lvl.price), "size": float(lvl.amount)} for lvl in book.bids],
+                "asks": [{"price": float(lvl.price), "size": float(lvl.amount)} for lvl in book.asks],
                 "nonce": book.nonce,
                 "timestamp_ms": ts_ms,
             },
@@ -158,8 +158,26 @@ class MarketDataStore:
         """缓存最新逐笔成交并广播至 Redis Streams。"""
         if not trades:
             return
-        last = trades[-1]
-        ts_ms = int(last.get("timestamp") or to_utc_ms(utc_now()))
+        from datetime import UTC, datetime
+
+        normalized_trades: list[dict[str, Any]] = []
+        for idx, tr in enumerate(trades):
+            ts_raw = tr.get("timestamp_ms") or tr.get("timestamp") or to_utc_ms(utc_now())
+            ts_ms = int(ts_raw)
+            time_lbl = str(tr.get("timeLabel") or "")
+            if not time_lbl:
+                time_lbl = datetime.fromtimestamp(ts_ms / 1000, tz=UTC).astimezone().strftime("%H:%M:%S")
+            normalized_trades.append(
+                {
+                    "id": str(tr.get("id") or f"{ts_ms}-{idx}"),
+                    "price": float(tr.get("price") or 0.0),
+                    "size": float(tr.get("size") if tr.get("size") is not None else (tr.get("amount") or 0.0)),
+                    "side": "buy" if str(tr.get("side") or "buy").lower() == "buy" else "sell",
+                    "timestamp_ms": ts_ms,
+                    "timeLabel": time_lbl,
+                }
+            )
+        last_ts_ms = int(normalized_trades[0].get("timestamp_ms") or to_utc_ms(utc_now()))
         ch = f"public:trades.{exchange}.{sanitize_symbol_for_channel(symbol)}"
         await self._cache_and_publish(
             data_type="trade",
@@ -167,9 +185,24 @@ class MarketDataStore:
             symbol=symbol,
             channel=ch,
             event_type="trade",
-            event_ts_ms=ts_ms,
-            payload={"exchange": exchange, "symbol": symbol, "trades": trades},
+            event_ts_ms=last_ts_ms,
+            payload={"exchange": exchange, "symbol": symbol, "trades": normalized_trades},
         )
+
+    async def publish_quotes_summary(self, summary: dict[str, Any]) -> None:
+        """缓存全市场行情汇总并广播至 public:market.quotes 频道。"""
+        serialized = _serialize_dt_payload(summary)
+        encoded = json.dumps(serialized, separators=(",", ":"))
+        await self._redis.set("market:latest:quotes_summary", encoded, ex=60)
+        ts_ms = int(summary.get("updated_at_ms") or to_utc_ms(utc_now()))
+        env_msg = await self._seq_tracker.build_envelope(
+            channel="public:market.quotes",
+            event_type="quotes_summary",
+            environment=AccountEnvironment.LIVE,
+            event_ts_ms=ts_ms,
+            payload=serialized,
+        )
+        await self._bus.publish(env_msg)
 
     async def publish_funding_rate(
         self,

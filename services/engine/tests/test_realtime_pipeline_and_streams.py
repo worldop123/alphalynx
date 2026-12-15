@@ -628,7 +628,8 @@ async def test_realtime_pnl_service_250ms_throttle_minute_snapshot_and_coalesced
         bridge_clock[0] = 0.20
         pub_count = await bridge.flush_public_buffer()
         assert pub_count == 1
-        assert pushed_batches[-1][0]["params"]["data"]["payload"]["payload"]["last"] == "70200"
+        last_cmd = pushed_batches[-1][0]
+        assert (last_cmd.get("publish") or last_cmd.get("params"))["data"]["payload"]["payload"]["last"] == "70200"
 
     assert REALTIME_E2E_LATENCY_MS.labels(exchange="okx", channel_ns="public") is not None
     await engine.dispose()

@@ -7,6 +7,7 @@
 import asyncio
 import functools
 import hashlib
+import re
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -213,21 +214,64 @@ class CcxtAdapter(ExchangeAdapter):
         if self.exchange == "okx":
             config["options"]["createMarketBuyOrderRequiresPrice"] = False
             config["options"]["fetchCurrencies"] = False
+        elif self.exchange == "binance":
+            scope = (self.account_scope or "spot").lower()
+            default_type_map = {
+                "spot": "spot",
+                "usdm": "future",
+                "linear_perp": "future",
+                "coinm": "delivery",
+                "inverse_perp": "delivery",
+                "eapi": "option",
+                "option": "option",
+                "papi": "future",
+            }
+            config["options"]["defaultType"] = default_type_map.get(scope, "spot")
+            if self.env in {AccountEnvironment.DEMO, AccountEnvironment.TESTNET}:
+                config["options"]["fetchCurrencies"] = False
+                config["options"]["warnOnFetchCurrencies"] = False
 
         client = ccxt_cls(config)
 
-        # 对模拟盘 / 测试网映射 CCXT sandbox 或官方覆盖 URL
+        # 对模拟盘 / 测试网映射 CCXT sandbox、Bybit demo 或官方多域名覆盖 URL
         if self.env in {AccountEnvironment.DEMO, AccountEnvironment.TESTNET}:
-            if self.exchange == "okx" and hasattr(client, "set_sandbox_mode"):
-                client.set_sandbox_mode(True)
-            if self._endpoint.rest_url and hasattr(client, "urls"):
-                api_urls = client.urls.get("api")
-                if isinstance(api_urls, dict):
-                    for key_name in ("public", "private", "rest"):
-                        if key_name in api_urls:
-                            api_urls[key_name] = self._endpoint.rest_url
-                elif isinstance(api_urls, str):
-                    client.urls["api"] = self._endpoint.rest_url
+            if self.exchange == "binance":
+                if self.env == AccountEnvironment.TESTNET and hasattr(client, "set_sandbox_mode"):
+                    client.set_sandbox_mode(True)
+                elif self.env == AccountEnvironment.DEMO and hasattr(client, "urls"):
+                    api_urls = client.urls.get("api")
+                    if isinstance(api_urls, dict):
+                        for k, v in list(api_urls.items()):
+                            if not isinstance(v, str):
+                                continue
+                            if k.startswith("fapi"):
+                                api_urls[k] = re.sub(r"^https://[^/]+", "https://demo-fapi.binance.com", v)
+                            elif k.startswith("dapi"):
+                                api_urls[k] = re.sub(r"^https://[^/]+", "https://demo-dapi.binance.com", v)
+                            elif k in {"public", "private", "v1"}:
+                                api_urls[k] = re.sub(r"^https://[^/]+", "https://demo-api.binance.com", v)
+            elif self.exchange == "bybit":
+                if self.env == AccountEnvironment.DEMO:
+                    if hasattr(client, "enable_demo_trading"):
+                        client.enable_demo_trading(True)
+                    elif hasattr(client, "urls") and isinstance(client.urls.get("api"), dict):
+                        for k, v in list(client.urls["api"].items()):
+                            if isinstance(v, str):
+                                client.urls["api"][k] = re.sub(
+                                    r"^https://[^/]+", "https://api-demo.bybit.com", v
+                                )
+                elif hasattr(client, "set_sandbox_mode"):
+                    client.set_sandbox_mode(True)
+            elif self.exchange == "bitget":
+                # Bitget Demo 使用真实域名 + paptrading: 1 请求头
+                pass
+            elif self.exchange in {"gate", "deribit", "hyperliquid", "okx"}:
+                if hasattr(client, "set_sandbox_mode"):
+                    client.set_sandbox_mode(True)
+                if self.exchange == "okx" and self._endpoint.rest_url and hasattr(client, "urls"):
+                    api_urls = client.urls.get("api")
+                    if isinstance(api_urls, dict) and "rest" in api_urls:
+                        api_urls["rest"] = self._endpoint.rest_url
             elif hasattr(client, "set_sandbox_mode"):
                 client.set_sandbox_mode(True)
 
@@ -343,8 +387,28 @@ class CcxtAdapter(ExchangeAdapter):
         markets = await self.load_markets()
         market = markets.get(symbol)
         if market is None:
+            for item in markets.values():
+                if item.exchange_symbol == symbol:
+                    market = item
+                    break
+        if market is None and "-" in symbol and "/" not in symbol:
+            # 兼容期权/交割简化符号（如 BTC-261225-90000-C -> BTC-USD-261225-90000-C）
+            parts = symbol.split("-")
+            if len(parts) == 4 and parts[3] in {"C", "P"}:
+                alt_inst = f"{parts[0]}-USD-{parts[1]}-{parts[2]}-{parts[3]}"
+                alt_usdt = f"{parts[0]}-USDT-{parts[1]}-{parts[2]}-{parts[3]}"
+                for item in markets.values():
+                    if item.exchange_symbol in {alt_inst, alt_usdt}:
+                        market = item
+                        break
+        if market is None:
             markets = await self.load_markets(reload=True)
             market = markets.get(symbol)
+            if market is None:
+                for item in markets.values():
+                    if item.exchange_symbol == symbol:
+                        market = item
+                        break
         if market is None:
             raise ExchangeError(
                 f"交易对 {symbol} 在交易所 {self.exchange} 不存在",
@@ -386,12 +450,18 @@ class CcxtAdapter(ExchangeAdapter):
             if contracts == ZERO:
                 continue
             info_map = pos.get("info") if isinstance(pos.get("info"), dict) else {}
-            raw_pos_val = _to_dec(info_map.get("pos")) if info_map else None
+            raw_pos_val = _to_dec(
+                info_map.get("pos") or info_map.get("positionAmt") or info_map.get("size")
+            ) if info_map else None
             side_raw = str(pos.get("side") or "").strip().lower()
             if side_raw in {"long", "short"}:
                 resolved_side = side_raw
             elif raw_pos_val is not None and raw_pos_val != ZERO:
                 resolved_side = "long" if raw_pos_val > ZERO else "short"
+            elif str(info_map.get("side") or "").strip().lower() in {"buy", "long"}:
+                resolved_side = "long"
+            elif str(info_map.get("side") or "").strip().lower() in {"sell", "short"}:
+                resolved_side = "short"
             elif contracts < ZERO:
                 resolved_side = "short"
             else:
@@ -584,7 +654,7 @@ class CcxtAdapter(ExchangeAdapter):
         raw = await self._execute(
             "create_order",
             lambda: self._client.create_order(
-                request.symbol,
+                market.symbol,
                 ccxt_type,
                 request.side.value,
                 amount_str,
@@ -598,7 +668,7 @@ class CcxtAdapter(ExchangeAdapter):
                 await asyncio.sleep(0.2)
                 settled = await self.fetch_order(
                     parsed.order_id,
-                    request.symbol,
+                    market.symbol,
                     client_order_id=parsed.client_order_id,
                 )
                 if settled.filled > ZERO or settled.average_price is not None:

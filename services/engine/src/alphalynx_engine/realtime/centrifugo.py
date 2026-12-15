@@ -6,6 +6,7 @@
 3. 自动计算 exchange_ts → 推送完成 端到端延迟并上报 Prometheus 指标。
 """
 
+import contextlib
 import time
 from collections.abc import Callable
 
@@ -64,11 +65,10 @@ class CentrifugoPublisher:
 
         commands = [
             {
-                "method": "publish",
-                "params": {
+                "publish": {
                     "channel": env.channel,
                     "data": env.model_dump(),
-                },
+                }
             }
             for env in envelopes
         ]
@@ -89,13 +89,22 @@ class CentrifugoPublisher:
             resp.raise_for_status()
             return resp
 
-        await execute_with_resilience(
+        resp = await execute_with_resilience(
             _post,
             timeout_seconds=self._timeout_seconds,
             retry_policy=self._retry_policy,
             circuit_breaker=self._breaker,
             retry_exceptions=(httpx.TimeoutException, httpx.TransportError, OSError),
         )
+        with contextlib.suppress(Exception):
+            body = resp.json()
+            for idx, reply in enumerate(body.get("replies") or []):
+                if isinstance(reply, dict) and reply.get("error"):
+                    logger.warning(
+                        "centrifugo_publish_reply_error",
+                        channel=envelopes[idx].channel if idx < len(envelopes) else "",
+                        error=reply.get("error"),
+                    )
 
         pushed_ms = to_utc_ms(utc_now())
         for env in envelopes:
