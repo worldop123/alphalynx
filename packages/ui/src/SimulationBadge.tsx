@@ -5,9 +5,9 @@ export interface SimulationBadgeProps {
 }
 
 const ENV_LABELS: Record<SimulationBadgeProps["environment"], string> = {
-  demo: "模拟 · 官方模拟盘",
-  testnet: "模拟 · 测试网",
-  shadow: "模拟 · 本地影子盘",
+  demo: "官方模拟盘 · 真实API",
+  testnet: "测试网 · 真实API",
+  shadow: "本地影子盘 (无API)",
 };
 
 /**

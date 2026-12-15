@@ -474,7 +474,11 @@ export default function DashboardOverviewPage(): ReactElement {
   }, [apiRecentTrades, tradesStream.data?.trades]);
   const simEnv = environment === "live" ? undefined : environment;
   const syncLabel = lastSyncMs > 0 ? formatFriendlyTime(lastSyncMs) : { relative: "刚刚", exact: "" };
-  const primaryHealth = exchangeHealthList[0];
+  const primaryHealth =
+    exchangeHealthList.find((h) => h.env === environment && h.ws_status === "connected") ??
+    exchangeHealthList.find((h) => h.env === environment) ??
+    exchangeHealthList.find((h) => h.env === "demo" || h.env === "testnet") ??
+    exchangeHealthList[0];
 
   return (
     <div className="space-y-6">

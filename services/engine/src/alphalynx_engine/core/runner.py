@@ -5,7 +5,7 @@ import contextlib
 import json
 import secrets
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from decimal import Decimal
 from typing import Any
@@ -27,10 +27,11 @@ from alphalynx_shared.enums import (
     BotStatus,
     ExchangeId,
     MarketType,
+    OrderSide,
     RiskDecision,
 )
 from alphalynx_shared.logging import bind_log_context, get_logger
-from alphalynx_shared.types import ONE, ZERO, to_utc_ms, utc_now
+from alphalynx_shared.types import HUNDRED, ONE, ZERO, to_decimal, to_utc_ms, utc_now
 from pydantic import BaseModel, Field
 from redis.asyncio import Redis
 from sqlalchemy import select
@@ -166,6 +167,25 @@ class BotInstanceRuntime:
 
     async def handle_submitted_intent(self, intent: OrderIntent) -> GatewayDispatchOutcome:
         """策略提交下单意图的唯一回调：强制过 Lynx Shield、执行并持久化订单/成交。"""
+        # 若策略未显式给出止损价，但策略参数已配置 stop_loss_pct，则自动补全止损价以精确核算单笔风险
+        if (
+            not intent.reduce_only
+            and intent.stop_loss_price is None
+            and intent.reference_price > ZERO
+        ):
+            raw_sl_pct = (self.bot.strategy_params or {}).get("stop_loss_pct")
+            if raw_sl_pct is not None:
+                try:
+                    sl_pct = to_decimal(raw_sl_pct)
+                except Exception:
+                    sl_pct = ZERO
+                if ZERO < sl_pct < Decimal("50"):
+                    if intent.side == OrderSide.BUY:
+                        auto_sl = intent.reference_price * (ONE - sl_pct / HUNDRED)
+                    else:
+                        auto_sl = intent.reference_price * (ONE + sl_pct / HUNDRED)
+                    if auto_sl > ZERO:
+                        intent = replace(intent, stop_loss_price=auto_sl)
         resting = self.shadow_broker.get_resting_refs() if self.shadow_broker is not None else ()
         outcome = await self.gateway.execute_intent(
             intent,
@@ -774,6 +794,7 @@ class BotWorkerManager:
                     # 同一账户（净持仓模式）下可能同时运行多个同币种机器人：先扣除兄弟机器人持仓再判断外部冲突
                     sibling_pos_by_key: dict[str, Decimal] = {}
                     my_acct_scope = self._account_scope_key(runtime.bot)
+                    loaded_sib_ids: set[str] = {bot_id}
                     for sib_id, sib_rt in self._runtimes.items():
                         if sib_id == bot_id:
                             continue
@@ -781,10 +802,55 @@ class BotWorkerManager:
                             continue
                         if self._account_scope_key(sib_rt.bot) != my_acct_scope:
                             continue
+                        loaded_sib_ids.add(sib_id)
                         for s_sym, s_bk in sib_rt.pnl_tracker.positions.items():
                             if s_bk.signed_qty != ZERO:
                                 sk = symbol_match_key(s_sym)
                                 sibling_pos_by_key[sk] = sibling_pos_by_key.get(sk, ZERO) + s_bk.signed_qty
+
+                    # 启动期按顺序加载时，尚未加载进 _runtimes 的同账户活跃兄弟机器人在 DB 中的净持仓也必须计入，防止先启动的多币种机器人误吞其仓位
+                    db_sibs = (
+                        await session.scalars(
+                            select(Bot).where(
+                                Bot.user_id == runtime.bot.user_id,
+                                Bot.exchange == runtime.bot.exchange,
+                                Bot.environment == runtime.bot.environment,
+                                Bot.status.in_([BotStatus.RUNNING.value, BotStatus.PAPER.value]),
+                                Bot.id != runtime.bot.id,
+                            )
+                        )
+                    ).all()
+                    unloaded_sibs = [
+                        sb
+                        for sb in db_sibs
+                        if str(sb.id) not in loaded_sib_ids
+                        and self._account_scope_key(sb) == my_acct_scope
+                    ]
+                    if unloaded_sibs:
+                        unloaded_map = {sb.id: sb for sb in unloaded_sibs}
+                        sib_fills = (
+                            await session.scalars(
+                                select(BotFill)
+                                .where(BotFill.bot_id.in_(list(unloaded_map.keys())))
+                                .order_by(BotFill.executed_at.asc(), BotFill.created_at.asc())
+                            )
+                        ).all()
+                        sib_net_by_key: dict[tuple[uuid.UUID, str], Decimal] = {}
+                        for sf_row in sib_fills:
+                            sb = unloaded_map[sf_row.bot_id]
+                            sb_cutoff = int(
+                                (sb.strategy_state_json or {}).get("_reconciled_fills_before_ms") or 0
+                            )
+                            if sb_cutoff > 0 and to_utc_ms(sf_row.executed_at) <= sb_cutoff:
+                                continue
+                            sk = symbol_match_key(sf_row.symbol)
+                            delta = sf_row.amount if str(sf_row.side).lower() == "buy" else -sf_row.amount
+                            sib_net_by_key[(sf_row.bot_id, sk)] = (
+                                sib_net_by_key.get((sf_row.bot_id, sk), ZERO) + delta
+                            )
+                        for (_sbid, sk), net_q in sib_net_by_key.items():
+                            if net_q != ZERO:
+                                sibling_pos_by_key[sk] = sibling_pos_by_key.get(sk, ZERO) + net_q
 
                     ex_pos_dicts: list[dict[str, Any]] = []
                     for pos in ex_positions:
@@ -867,6 +933,10 @@ class BotWorkerManager:
                     if conflicts and pause_on_conflict:
                         db_bot = await session.scalar(select(Bot).where(Bot.id == runtime.bot.id))
                         target_bot = db_bot or runtime.bot
+                        if all(cf.clamped_signed_qty == ZERO for cf in conflicts):
+                            next_state = dict(target_bot.strategy_state_json or {})
+                            next_state["_reconciled_fills_before_ms"] = to_utc_ms(utc_now())
+                            target_bot.strategy_state_json = next_state
                         if BotStateMachine.can_transition(target_bot.status, BotStatus.PAUSED):
                             await BotStateMachine.transition(
                                 target_bot,
@@ -890,8 +960,19 @@ class BotWorkerManager:
                         )
                         ex_pos_map[pos.symbol] = ex_pos_map.get(pos.symbol, ZERO) + signed
                         ex_entry_map[pos.symbol] = pos.entry_price
+                    primary_key = symbol_match_key(runtime.bot.symbol or "")
+                    own_order_keys = {symbol_match_key(o.symbol) for o in all_bot_orders}
+                    shared_primary_sib_keys = {
+                        symbol_match_key(sb.symbol or "")
+                        for sb in db_sibs
+                        if sb.symbol
+                    }
                     for sym, ex_qty in ex_pos_map.items():
                         pk = symbol_match_key(sym)
+                        if pk != primary_key and pk not in own_order_keys:
+                            continue
+                        if pk in shared_primary_sib_keys and pk not in own_order_keys:
+                            continue
                         sib_claimed = sibling_pos_by_key.get(pk, ZERO)
                         if sib_claimed != ZERO:
                             continue
@@ -1025,13 +1106,14 @@ class BotWorkerManager:
         if not await lock.acquire():
             return None
 
+        adapter: ExchangeAdapter | None = None
         try:
             env = AccountEnvironment(bot.environment)
             strategy = self._registry.instantiate(bot.strategy_code, bot.strategy_params)
             if bot.strategy_state_json:
                 strategy.load_state(bot.strategy_state_json)
 
-            adapter: ExchangeAdapter | None = self._adapter_override
+            adapter = self._adapter_override
             shadow_broker: ShadowPaperBroker | None = None
             if env == AccountEnvironment.SHADOW:
                 shadow_broker = ShadowPaperBroker(
@@ -1119,8 +1201,14 @@ class BotWorkerManager:
                             saved_f = pnl_tracker.total_fees
                             saved_fn = pnl_tracker.total_funding
                             saved_pk = pnl_tracker.peak_equity
+                            cutoff_ms = int(
+                                (bot.strategy_state_json or {}).get("_reconciled_fills_before_ms") or 0
+                            )
                             seen_sig: set[tuple[str, str, str, str, int]] = set()
                             for hf in hist_fills:
+                                hf_ts_ms = to_utc_ms(hf.executed_at)
+                                if cutoff_ms > 0 and hf_ts_ms <= cutoff_ms:
+                                    continue
                                 sig = (
                                     hf.symbol,
                                     hf.side,
@@ -1206,7 +1294,13 @@ class BotWorkerManager:
             runtime_holder.append(runtime)
             runtime._sync_ctx_positions()
 
-            await self.reconcile_bot_on_start(runtime)
+            rep = await self.reconcile_bot_on_start(runtime)
+            if rep.paused_for_conflict:
+                if adapter is not None and self._adapter_override is None:
+                    with contextlib.suppress(Exception):
+                        await adapter.close()
+                await lock.release()
+                return None
 
             target_status = _resolve_active_status(bot, env)
             if self._session_factory is not None:

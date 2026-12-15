@@ -195,6 +195,15 @@ export function ConsoleRealtimeProvider({ children }: { children: ReactNode }): 
           };
         }
         setHealthMap(next);
+        const healthArr = Object.values(next);
+        const curEnv = useAppStore.getState().environment;
+        if (curEnv === "shadow" && healthArr.length > 0) {
+          if (healthArr.some((h) => h.env === "demo")) {
+            useAppStore.getState().setEnvironment("demo");
+          } else if (healthArr.some((h) => h.env === "testnet")) {
+            useAppStore.getState().setEnvironment("testnet");
+          }
+        }
       })
       .catch(() => undefined);
     return () => {
@@ -306,6 +315,8 @@ export function ConsoleRealtimeProvider({ children }: { children: ReactNode }): 
 
   const exchangeHealthList = useMemo(() => Object.values(healthMap), [healthMap]);
 
+  const environment = useAppStore((s) => s.environment);
+
   const { wsBadgeState, wsStatusDetail } = useMemo<{
     wsBadgeState: WsConnectionState;
     wsStatusDetail: string | null;
@@ -316,8 +327,19 @@ export function ConsoleRealtimeProvider({ children }: { children: ReactNode }): 
     if (status !== "connected") {
       return { wsBadgeState: "reconnecting", wsStatusDetail: null };
     }
-    // 绝不隐瞒私有流异常：若任一真实实盘/模拟盘私有 WS 断开或密钥失效，顶栏必须立刻变红/黄告警
-    for (const h of exchangeHealthList) {
+    // 按当前运行环境筛选对应交易所连接健康度（OKX Demo 视图仅检查 demo 账户，避免未绑定的待命密钥或停用测试网干扰），且绝不隐瞒所选环境断线
+    const exactEnvHealth =
+      environment === "live"
+        ? exchangeHealthList.filter((h) => h.env === "live")
+        : exchangeHealthList.filter((h) => h.env === environment);
+    const scopedHealth =
+      exactEnvHealth.length > 0
+        ? exactEnvHealth
+        : environment === "live"
+          ? exchangeHealthList.filter((h) => h.env === "live")
+          : exchangeHealthList.filter((h) => h.env === "demo" || h.env === "testnet");
+    const checkList = scopedHealth.length > 0 ? scopedHealth : exchangeHealthList;
+    for (const h of checkList) {
       const st = (h.ws_status || "").toLowerCase();
       if (st === "invalid" || st === "disconnected" || st === "reconnecting") {
         const exName = h.exchange.toUpperCase();
@@ -341,7 +363,7 @@ export function ConsoleRealtimeProvider({ children }: { children: ReactNode }): 
       }
     }
     return { wsBadgeState: "connected", wsStatusDetail: null };
-  }, [exchangeHealthList, nowTickMs, status]);
+  }, [environment, exchangeHealthList, nowTickMs, status]);
 
   const contextValue = useMemo<ConsoleRealtimeContextValue>(
     () => ({

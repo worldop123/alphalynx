@@ -120,6 +120,7 @@ export default function BotsListPage(): ReactElement {
   const [stopTarget, setStopTarget] = useState<BotItem | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [activeTagFilter, setActiveTagFilter] = useState<string>("all");
+  const [activeEnvFilter, setActiveEnvFilter] = useState<"all" | "demo" | "live" | "shadow">("all");
   const [batchCloseOpen, setBatchCloseOpen] = useState(false);
   const [batchModeValue, setBatchModeValue] = useState<string>("steady");
   const [batchLoading, setBatchLoading] = useState(false);
@@ -288,9 +289,22 @@ export default function BotsListPage(): ReactElement {
   }, [bots]);
 
   const sortedFilteredBots = useMemo(() => {
-    const filtered = activeTagFilter === "all" ? bots : bots.filter((b) => b.tags.includes(activeTagFilter));
+    const envFiltered =
+      activeEnvFilter === "all"
+        ? bots
+        : bots.filter((b) =>
+            activeEnvFilter === "demo"
+              ? b.env === "demo"
+              : activeEnvFilter === "live"
+                ? b.env === "live"
+                : b.env === "shadow"
+          );
+    const filtered =
+      activeTagFilter === "all"
+        ? envFiltered
+        : envFiltered.filter((b) => b.tags.includes(activeTagFilter));
     return [...filtered].sort((a, b) => Number(b.isPinned) - Number(a.isPinned));
-  }, [activeTagFilter, bots]);
+  }, [activeEnvFilter, activeTagFilter, bots]);
 
   const toggleSelectBot = (id: string): void => {
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
@@ -470,15 +484,59 @@ export default function BotsListPage(): ReactElement {
             type="button"
             onClick={() => {
               setActiveTagFilter("all");
+              setActiveEnvFilter("all");
             }}
             className={`min-h-[34px] rounded-lg border px-3 transition ${
-              activeTagFilter === "all"
+              activeTagFilter === "all" && activeEnvFilter === "all"
                 ? "border-[#00E5FF] bg-[#00E5FF]/15 font-semibold text-[#00E5FF]"
                 : "border-[var(--lynx-glass-border)] text-[var(--lynx-text-muted)]"
             }`}
           >
             全部 ({bots.length})
           </button>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveEnvFilter((prev) => (prev === "demo" ? "all" : "demo"));
+            }}
+            className={`min-h-[34px] rounded-lg border px-3 transition ${
+              activeEnvFilter === "demo"
+                ? "border-amber-400 bg-amber-400/15 font-semibold text-amber-300"
+                : "border-[var(--lynx-glass-border)] text-[var(--lynx-text-muted)]"
+            }`}
+          >
+            官方模拟盘 ({bots.filter((b) => b.env === "demo").length})
+          </button>
+          {bots.some((b) => b.env === "live") ? (
+            <button
+              type="button"
+              onClick={() => {
+                setActiveEnvFilter((prev) => (prev === "live" ? "all" : "live"));
+              }}
+              className={`min-h-[34px] rounded-lg border px-3 transition ${
+                activeEnvFilter === "live"
+                  ? "border-[#16C784] bg-[#16C784]/15 font-semibold text-[#16C784]"
+                  : "border-[var(--lynx-glass-border)] text-[var(--lynx-text-muted)]"
+              }`}
+            >
+              实盘 ({bots.filter((b) => b.env === "live").length})
+            </button>
+          ) : null}
+          {bots.some((b) => b.env === "shadow") ? (
+            <button
+              type="button"
+              onClick={() => {
+                setActiveEnvFilter((prev) => (prev === "shadow" ? "all" : "shadow"));
+              }}
+              className={`min-h-[34px] rounded-lg border px-3 transition ${
+                activeEnvFilter === "shadow"
+                  ? "border-purple-400 bg-purple-400/15 font-semibold text-purple-300"
+                  : "border-[var(--lynx-glass-border)] text-[var(--lynx-text-muted)]"
+              }`}
+            >
+              本地影子盘 ({bots.filter((b) => b.env === "shadow").length})
+            </button>
+          ) : null}
           {allTags.map((tag) => (
             <button
               key={tag}
@@ -780,12 +838,15 @@ export default function BotsListPage(): ReactElement {
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--lynx-glass-border)]">
-              {bots.map((bot) => (
+              {sortedFilteredBots.map((bot) => (
                 <tr key={bot.id}>
                   <td className="py-2.5 font-bold">
-                    <Link href={`/bots/${bot.id}`} className="hover:text-[#00E5FF]">
-                      {bot.name}
-                    </Link>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Link href={`/bots/${bot.id}`} className="hover:text-[#00E5FF]">
+                        {bot.name}
+                      </Link>
+                      {bot.env !== "live" ? <SimulationBadge environment={bot.env} /> : <Badge variant="profit">实盘</Badge>}
+                    </div>
                   </td>
                   <td className="lynx-mono-num py-2.5">{bot.symbol}</td>
                   <td className="py-2.5">

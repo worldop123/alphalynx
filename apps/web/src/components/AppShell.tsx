@@ -186,7 +186,13 @@ export function AppShell({ children }: { children: ReactNode }): ReactElement {
   const setOnboardingDone = useAppStore((s) => s.setOnboardingDone);
   const unreadCount = useAppStore((s) => s.unreadNotifications);
 
-  const { wsBadgeState, wsStatusDetail, latencyMs, apiClient } = useConsoleRealtime();
+  const { wsBadgeState, wsStatusDetail, latencyMs, apiClient, exchangeHealthList } =
+    useConsoleRealtime();
+  const preferredSimEnv = exchangeHealthList.some((h) => h.env === "demo")
+    ? "demo"
+    : exchangeHealthList.some((h) => h.env === "testnet")
+      ? "testnet"
+      : "shadow";
   const uiTxt = SHELL_TEXT[locale];
   const handleLocaleChange = (nextLocale: AppLocale): void => {
     setLocale(nextLocale);
@@ -397,7 +403,7 @@ export function AppShell({ children }: { children: ReactNode }): ReactElement {
                 <button
                   type="button"
                   onClick={() => {
-                    setEnvironment("shadow");
+                    setEnvironment(preferredSimEnv);
                   }}
                   className={cn(
                     "whitespace-nowrap rounded-md px-2 py-1 font-semibold transition-colors sm:px-2.5",

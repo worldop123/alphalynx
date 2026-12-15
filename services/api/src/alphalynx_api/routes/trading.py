@@ -520,6 +520,9 @@ def _bot_to_dict(
         "name": b.name,
         "exchange": b.exchange,
         "environment": b.environment,
+        "mode": b.mode,
+        "exchange_account_id": str(b.exchange_account_id) if b.exchange_account_id else None,
+        "credential_id": str(b.credential_id) if b.credential_id else None,
         "is_simulated": (b.environment != AccountEnvironment.LIVE.value),
         "is_shadow": is_shadow,
         "data_source": data_source,
@@ -1460,12 +1463,25 @@ async def update_bot(
                     next_order_effects.append(f"{k}={v}（下一周期生效）")
         bot.strategy_params = merged
     if body.allocated_equity_usdt is not None:
+        prev_alloc = to_decimal(bot.allocated_equity_usdt)
         alloc = to_decimal(body.allocated_equity_usdt)
         if alloc <= ZERO:
             raise ValidationError("分配资金必须大于 0 USDT")
         if bot.trading_mode == TradingMode.EXTREME.value and alloc > Decimal("200"):
             raise ValidationError("极限模式单账户权益上限 200 USDT")
         bot.allocated_equity_usdt = alloc
+        # 无未实现持仓浮亏时，同步调整 current/peak equity 避免缩减资金后触发虚假高水位回撤熔断
+        if alloc != prev_alloc and to_decimal(bot.unrealized_pnl_usdt) == ZERO:
+            if alloc < prev_alloc and to_decimal(bot.peak_equity_usdt) > alloc:
+                bot.current_equity_usdt = alloc
+                bot.peak_equity_usdt = alloc
+            elif alloc > prev_alloc:
+                delta = alloc - prev_alloc
+                bot.current_equity_usdt = to_decimal(bot.current_equity_usdt) + delta
+                bot.peak_equity_usdt = max(
+                    to_decimal(bot.peak_equity_usdt) + delta,
+                    bot.current_equity_usdt,
+                )
         next_order_effects.append(f"投入上限调整为 {format(alloc, 'f')} USDT（下一笔开仓生效）")
     if body.universe_config_json is not None:
         bot.universe_config_json = body.universe_config_json

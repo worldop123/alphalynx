@@ -25,7 +25,12 @@ export function CommandPalette({
   const router = useRouter();
   const { toast } = useLynxToast();
   const { toggleColorHabit, toggleTheme } = useLynxTheme();
-  const { apiClient } = useConsoleRealtime();
+  const { apiClient, exchangeHealthList } = useConsoleRealtime();
+  const preferredSimEnv = exchangeHealthList.some((h) => h.env === "demo")
+    ? "demo"
+    : exchangeHealthList.some((h) => h.env === "testnet")
+      ? "testnet"
+      : "shadow";
   const accessToken = useAppStore((s) => s.accessToken);
   const environment = useAppStore((s) => s.environment);
   const setEnvironment = useAppStore((s) => s.setEnvironment);
@@ -89,10 +94,10 @@ export function CommandPalette({
       {
         id: "act-toggle-env",
         group: "动作",
-        label: environment === "live" ? "切换回模拟盘 (Shadow / Demo)" : "切换至实盘视图 (Live)",
+        label: environment === "live" ? "切换回模拟盘 (Demo / Shadow)" : "切换至实盘视图 (Live)",
         desc: "立即改变顶栏与终端运行环境上下文",
         onRun: () => {
-          setEnvironment(environment === "live" ? "shadow" : "live");
+          setEnvironment(environment === "live" ? preferredSimEnv : "live");
           toast({ title: `已切换为${environment === "live" ? "模拟盘" : "实盘"}视图`, variant: "info" });
           onClose();
         },

@@ -1142,3 +1142,133 @@ def test_demo_arena_leaderboard_ranks_small_cap_high_roi() -> None:
     assert lb["winner_bot"]["name"] == "SOL-MoE 小资金"
     assert lb["winner_bot"]["roi_pct"] > lb["rankings"][1]["roi_pct"]
     assert lb["best_small_cap_combo"]["strategy_code"] == "ai_autopilot_trader"
+
+
+@pytest.mark.asyncio
+async def test_small_cap_bot_auto_attaches_stop_loss_from_strategy_params() -> None:
+    """小资金（55U）策略未显式传 stop_loss_price 时，runner 应依据 strategy_params.stop_loss_pct 自动补全，避免误拒 SINGLE_TRADE_RISK_EXCEEDED。"""
+    from datetime import UTC, datetime
+    from alphalynx_shared.db.base import Base
+    from alphalynx_shared.db.models import Bot, Tenant, User
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    sf = async_sessionmaker(engine, expire_on_commit=False)
+
+    t_id, u_id, bot_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    async with sf() as s, s.begin():
+        s.add(Tenant(id=t_id, slug=f"t-{t_id.hex[:6]}", name="T"))
+        s.add(User(id=u_id, tenant_id=t_id, email=f"u-{u_id.hex[:6]}@ex.com", display_name="Test", password_hash="x"))
+        bot = Bot(
+            id=bot_id,
+            tenant_id=t_id,
+            user_id=u_id,
+            credential_id=uuid.uuid4(),
+            profile_id=uuid.uuid4(),
+            exchange_account_id=uuid.uuid4(),
+            name="SmallCap AutoSL",
+            exchange="okx",
+            environment="demo",
+            market_type="linear_perp",
+            symbol="SOL/USDT:USDT",
+            symbols_json=["SOL/USDT:USDT"],
+            strategy_code="unit_dummy_bot",
+            strategy_params={"stop_loss_pct": "2.0"},
+            trading_mode="steady",
+            status=BotStatus.RUNNING.value,
+            allocated_equity_usdt=Decimal("55"),
+            current_equity_usdt=Decimal("55"),
+            peak_equity_usdt=Decimal("55"),
+        )
+        s.add(bot)
+
+    reg = StrategyRegistry()
+    reg.register(_DummyBotStrategy)
+    redis = _FakeRedis()
+    norm = EventNormalizer(
+        bus=RedisEventBus(redis),  # type: ignore[arg-type]
+        seq_tracker=ChannelSequenceTracker(),
+        snapshot_store=AccountStateSnapshotStore(redis),  # type: ignore[arg-type]
+    )
+    now = datetime.now(UTC)
+    mock_adapter = AsyncMock()
+    mock_adapter.fetch_open_orders.return_value = []
+    mock_adapter.fetch_my_trades.return_value = []
+    mock_adapter.fetch_positions.return_value = []
+    mock_adapter.fetch_account_bills.return_value = []
+    mock_adapter.load_markets.return_value = {
+        "SOL/USDT:USDT": MarketInfo(
+            symbol="SOL/USDT:USDT",
+            exchange_symbol="SOL-USDT-SWAP",
+            base="SOL",
+            quote="USDT",
+            settle="USDT",
+            market_type=MarketType.LINEAR_PERP,
+            price_precision=Decimal("0.01"),
+            amount_precision=Decimal("1"),
+            tick_size=Decimal("0.01"),
+            step_size=Decimal("1"),
+            min_amount=Decimal("0.01"),
+            max_amount=None,
+            min_notional=Decimal("0"),
+            contract_size=Decimal("1"),
+        )
+    }
+    mock_adapter.create_order.return_value = OrderInfo(
+        order_id="ord-sol-sl-1",
+        client_order_id=build_bot_client_order_id(str(bot_id)),
+        symbol="SOL/USDT:USDT",
+        side=OrderSide.BUY,
+        order_type="market",
+        status="closed",
+        amount=Decimal("0.2"),
+        filled=Decimal("0.2"),
+        remaining=ZERO,
+        price=None,
+        average_price=Decimal("100"),
+        stop_price=None,
+        created_at=now,
+        updated_at=now,
+        fee=Decimal("0.01"),
+        fee_currency="USDT",
+        raw={"tradeId": "tr-sol-sl-1"},
+    )
+
+    mgr = BotWorkerManager(
+        worker_id="w-autosl",
+        redis_client=redis,  # type: ignore[arg-type]
+        session_factory=sf,
+        registry=reg,
+        normalizer=norm,
+        adapter_override=mock_adapter,
+    )
+    rt = await mgr.start_bot(bot, policy=RiskPolicy.from_mode(TradingMode.STEADY))
+    assert rt is not None
+
+    # 无 stop_loss_price 时若不补全：nominal=20U / leverage=2 = 10U > 55 * 1.5% = 0.825U 会被拒绝；
+    # 补全 2.0% 止损后：risk = 20 * 0.02 = 0.40U <= 0.825U，应当放行。
+    intent = OrderIntent(
+        intent_id="intent-autosl-1",
+        tenant_id=str(t_id),
+        user_id=str(u_id),
+        bot_id=str(bot_id),
+        credential_id=str(bot.credential_id),
+        exchange=ExchangeId.OKX,
+        environment=AccountEnvironment.DEMO,
+        market_type=MarketType.LINEAR_PERP,
+        symbol="SOL/USDT:USDT",
+        side=OrderSide.BUY,
+        order_type=OrderType.MARKET,
+        quantity=Decimal("0.2"),
+        price=None,
+        reference_price=Decimal("100"),
+        leverage=Decimal("2"),
+        stop_loss_price=None,
+        strategy_code="unit_dummy_bot",
+    )
+    outcome = await rt.handle_submitted_intent(intent)
+    assert outcome.approved is True, outcome.risk_result.reasons
+    assert mock_adapter.create_order.called
+    await engine.dispose()
