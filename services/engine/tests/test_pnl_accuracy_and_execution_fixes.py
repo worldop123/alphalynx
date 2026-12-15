@@ -1086,3 +1086,59 @@ async def test_bot_worker_uniqueness_and_sibling_cid_isolation(tmp_path: Path) -
         assert [f.exchange_trade_id for f in fills_b1] == ["own-tid-1"]
         assert [f.exchange_trade_id for f in fills_b2] == ["sibling-tid-1"]
     await engine.dispose()
+
+
+def test_demo_arena_leaderboard_ranks_small_cap_high_roi() -> None:
+    """验证 7 天欧易模拟盘赛马榜优先选出小投入高净回报低回撤的稳定赚 U 机器人。"""
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from alphalynx_engine.quant.auto_trainer import build_demo_arena_leaderboard
+
+    b_small = SimpleNamespace(
+        id=uuid.uuid4(),
+        name="SOL-MoE 小资金",
+        exchange="okx",
+        environment="demo",
+        status="running",
+        market_type="linear_perp",
+        symbol="SOL/USDT:USDT",
+        strategy_code="ai_autopilot_trader",
+        trading_mode="ai_managed",
+        allocated_equity_usdt=Decimal("60"),
+        realized_pnl_usdt=Decimal("14.5"),
+        unrealized_pnl_usdt=Decimal("1.5"),
+        total_fees_usdt=Decimal("0.6"),
+        total_funding_usdt=Decimal("0"),
+        max_drawdown_pct=Decimal("2.1"),
+        strategy_params={"timeframe": "smart", "allow_short": True},
+    )
+    b_big = SimpleNamespace(
+        id=uuid.uuid4(),
+        name="BTC-大资金",
+        exchange="okx",
+        environment="demo",
+        status="running",
+        market_type="linear_perp",
+        symbol="BTC/USDT:USDT",
+        strategy_code="trend_following",
+        trading_mode="balanced",
+        allocated_equity_usdt=Decimal("500"),
+        realized_pnl_usdt=Decimal("18.0"),
+        unrealized_pnl_usdt=Decimal("0"),
+        total_fees_usdt=Decimal("2.0"),
+        total_funding_usdt=Decimal("0"),
+        max_drawdown_pct=Decimal("6.5"),
+        strategy_params={"timeframe": "1h", "allow_short": True},
+    )
+    fills = [
+        SimpleNamespace(bot_id=b_small.id, realized_pnl=Decimal("8.0"), executed_at=datetime.now(UTC)),
+        SimpleNamespace(bot_id=b_small.id, realized_pnl=Decimal("6.5"), executed_at=datetime.now(UTC)),
+        SimpleNamespace(bot_id=b_big.id, realized_pnl=Decimal("18.0"), executed_at=datetime.now(UTC)),
+    ]
+    lb = build_demo_arena_leaderboard([b_small, b_big], fills, window_days=7)
+    assert lb["total_demo_bots"] == 2
+    assert lb["active_demo_bots"] == 2
+    assert lb["winner_bot"]["name"] == "SOL-MoE 小资金"
+    assert lb["winner_bot"]["roi_pct"] > lb["rankings"][1]["roi_pct"]
+    assert lb["best_small_cap_combo"]["strategy_code"] == "ai_autopilot_trader"

@@ -14,7 +14,7 @@ from alphalynx_shared.config import Settings
 from alphalynx_shared.crypto.envelope import EnvelopeCipher
 from alphalynx_shared.crypto.kms import build_master_key_provider
 from alphalynx_shared.db.base import create_async_db_engine, create_session_factory
-from alphalynx_shared.db.models import Bot, ExchangeAccount
+from alphalynx_shared.db.models import Bot, BotFill, ExchangeAccount
 from alphalynx_shared.logging import configure_logging, get_logger
 from alphalynx_shared.middleware import TraceIdMiddleware
 from alphalynx_shared.schemas import ApiResponse, success_response
@@ -165,6 +165,8 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                 from alphalynx_engine.market_data.live_feed import fetch_live_klines
                 from alphalynx_engine.market_data.storage import redis_latest_key
                 from alphalynx_engine.quant.auto_trainer import (
+                    DEMO_ARENA_REPORT_PATH,
+                    build_demo_arena_leaderboard,
                     run_closed_loop_demo_training_and_benchmark,
                 )
                 from alphalynx_engine.risk.models import RiskPolicy
@@ -197,8 +199,45 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                             json.dumps(rep.to_dict(), ensure_ascii=False, separators=(",", ":")),
                             ex=86400,
                         )
+                        if rep.promoted:
+                            reloaded = 0
+                            for rt in list(manager._runtimes.values()):
+                                fn = getattr(rt.strategy, "reload_moe_model", None)
+                                if callable(fn) and fn():
+                                    reloaded += 1
+                            logger.info("auto_trainer_hot_reloaded_runtimes", count=reloaded)
                     except Exception as exc:  # noqa: BLE001
                         logger.warning("auto_trainer_bg_error", error=str(exc))
+
+                async def _refresh_demo_arena_leaderboard() -> None:
+                    async with session_factory() as session:
+                        demo_bots = (
+                            await session.scalars(
+                                select(Bot).where(
+                                    Bot.exchange == "okx",
+                                    Bot.environment == "demo",
+                                )
+                            )
+                        ).all()
+                        demo_ids = [b.id for b in demo_bots]
+                        demo_fills: list[BotFill] = []
+                        if demo_ids:
+                            demo_fills = list(
+                                (
+                                    await session.scalars(
+                                        select(BotFill).where(BotFill.bot_id.in_(demo_ids))
+                                    )
+                                ).all()
+                            )
+                    lb = build_demo_arena_leaderboard(demo_bots, demo_fills, window_days=7)
+                    payload = json.dumps(lb, ensure_ascii=False, separators=(",", ":"))
+                    await redis_client.set("quant:demo_arena:leaderboard", payload, ex=3600)
+                    with contextlib.suppress(OSError):
+                        DEMO_ARENA_REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
+                        DEMO_ARENA_REPORT_PATH.write_text(
+                            json.dumps(lb, ensure_ascii=False, indent=2),
+                            encoding="utf-8",
+                        )
 
                 while not stop_event.is_set():
                     try:
@@ -491,16 +530,18 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                                                     )
                                                 )
 
-                        # 每 30 轮 (~60s) 对所有实盘/官方模拟盘运行中机器人执行 SSOT 交易所对账（防假持仓/冲突拦截）
+                        # 每 30 轮 (~60s) 对所有实盘/官方模拟盘运行中机器人执行 SSOT 交易所对账并刷新 7 天模拟盘赛马榜
                         if loop_tick % 30 == 0 and manager._runtimes:
                             with contextlib.suppress(Exception):
                                 await manager.reconcile_all_active_bots()
+                            with contextlib.suppress(Exception):
+                                await _refresh_demo_arena_leaderboard()
 
-                        # 每 6 小时后台非阻塞运行一轮全策略模拟盘基准 + 防亏损 MoE 训练（仅首次或周期到期触发）
+                        # 每 2 小时后台非阻塞运行一轮全策略/多周期模拟盘基准 + 防亏损 MoE 训练（7 天连续 84 轮进化）
                         now_mono = time.monotonic()
                         if (
                             (last_train_ts == 0.0 and loop_tick >= 15)
-                            or (now_mono - last_train_ts >= 6 * 3600)
+                            or (now_mono - last_train_ts >= 2 * 3600)
                         ) and (trainer_task is None or trainer_task.done()):
                             last_train_ts = now_mono
                             trainer_task = asyncio.create_task(_run_trainer_job())

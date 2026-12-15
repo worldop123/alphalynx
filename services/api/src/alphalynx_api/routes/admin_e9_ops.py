@@ -339,19 +339,41 @@ async def admin_override_reject_research(
     ],
 )
 async def admin_get_auto_trainer_status(request: Request) -> ApiResponse[dict[str, Any]]:
-    """查询全策略模拟盘基准与本地 MoE 防亏损自训练最新状态。"""
+    """查询全策略模拟盘基准、7 天模拟盘赛马榜与本地 MoE 防亏损自训练最新状态。"""
     import json
 
-    from alphalynx_engine.quant.auto_trainer import DEFAULT_REPORT_PATH
+    from alphalynx_engine.quant.auto_trainer import DEFAULT_REPORT_PATH, DEMO_ARENA_REPORT_PATH
     from alphalynx_engine.quant.moe_model import load_moe_runtime_if_exists
 
     redis_cli = getattr(request.app.state, "redis_client", None)
+    arena_data: dict[str, Any] | None = None
+    if redis_cli is not None:
+        raw_arena = await redis_cli.get("quant:demo_arena:leaderboard")
+        if raw_arena:
+            try:
+                arena_parsed = json.loads(
+                    raw_arena.decode() if isinstance(raw_arena, bytes) else str(raw_arena)
+                )
+                if isinstance(arena_parsed, dict):
+                    arena_data = arena_parsed
+            except Exception:
+                pass
+    if arena_data is None and DEMO_ARENA_REPORT_PATH.exists():
+        try:
+            arena_parsed = json.loads(DEMO_ARENA_REPORT_PATH.read_text(encoding="utf-8"))
+            if isinstance(arena_parsed, dict):
+                arena_data = arena_parsed
+        except Exception:
+            pass
+
     if redis_cli is not None:
         raw = await redis_cli.get("quant:auto_trainer:latest")
         if raw:
             try:
                 parsed = json.loads(raw.decode() if isinstance(raw, bytes) else str(raw))
                 if isinstance(parsed, dict):
+                    if arena_data is not None:
+                        parsed["demo_arena_7d"] = arena_data
                     return success_response(parsed)
             except Exception:
                 pass
@@ -360,6 +382,8 @@ async def admin_get_auto_trainer_status(request: Request) -> ApiResponse[dict[st
         try:
             parsed = json.loads(DEFAULT_REPORT_PATH.read_text(encoding="utf-8"))
             if isinstance(parsed, dict):
+                if arena_data is not None:
+                    parsed["demo_arena_7d"] = arena_data
                 return success_response(parsed)
         except Exception:
             pass
@@ -375,8 +399,51 @@ async def admin_get_auto_trainer_status(request: Request) -> ApiResponse[dict[st
             "candidate_metrics": {},
             "benchmarks": [],
             "best_demo_combo": {},
+            "demo_arena_7d": arena_data,
         }
     )
+
+
+@admin_e9_router.get(
+    "/auto-trainer/leaderboard",
+    response_model=ApiResponse[dict[str, Any]],
+    dependencies=[
+        Depends(require_roles(RoleCode.SUPER_ADMIN, RoleCode.OPERATOR, RoleCode.SUPPORT))
+    ],
+)
+async def admin_get_demo_arena_leaderboard(
+    request: Request,
+    session: AsyncSession = Depends(get_rls_session),  # noqa: B008
+) -> ApiResponse[dict[str, Any]]:
+    """实时统计并排行 7 天欧易模拟盘全策略小资金高回报赛马榜。"""
+    import json
+
+    from alphalynx_engine.quant.auto_trainer import build_demo_arena_leaderboard
+    from alphalynx_shared.db.models import Bot, BotFill
+
+    demo_bots = (
+        await session.scalars(
+            select(Bot).where(Bot.exchange == "okx", Bot.environment == "demo")
+        )
+    ).all()
+    demo_ids = [b.id for b in demo_bots]
+    demo_fills = (
+        list((await session.scalars(select(BotFill).where(BotFill.bot_id.in_(demo_ids)))).all())
+        if demo_ids
+        else []
+    )
+    lb = build_demo_arena_leaderboard(demo_bots, demo_fills, window_days=7)
+    redis_cli = getattr(request.app.state, "redis_client", None)
+    if redis_cli is not None:
+        try:
+            await redis_cli.set(
+                "quant:demo_arena:leaderboard",
+                json.dumps(lb, ensure_ascii=False, separators=(",", ":")),
+                ex=3600,
+            )
+        except Exception:
+            pass
+    return success_response(lb)
 
 
 @admin_e9_router.post(

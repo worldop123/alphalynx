@@ -172,6 +172,14 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
         self._hwm_by_symbol: dict[str, Decimal] = {}
         self._lwm_by_symbol: dict[str, Decimal] = {}
 
+    def reload_moe_model(self) -> bool:
+        """当后台自动训练晋级新 MoE 权重时热重载私有模型，保留当前持仓状态。"""
+        fresh = load_moe_runtime_if_exists()
+        if fresh is None:
+            return False
+        self._moe_runtime = fresh
+        return True
+
     async def _check_risk_exits(self, symbol: str, price: Decimal, *, ts_ms: int = 0) -> bool:
         pos = self.ctx.get_position(symbol)
         entry = self.ctx.get_avg_entry_price(symbol)

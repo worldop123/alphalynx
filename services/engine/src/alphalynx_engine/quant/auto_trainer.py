@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -38,6 +39,7 @@ from alphalynx_engine.quant.moe_model import (
 logger = get_logger(__name__)
 
 DEFAULT_REPORT_PATH = Path("deploy/local_runtime/models/auto_trainer_report.json")
+DEMO_ARENA_REPORT_PATH = Path("deploy/local_runtime/models/demo_arena_7d.json")
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +66,8 @@ class DemoBenchmarkRow:
     win_rate_pct: float
     profit_factor: float
     total_trades: int
+    timeframe: str = "1h"
+    market_type: str = "linear_perp"
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,12 +100,23 @@ class ClosedLoopTrainReport:
         }
 
 
-async def _fetch_okx_1h_rows(
+_OKX_TF_MAP: dict[str, str] = {
+    "5m": "5m",
+    "15m": "15m",
+    "30m": "30m",
+    "1h": "1H",
+    "4h": "4H",
+}
+
+
+async def _fetch_okx_rows(
     client: httpx.AsyncClient,
     okx_inst: str,
-    target_bars: int = 500,
+    *,
+    bar: str = "1H",
+    target_bars: int = 360,
 ) -> tuple[list[list[Any]], float]:
-    """从 OKX 公共行情抓取多页 1H 历史 K 线（支持全区域直连）及当前资金费率。"""
+    """从 OKX 公共行情抓取多页指定周期历史 K 线（支持全区域直连）及当前资金费率。"""
     collected: dict[int, list[Any]] = {}
     after_ts: str | None = None
     for page in range(4):
@@ -110,7 +125,7 @@ async def _fetch_okx_1h_rows(
             if page == 0
             else "https://www.okx.com/api/v5/market/history-candles"
         )
-        params: dict[str, Any] = {"instId": okx_inst, "bar": "1H", "limit": 300 if page == 0 else 100}
+        params: dict[str, Any] = {"instId": okx_inst, "bar": bar, "limit": 300 if page == 0 else 100}
         if after_ts is not None:
             params["after"] = after_ts
         r = await client.get(endpoint, params=params)
@@ -149,77 +164,95 @@ async def fetch_recent_training_datasets(
         ("ETH/USDT:USDT", "ETHUSDT"),
         ("SOL/USDT:USDT", "SOLUSDT"),
         ("BNB/USDT:USDT", "BNBUSDT"),
+        ("LTC/USDT:USDT", "LTCUSDT"),
+        ("XRP/USDT:USDT", "XRPUSDT"),
+        ("DOGE/USDT:USDT", "DOGEUSDT"),
+        ("AVAX/USDT:USDT", "AVAXUSDT"),
     ),
-    limit: int = 500,
+    timeframes: tuple[str, ...] = ("15m", "30m", "1h", "4h"),
+    limit: int = 360,
 ) -> dict[str, dict[str, Any]]:
-    """拉取真实多币种 1h K 线 + 资金费率（OKX 全局直连优先，Binance 备用）。"""
+    """拉取多币种、多周期（15m/30m/1h/4h）真实 K 线 + 资金费率（OKX 全局直连优先，Binance 备用）。"""
     datasets: dict[str, dict[str, Any]] = {}
     async with httpx.AsyncClient(timeout=12.0) as client:
         for sym, bn_sym in symbols:
-            try:
-                okx_inst = bn_sym.replace("USDT", "-USDT-SWAP")
-                okx_rows, okx_fr = await _fetch_okx_1h_rows(client, okx_inst, target_bars=limit)
-                if len(okx_rows) >= 220:
-                    datasets[sym] = {
-                        "symbol": sym,
-                        "ts_ms": [int(x[0]) for x in okx_rows],
-                        "opens": [float(x[1]) for x in okx_rows],
-                        "highs": [float(x[2]) for x in okx_rows],
-                        "lows": [float(x[3]) for x in okx_rows],
-                        "closes": [float(x[4]) for x in okx_rows],
-                        "volumes": [float(x[5]) for x in okx_rows],
-                        "funding_rates": [okx_fr] * len(okx_rows),
-                    }
-                    continue
+            okx_inst = bn_sym.replace("USDT", "-USDT-SWAP")
+            for tf in timeframes:
+                okx_bar = _OKX_TF_MAP.get(tf, tf)
+                ds_key = sym if tf == "1h" else f"{sym}@{tf}"
+                try:
+                    okx_rows, okx_fr = await _fetch_okx_rows(
+                        client, okx_inst, bar=okx_bar, target_bars=limit
+                    )
+                    if len(okx_rows) >= 180:
+                        datasets[ds_key] = {
+                            "symbol": sym,
+                            "timeframe": tf,
+                            "ts_ms": [int(x[0]) for x in okx_rows],
+                            "opens": [float(x[1]) for x in okx_rows],
+                            "highs": [float(x[2]) for x in okx_rows],
+                            "lows": [float(x[3]) for x in okx_rows],
+                            "closes": [float(x[4]) for x in okx_rows],
+                            "volumes": [float(x[5]) for x in okx_rows],
+                            "funding_rates": [okx_fr] * len(okx_rows),
+                        }
+                        continue
 
-                r_k, r_fr = await asyncio.gather(
-                    client.get(
-                        "https://fapi.binance.com/fapi/v1/klines",
-                        params={"symbol": bn_sym, "interval": "1h", "limit": limit},
-                    ),
-                    client.get(
-                        "https://fapi.binance.com/fapi/v1/fundingRate",
-                        params={"symbol": bn_sym, "limit": 100},
-                    ),
-                    return_exceptions=True,
-                )
-                if isinstance(r_k, Exception) or r_k.status_code != 200:
-                    continue
-                rows = r_k.json()
-                if not isinstance(rows, list) or len(rows) < 220:
-                    continue
-                fr_val = 0.0001
-                if not isinstance(r_fr, Exception) and r_fr.status_code == 200 and r_fr.json():
-                    fr_val = float(r_fr.json()[-1].get("fundingRate", 0.0001))
-                datasets[sym] = {
-                    "symbol": sym,
-                    "ts_ms": [int(x[0]) for x in rows],
-                    "opens": [float(x[1]) for x in rows],
-                    "highs": [float(x[2]) for x in rows],
-                    "lows": [float(x[3]) for x in rows],
-                    "closes": [float(x[4]) for x in rows],
-                    "volumes": [float(x[5]) for x in rows],
-                    "funding_rates": [fr_val] * len(rows),
-                }
-            except Exception as exc:
-                logger.warning("auto_trainer_fetch_symbol_failed", symbol=sym, error=str(exc))
+                    r_k, r_fr = await asyncio.gather(
+                        client.get(
+                            "https://fapi.binance.com/fapi/v1/klines",
+                            params={"symbol": bn_sym, "interval": tf, "limit": limit},
+                        ),
+                        client.get(
+                            "https://fapi.binance.com/fapi/v1/fundingRate",
+                            params={"symbol": bn_sym, "limit": 100},
+                        ),
+                        return_exceptions=True,
+                    )
+                    if isinstance(r_k, Exception) or r_k.status_code != 200:
+                        continue
+                    rows = r_k.json()
+                    if not isinstance(rows, list) or len(rows) < 180:
+                        continue
+                    fr_val = 0.0001
+                    if not isinstance(r_fr, Exception) and r_fr.status_code == 200 and r_fr.json():
+                        fr_val = float(r_fr.json()[-1].get("fundingRate", 0.0001))
+                    datasets[ds_key] = {
+                        "symbol": sym,
+                        "timeframe": tf,
+                        "ts_ms": [int(x[0]) for x in rows],
+                        "opens": [float(x[1]) for x in rows],
+                        "highs": [float(x[2]) for x in rows],
+                        "lows": [float(x[3]) for x in rows],
+                        "closes": [float(x[4]) for x in rows],
+                        "volumes": [float(x[5]) for x in rows],
+                        "funding_rates": [fr_val] * len(rows),
+                    }
+                except Exception as exc:
+                    logger.warning(
+                        "auto_trainer_fetch_symbol_failed",
+                        symbol=sym,
+                        timeframe=tf,
+                        error=str(exc),
+                    )
     return datasets
 
 
-def _datasets_to_bars(sym: str, data: dict[str, Any]) -> list[NormalizedKline]:
+def _datasets_to_bars(sym: str, data: dict[str, Any], *, timeframe: str = "1h") -> list[NormalizedKline]:
     ts_ms_list = data.get("ts_ms")
     opens = data["opens"]
     highs = data["highs"]
     lows = data["lows"]
     closes = data["closes"]
     volumes = data["volumes"]
-    base_dt = datetime.now(UTC) - timedelta(hours=len(closes))
+    step_sec = {"5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "4h": 14400}.get(timeframe, 3600)
+    base_dt = datetime.now(UTC) - timedelta(seconds=step_sec * len(closes))
     bars: list[NormalizedKline] = []
     for i in range(len(closes)):
         open_ms = (
             int(ts_ms_list[i])
             if isinstance(ts_ms_list, list) and i < len(ts_ms_list)
-            else int((base_dt + timedelta(hours=i)).timestamp() * 1000)
+            else int((base_dt + timedelta(seconds=step_sec * i)).timestamp() * 1000)
         )
         bars.append(
             NormalizedKline(
@@ -227,7 +260,7 @@ def _datasets_to_bars(sym: str, data: dict[str, Any]) -> list[NormalizedKline]:
                 environment=AccountEnvironment.SHADOW,
                 market_type=MarketType.LINEAR_PERP,
                 symbol=sym,
-                timeframe="1h",
+                timeframe=timeframe,
                 open_time_ms=open_ms,
                 open=Decimal(str(round(float(opens[i]), 6))),
                 high=Decimal(str(round(float(highs[i]), 6))),
@@ -243,34 +276,54 @@ def _datasets_to_bars(sym: str, data: dict[str, Any]) -> list[NormalizedKline]:
 async def run_all_modes_demo_benchmark(
     datasets: dict[str, dict[str, Any]],
 ) -> list[DemoBenchmarkRow]:
-    """对全部核心交易模式与策略运行模拟盘仿真回测，统计各组合收益率、夏普与最大回撤。"""
+    """对多策略 × 多交易模式 × 多方向 × 多周期运行小资金高回报模拟盘对比回测。"""
     if not datasets:
         return []
-    primary_sym = next(iter(datasets.keys()))
-    bars = _datasets_to_bars(primary_sym, datasets[primary_sym])
-    if len(bars) < 80:
+    base_keys = [k for k in datasets if "@" not in k]
+    primary_sym = base_keys[0] if base_keys else next(iter(datasets.keys())).split("@", 1)[0]
+    bars_by_tf: dict[str, list[NormalizedKline]] = {}
+    for tf in ("15m", "30m", "1h", "4h"):
+        cand_key = primary_sym if tf == "1h" else f"{primary_sym}@{tf}"
+        ds = datasets.get(cand_key) or datasets.get(primary_sym)
+        if ds is not None:
+            b = _datasets_to_bars(primary_sym, ds, timeframe=tf)
+            if len(b) >= 80:
+                bars_by_tf[tf] = b
+    if not bars_by_tf:
         return []
 
     engine = BacktestEngine()
-    combos: tuple[tuple[str, TradingMode, Decimal, dict[str, Any]], ...] = (
-        ("mean_reversion_rsi", TradingMode.CONSERVATIVE, Decimal("1"), {}),
-        ("trend_ema", TradingMode.STEADY, Decimal("2"), {}),
-        ("lightweight_quant_alpha", TradingMode.BALANCED, Decimal("3"), {}),
-        ("ai_autopilot_trader", TradingMode.AGGRESSIVE, Decimal("4"), {}),
-        ("ai_autopilot_trader", TradingMode.AI_MANAGED, Decimal("3"), {}),
+    combos: tuple[tuple[str, TradingMode, MarketType, str, Decimal, dict[str, Any]], ...] = (
+        ("ai_autopilot_trader", TradingMode.AI_MANAGED, MarketType.LINEAR_PERP, "1h", Decimal("3"), {"allow_short": True}),
+        ("ai_autopilot_trader", TradingMode.AGGRESSIVE, MarketType.LINEAR_PERP, "15m", Decimal("4"), {"allow_short": True}),
+        ("ai_autopilot_trader", TradingMode.AI_MANAGED, MarketType.LINEAR_PERP, "4h", Decimal("3"), {"allow_short": True}),
+        ("ai_autopilot_trader", TradingMode.STEADY, MarketType.SPOT, "1h", Decimal("1"), {"allow_short": False}),
+        ("lightweight_quant_alpha", TradingMode.BALANCED, MarketType.LINEAR_PERP, "30m", Decimal("3"), {"allow_short": True}),
+        ("lightweight_quant_alpha", TradingMode.AGGRESSIVE, MarketType.LINEAR_PERP, "1h", Decimal("4"), {"allow_short": True}),
+        ("lightweight_quant_alpha", TradingMode.BALANCED, MarketType.SPOT, "15m", Decimal("1"), {"allow_short": False}),
+        ("ai_regime_switcher", TradingMode.AI_MANAGED, MarketType.LINEAR_PERP, "1h", Decimal("3"), {}),
+        ("trend_following", TradingMode.BALANCED, MarketType.LINEAR_PERP, "1h", Decimal("3"), {"allow_short": True}),
+        ("trend_following", TradingMode.BALANCED, MarketType.LINEAR_PERP, "4h", Decimal("3"), {"allow_short": True}),
+        ("ema_trend", TradingMode.STEADY, MarketType.LINEAR_PERP, "15m", Decimal("2"), {}),
+        ("momentum_breakout", TradingMode.AGGRESSIVE, MarketType.LINEAR_PERP, "15m", Decimal("3"), {}),
+        ("mean_reversion", TradingMode.STEADY, MarketType.LINEAR_PERP, "15m", Decimal("2"), {}),
+        ("rsi_reversion", TradingMode.BALANCED, MarketType.LINEAR_PERP, "15m", Decimal("2"), {}),
+        ("spot_grid", TradingMode.STEADY, MarketType.SPOT, "15m", Decimal("1"), {"grid_count": 8, "grid_range_pct": "8", "order_usdt": "25"}),
+        ("smart_dca", TradingMode.STEADY, MarketType.SPOT, "1h", Decimal("1"), {"interval_hours": 4, "amount_per_order_usdt": "25"}),
     )
     rows: list[DemoBenchmarkRow] = []
-    for strat_code, mode, lev, params in combos:
+    for strat_code, mode, mtype, tf, lev, params in combos:
+        bars = bars_by_tf.get(tf) or next(iter(bars_by_tf.values()))
         try:
             res = await engine.run(
                 BacktestConfig(
                     strategy_code=strat_code,
                     strategy_params=params,
                     exchange=ExchangeId.OKX,
-                    market_type=MarketType.LINEAR_PERP,
+                    market_type=mtype,
                     symbol=primary_sym,
-                    timeframe="1h",
-                    initial_capital_usdt=Decimal("10000"),
+                    timeframe=tf,
+                    initial_capital_usdt=Decimal("500"),
                     trading_mode=mode,
                     leverage=lev,
                 ),
@@ -288,6 +341,8 @@ async def run_all_modes_demo_benchmark(
                     win_rate_pct=round(float(m.win_rate_pct), 2),
                     profit_factor=round(float(m.profit_factor), 3),
                     total_trades=int(m.total_trades),
+                    timeframe=tf,
+                    market_type=mtype.value,
                 )
             )
         except Exception as exc:
@@ -295,10 +350,143 @@ async def run_all_modes_demo_benchmark(
                 "demo_benchmark_combo_skipped",
                 strategy=strat_code,
                 mode=mode.value,
+                timeframe=tf,
                 error=str(exc),
             )
     rows.sort(key=lambda r: (r.sharpe_ratio, r.total_return_pct), reverse=True)
     return rows
+
+
+def build_demo_arena_leaderboard(
+    bots: Sequence[Any],
+    fills: Sequence[Any],
+    *,
+    window_days: int = 7,
+) -> dict[str, Any]:
+    """汇总 7 天欧易模拟盘全策略实盘赛马榜，筛选小投入大回报最优赚钱机器人与组合。"""
+    now = utc_now()
+    cutoff = now - timedelta(days=window_days)
+
+    fills_by_bot: dict[str, list[Any]] = {}
+    for f in fills:
+        ex_at = getattr(f, "executed_at", None) or getattr(f, "created_at", None)
+        if ex_at is not None:
+            if ex_at.tzinfo is None:
+                ex_at = ex_at.replace(tzinfo=UTC)
+            if ex_at < cutoff:
+                continue
+        fills_by_bot.setdefault(str(getattr(f, "bot_id")), []).append(f)
+
+    rankings: list[dict[str, Any]] = []
+    strategy_buckets: dict[tuple[str, str, str], dict[str, Any]] = {}
+    active_cnt = 0
+
+    for b in bots:
+        if getattr(b, "exchange", "") != "okx" or getattr(b, "environment", "") != "demo":
+            continue
+        status_val = str(getattr(b, "status", ""))
+        if status_val in {"running", "paper"}:
+            active_cnt += 1
+
+        bid = str(getattr(b, "id"))
+        alloc = float(getattr(b, "allocated_equity_usdt", 0) or 0)
+        realized = float(getattr(b, "realized_pnl_usdt", 0) or 0)
+        unrealized = float(getattr(b, "unrealized_pnl_usdt", 0) or 0)
+        fees = abs(float(getattr(b, "total_fees_usdt", 0) or 0))
+        funding = float(getattr(b, "total_funding_usdt", 0) or 0)
+        mdd = abs(float(getattr(b, "max_drawdown_pct", 0) or 0))
+        net_pnl = realized + unrealized - fees + funding
+        roi_pct = (net_pnl / alloc * 100.0) if alloc > 0 else 0.0
+
+        bot_fills = fills_by_bot.get(bid, [])
+        closing_pnls = [
+            float(getattr(f, "realized_pnl", 0) or 0)
+            for f in bot_fills
+            if float(getattr(f, "realized_pnl", 0) or 0) != 0.0
+        ]
+        wins = sum(1 for p in closing_pnls if p > 0)
+        win_rate = (wins / len(closing_pnls) * 100.0) if closing_pnls else 0.0
+
+        params = dict(getattr(b, "strategy_params", None) or {})
+        tf = str(params.get("timeframe") or "1h")
+        direction = (
+            "spot_long"
+            if getattr(b, "market_type", "") == "spot"
+            else (
+                str(params.get("direction"))
+                if params.get("direction")
+                else ("long_short" if params.get("allow_short", True) else "long_only")
+            )
+        )
+        small_cap_bonus = 1.15 if 0 < alloc <= 100 else (1.0 if alloc <= 250 else 0.85)
+        score = (roi_pct - 0.35 * mdd) * small_cap_bonus + min(len(bot_fills), 20) * 0.05
+
+        row = {
+            "bot_id": bid,
+            "name": str(getattr(b, "name", "")),
+            "status": status_val,
+            "market_type": str(getattr(b, "market_type", "")),
+            "direction": direction,
+            "symbol": str(getattr(b, "symbol", "")),
+            "strategy_code": str(getattr(b, "strategy_code", "")),
+            "trading_mode": str(getattr(b, "trading_mode", "")),
+            "timeframe": tf,
+            "allocated_equity_usdt": round(alloc, 2),
+            "net_pnl_usdt": round(net_pnl, 4),
+            "realized_pnl_usdt": round(realized, 4),
+            "unrealized_pnl_usdt": round(unrealized, 4),
+            "total_fees_usdt": round(fees, 4),
+            "roi_pct": round(roi_pct, 3),
+            "max_drawdown_pct": round(mdd, 3),
+            "trades_7d": len(bot_fills),
+            "win_rate_pct": round(win_rate, 2),
+            "arena_score": round(score, 3),
+        }
+        rankings.append(row)
+
+        bk_key = (row["strategy_code"], row["timeframe"], row["market_type"])
+        agg = strategy_buckets.setdefault(
+            bk_key,
+            {
+                "strategy_code": row["strategy_code"],
+                "timeframe": row["timeframe"],
+                "market_type": row["market_type"],
+                "bots": 0,
+                "trades_7d": 0,
+                "total_alloc": 0.0,
+                "total_net_pnl": 0.0,
+            },
+        )
+        agg["bots"] += 1
+        agg["trades_7d"] += row["trades_7d"]
+        agg["total_alloc"] += alloc
+        agg["total_net_pnl"] += net_pnl
+
+    rankings.sort(key=lambda r: (r["trades_7d"] > 0, r["arena_score"], r["roi_pct"]), reverse=True)
+    summary_list: list[dict[str, Any]] = []
+    for agg in strategy_buckets.values():
+        ta = agg["total_alloc"]
+        agg_roi = (agg["total_net_pnl"] / ta * 100.0) if ta > 0 else 0.0
+        summary_list.append(
+            {
+                **agg,
+                "total_alloc": round(ta, 2),
+                "total_net_pnl": round(agg["total_net_pnl"], 4),
+                "combined_roi_pct": round(agg_roi, 3),
+            }
+        )
+    summary_list.sort(key=lambda x: (x["combined_roi_pct"], x["trades_7d"]), reverse=True)
+
+    return {
+        "window_days": window_days,
+        "updated_at": now.isoformat(),
+        "total_demo_bots": len(rankings),
+        "active_demo_bots": active_cnt,
+        "winner_bot": rankings[0] if rankings else None,
+        "best_small_cap_combo": summary_list[0] if summary_list else None,
+        "rankings": rankings,
+        "strategy_summary": summary_list,
+    }
 
 
 async def run_closed_loop_demo_training_and_benchmark(
