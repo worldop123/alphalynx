@@ -269,8 +269,11 @@ def map_exchange_exception(
         )
 
     if (
-        cls_name in {"OnMaintenance", "ExchangeNotAvailable"}
+        code_str == "451"
+        or cls_name in {"OnMaintenance", "ExchangeNotAvailable"}
         or "maintenance" in lowered
+        or "restricted location" in lowered
+        or "451" in lowered
         or "503" in lowered
     ):
         return ExchangeMaintenanceError(

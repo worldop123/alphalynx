@@ -26,10 +26,11 @@ from alphalynx_engine.ssot import (
     merge_balance_delta,
     merge_open_orders_snapshot,
     normalize_order_dict,
+    symbol_match_key,
 )
 from alphalynx_engine.exchanges.base import ExchangeAdapter
 from alphalynx_engine.exchanges.credentials import EngineAccountDecryptor
-from alphalynx_engine.exchanges.exceptions import ExchangeAuthError
+from alphalynx_engine.exchanges.exceptions import ExchangeAuthError, ExchangeMaintenanceError
 from alphalynx_engine.exchanges.factory import ExchangeAdapterFactory
 from alphalynx_engine.realtime.events import channel_for_user, serialize_decimal_payload
 from alphalynx_engine.realtime.normalizer import (
@@ -995,12 +996,30 @@ class PrivateStreamPoolManager:
         stop_event: asyncio.Event,
     ) -> None:
         local_stop = asyncio.Event()
+        total_ws = len(ws_clients)
+        unavailable_ws = 0
 
         async def _stream_reader(client: Any) -> None:
-            async for msg in client.listen(local_stop):
-                if stop_event.is_set() or local_stop.is_set():
-                    break
-                await self._handle_parsed_message(account, msg, adapter=adapter)
+            nonlocal unavailable_ws
+            try:
+                async for msg in client.listen(local_stop):
+                    if stop_event.is_set() or local_stop.is_set():
+                        break
+                    await self._handle_parsed_message(account, msg, adapter=adapter)
+            except ExchangeMaintenanceError as m_exc:
+                unavailable_ws += 1
+                # 多条私有流并行时（如 Binance spot+usdm），单条流遇地区限制(451)或维护时保持其余可用流在线
+                if total_ws > 1 and unavailable_ws < total_ws:
+                    logger.warning(
+                        "private_stream_scope_unavailable",
+                        account_id=str(account.id),
+                        exchange=account.exchange,
+                        scope=getattr(client, "scope", "unknown"),
+                        error=str(m_exc),
+                    )
+                    await local_stop.wait()
+                    return
+                raise
 
         async def _reconcile_and_lock_loop() -> None:
             lock_refresh_interval = max(1.0, self._lock_ttl / 3.0)

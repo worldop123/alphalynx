@@ -7,6 +7,7 @@
 
 import hashlib
 import hmac
+import os
 import time
 from datetime import datetime
 from decimal import Decimal
@@ -27,6 +28,7 @@ from alphalynx_engine.exchanges.types import (
     ApiPermissionsResult,
     BalanceItem,
     MarginMode,
+    MarketInfo,
     OptionContractInfo,
     OptionGreeks,
     OrderInfo,
@@ -41,6 +43,8 @@ from alphalynx_engine.exchanges.types import (
 
 class BinanceAdapter(CcxtAdapter):
     """Binance 全业务线适配器（spot / usdm / coinm / eapi / papi 与多环境）。"""
+
+    _SPOT_UNAVAILABLE_ENVS: set[str] = set()
 
     def __init__(
         self,
@@ -65,8 +69,18 @@ class BinanceAdapter(CcxtAdapter):
         self.use_papi = use_papi or effective_scope == "papi"
         self._recv_window = int(kwargs.get("recv_window", 5000))
         self._time_offset_ms = 0
+        self._spot_unavailable = self.env.value in self._SPOT_UNAVAILABLE_ENVS
         self._owns_http_client = http_client is None
-        self._http_client = http_client or httpx.AsyncClient(timeout=self._timeout_seconds)
+        proxy_url = (
+            os.getenv("EXCHANGE_HTTP_PROXY")
+            or os.getenv("HTTPS_PROXY")
+            or os.getenv("https_proxy")
+            or ""
+        ).strip()
+        self._http_client = http_client or httpx.AsyncClient(
+            timeout=self._timeout_seconds,
+            **({"proxy": proxy_url} if proxy_url else {}),
+        )
 
     def _sign_query(self, params: dict[str, Any]) -> str:
         if not self._api_secret:
@@ -165,6 +179,90 @@ class BinanceAdapter(CcxtAdapter):
 
         return await self._execute(f"binance:{business_line}:{method}:{path}", _call)
 
+    async def _load_usdm_markets(self) -> dict[str, MarketInfo]:
+        """Spot 域不可达时，直接从 USD-M `/fapi/v1/exchangeInfo` 解析永续合约市场精度。"""
+        info = await self._binance_request("usdm", "GET", "/fapi/v1/exchangeInfo", signed=False)
+        parsed: dict[str, MarketInfo] = {}
+        for sym_row in info.get("symbols", []) if isinstance(info, dict) else []:
+            if sym_row.get("contractType") != "PERPETUAL":
+                continue
+            base = str(sym_row.get("baseAsset") or "").upper()
+            quote = str(sym_row.get("quoteAsset") or "").upper()
+            margin = str(sym_row.get("marginAsset") or quote).upper()
+            if not base or not quote:
+                continue
+            unified = f"{base}/{quote}:{margin}"
+            tick = Decimal("0.01")
+            step = Decimal("0.001")
+            min_qty = Decimal("0.001")
+            max_qty: Decimal | None = None
+            min_notional = Decimal("5")
+            for f in sym_row.get("filters") or []:
+                ftype = f.get("filterType")
+                if ftype == "PRICE_FILTER" and f.get("tickSize"):
+                    tick = Decimal(str(f["tickSize"]))
+                elif ftype == "LOT_SIZE":
+                    if f.get("stepSize"):
+                        step = Decimal(str(f["stepSize"]))
+                    if f.get("minQty"):
+                        min_qty = Decimal(str(f["minQty"]))
+                    if f.get("maxQty"):
+                        max_qty = Decimal(str(f["maxQty"]))
+                elif ftype == "MIN_NOTIONAL" and f.get("notional"):
+                    min_notional = Decimal(str(f["notional"]))
+            parsed[unified] = MarketInfo(
+                symbol=unified,
+                exchange_symbol=str(sym_row.get("symbol") or f"{base}{quote}"),
+                base=base,
+                quote=quote,
+                settle=margin,
+                market_type=MarketType.LINEAR_PERP,
+                price_precision=tick,
+                amount_precision=step,
+                tick_size=tick,
+                step_size=step,
+                min_amount=min_qty,
+                max_amount=max_qty,
+                min_notional=min_notional,
+                contract_size=ONE,
+                active=str(sym_row.get("status") or "TRADING").upper() == "TRADING",
+                raw=dict(sym_row),
+            )
+        return parsed
+
+    def _is_spot_unavailable(self) -> bool:
+        return self._spot_unavailable or self.env.value in self._SPOT_UNAVAILABLE_ENVS
+
+    async def _handle_spot_fallback(self, exc: Exception) -> None:
+        """Spot 域不可达（如 451 地区限制）时缓存状态并重置共享熔断器，避免连累 USD-M。"""
+        self._spot_unavailable = True
+        msg = str(exc).lower()
+        if "451" in msg or "restricted location" in msg or "maintenance" in msg or type(exc).__name__ == "ExchangeMaintenanceError":
+            self._SPOT_UNAVAILABLE_ENVS.add(self.env.value)
+        await self._circuit_breaker.record_success()
+
+    async def load_markets(self, *, reload: bool = False) -> dict[str, MarketInfo]:
+        if self._markets_cache and not reload:
+            return self._markets_cache
+        if not self._is_spot_unavailable():
+            try:
+                markets = await super().load_markets(reload=reload)
+                self._spot_unavailable = False
+                return markets
+            except Exception as spot_exc:
+                if self.account_scope not in {"spot", "default", "usdm"}:
+                    raise
+                await self._handle_spot_fallback(spot_exc)
+                try:
+                    usdm_markets = await self._load_usdm_markets()
+                    self._markets_cache = usdm_markets
+                    return usdm_markets
+                except Exception:
+                    raise spot_exc
+        usdm_markets = await self._load_usdm_markets()
+        self._markets_cache = usdm_markets
+        return usdm_markets
+
     def _to_binance_symbol(self, symbol: str) -> str:
         return symbol.split(":")[0].replace("/", "").upper()
 
@@ -195,12 +293,18 @@ class BinanceAdapter(CcxtAdapter):
             )
 
         # Demo / Testnet 无 /sapi/v1/account/apiRestrictions，改用账户接口校验连通与交易权限
-        if self.account_scope in {"usdm", "papi"}:
+        if self.account_scope in {"usdm", "papi"} or self._is_spot_unavailable():
             data = await self._binance_request("usdm", "GET", "/fapi/v2/account", signed=True)
             can_trade = bool(data.get("canTrade", True))
         else:
-            data = await self._binance_request("spot", "GET", "/api/v3/account", signed=True)
-            can_trade = bool(data.get("canTrade", True))
+            try:
+                data = await self._binance_request("spot", "GET", "/api/v3/account", signed=True)
+                can_trade = bool(data.get("canTrade", True))
+            except Exception as spot_exc:
+                # 部分地区 Spot 域名受限(451)时，回退校验 USD-M 合约账户接口
+                await self._handle_spot_fallback(spot_exc)
+                data = await self._binance_request("usdm", "GET", "/fapi/v2/account", signed=True)
+                can_trade = bool(data.get("canTrade", True))
         return ApiPermissionsResult(
             read=True,
             trade=can_trade,
@@ -253,10 +357,19 @@ class BinanceAdapter(CcxtAdapter):
 
     async def fetch_balance(self, account_type: str | None = None) -> dict[str, BalanceItem]:
         if not self.use_papi and account_type != "papi":
-            balances = await super().fetch_balance(account_type)
+            balances: dict[str, BalanceItem] = {}
+            spot_exc: Exception | None = None
+            if not self._is_spot_unavailable():
+                try:
+                    balances = await super().fetch_balance(account_type)
+                except Exception as exc:
+                    spot_exc = exc
+                    await self._handle_spot_fallback(exc)
+            usdm_ok = False
             if self.account_scope in {"spot", "default"} and account_type in {None, "spot", "default"}:
                 try:
                     f_rows = await self._binance_request("usdm", "GET", "/fapi/v2/balance", signed=True)
+                    usdm_ok = True
                     if isinstance(f_rows, list):
                         for row in f_rows:
                             ccy = str(row.get("asset") or "").upper()
@@ -288,6 +401,8 @@ class BinanceAdapter(CcxtAdapter):
                                 )
                 except Exception:
                     pass
+            if spot_exc is not None and not usdm_ok:
+                raise spot_exc
             return balances
 
         rows = await self._binance_request("papi", "GET", "/papi/v1/balance", signed=True)
@@ -459,12 +574,21 @@ class BinanceAdapter(CcxtAdapter):
 
     async def fetch_all_open_orders(self, symbol: str | None = None) -> list[OrderInfo]:
         """聚合查询 Binance Spot 与 USD-M Futures 真实未成交挂单。"""
-        orders = await self.fetch_open_orders(symbol)
+        orders: list[OrderInfo] = []
+        spot_exc: Exception | None = None
+        if not self._is_spot_unavailable():
+            try:
+                orders = await self.fetch_open_orders(symbol)
+            except Exception as exc:
+                spot_exc = exc
+                await self._handle_spot_fallback(exc)
         seen_ids = {o.order_id for o in orders}
+        usdm_ok = False
         if self.account_scope in {"spot", "default"}:
             try:
                 params = {"symbol": self._to_binance_symbol(symbol)} if symbol else {}
                 f_rows = await self._binance_request("usdm", "GET", "/fapi/v1/openOrders", params=params, signed=True)
+                usdm_ok = True
                 for row in f_rows if isinstance(f_rows, list) else []:
                     oid = str(row.get("orderId") or "")
                     if not oid or oid in seen_ids:
@@ -496,11 +620,93 @@ class BinanceAdapter(CcxtAdapter):
                     )
             except Exception:
                 pass
+        if spot_exc is not None and not usdm_ok:
+            raise spot_exc
         return orders
 
+    async def fetch_my_trades(
+        self,
+        symbol: str | None = None,
+        *,
+        since: datetime | None = None,
+        limit: int = 50,
+    ) -> list[Any]:
+        spot_exc: Exception | None = None
+        if not self._is_spot_unavailable():
+            try:
+                return await super().fetch_my_trades(symbol, since=since, limit=limit)
+            except Exception as exc:
+                spot_exc = exc
+                await self._handle_spot_fallback(exc)
+        if not symbol:
+            return []
+        try:
+            from alphalynx_engine.exchanges.types import TradeFill
+
+            params: dict[str, Any] = {
+                "symbol": self._to_binance_symbol(symbol),
+                "limit": max(1, min(limit, 1000)),
+            }
+            if since is not None:
+                params["startTime"] = int(since.timestamp() * 1000)
+            rows = await self._binance_request("usdm", "GET", "/fapi/v1/userTrades", params=params, signed=True)
+            fills: list[TradeFill] = []
+            for item in rows if isinstance(rows, list) else []:
+                px = _to_dec_req(item.get("price"), ZERO)
+                qty = _to_dec_req(item.get("qty"), ZERO)
+                fills.append(
+                    TradeFill(
+                        trade_id=str(item.get("id") or ""),
+                        order_id=str(item.get("orderId") or ""),
+                        symbol=symbol,
+                        side=OrderSide.SELL if str(item.get("side") or "").upper() == "SELL" else OrderSide.BUY,
+                        price=px,
+                        amount=qty,
+                        cost=px * qty,
+                        fee=_to_dec_req(item.get("commission"), ZERO),
+                        fee_currency=item.get("commissionAsset"),
+                        taker_or_maker="maker" if item.get("maker") else "taker",
+                        timestamp=_to_dt(item.get("time")),
+                        raw=dict(item),
+                    )
+                )
+            return fills
+        except Exception:
+            if spot_exc is not None:
+                raise spot_exc
+            raise
+
+    def _parse_direct_order(self, symbol: str, raw: dict[str, Any]) -> OrderInfo:
+        now = utc_now()
+        orig_qty = _to_dec_req(raw.get("origQty"))
+        exec_qty = _to_dec_req(raw.get("executedQty"))
+        return OrderInfo(
+            order_id=str(raw.get("orderId") or ""),
+            client_order_id=raw.get("clientOrderId"),
+            symbol=symbol,
+            side=OrderSide.SELL if str(raw.get("side") or "").upper() == "SELL" else OrderSide.BUY,
+            order_type=str(raw.get("type") or "limit").lower(),
+            status=str(raw.get("status") or "NEW").lower(),
+            amount=orig_qty,
+            filled=exec_qty,
+            remaining=max(ZERO, orig_qty - exec_qty),
+            price=_to_dec(raw.get("price")),
+            average_price=_to_dec(raw.get("avgPrice")),
+            stop_price=_to_dec(raw.get("stopPrice")),
+            created_at=_to_dt(raw.get("time") or raw.get("updateTime")) if (raw.get("time") or raw.get("updateTime")) else now,
+            updated_at=now,
+            reduce_only=bool(raw.get("reduceOnly")),
+            raw=dict(raw),
+        )
+
     async def create_order(self, request: OrderRequest) -> OrderInfo:
-        if not self.use_papi and self.account_scope != "eapi":
-            return await super().create_order(request)
+        is_usdm_direct = self._spot_unavailable and ":" in request.symbol
+        if not self.use_papi and self.account_scope != "eapi" and not is_usdm_direct:
+            try:
+                return await super().create_order(request)
+            except Exception:
+                if ":" not in request.symbol or self.account_scope not in {"spot", "default", "usdm"}:
+                    raise
 
         market = await self._require_market(request.symbol)
         fmt_amount, fmt_price, fmt_trigger = validate_and_format_order(
@@ -511,13 +717,16 @@ class BinanceAdapter(CcxtAdapter):
         if self.account_scope == "eapi":
             line = "eapi"
             path = "/eapi/v1/order"
-        else:
+        elif self.use_papi:
             line = "papi"
             path = (
                 "/papi/v1/cm/order"
                 if market.market_type == MarketType.INVERSE_PERP
                 else "/papi/v1/um/order"
             )
+        else:
+            line = "usdm"
+            path = "/fapi/v1/order"
 
         ord_type = "LIMIT" if request.order_type == OrderTriggerType.LIMIT else "MARKET"
         if request.order_type == OrderTriggerType.STOP_LOSS:
@@ -547,26 +756,56 @@ class BinanceAdapter(CcxtAdapter):
             params["newClientOrderId" if line != "eapi" else "clientOrderId"] = cid
 
         raw = await self._binance_request(line, "POST", path, params=params, signed=True)
-        now = utc_now()
+        parsed = self._parse_direct_order(request.symbol, raw if isinstance(raw, dict) else {})
         return OrderInfo(
-            order_id=str(raw.get("orderId") or ""),
-            client_order_id=raw.get("clientOrderId"),
+            order_id=parsed.order_id,
+            client_order_id=parsed.client_order_id,
             symbol=request.symbol,
             side=request.side,
             order_type=ord_type.lower(),
-            status=str(raw.get("status") or "NEW").lower(),
+            status=parsed.status,
             amount=fmt_amount,
-            filled=_to_dec_req(raw.get("executedQty")),
-            remaining=fmt_amount - _to_dec_req(raw.get("executedQty")),
+            filled=parsed.filled,
+            remaining=max(ZERO, fmt_amount - parsed.filled),
             price=fmt_price,
-            average_price=_to_dec(raw.get("avgPrice")),
+            average_price=parsed.average_price,
             stop_price=fmt_trigger,
-            created_at=_to_dt(raw.get("updateTime")) if raw.get("updateTime") else now,
-            updated_at=now,
+            created_at=parsed.created_at,
+            updated_at=parsed.updated_at,
             post_only=request.post_only,
             reduce_only=request.reduce_only,
-            raw=dict(raw),
+            raw=parsed.raw,
         )
+
+    async def fetch_order(
+        self,
+        order_id: str,
+        symbol: str,
+        *,
+        client_order_id: str | None = None,
+    ) -> OrderInfo:
+        if self._spot_unavailable and ":" in symbol:
+            params: dict[str, Any] = {"symbol": self._to_binance_symbol(symbol), "orderId": order_id}
+            if client_order_id:
+                params["origClientOrderId"] = client_order_id
+            raw = await self._binance_request("usdm", "GET", "/fapi/v1/order", params=params, signed=True)
+            return self._parse_direct_order(symbol, raw if isinstance(raw, dict) else {})
+        return await super().fetch_order(order_id, symbol, client_order_id=client_order_id)
+
+    async def cancel_order(
+        self,
+        order_id: str,
+        symbol: str,
+        *,
+        client_order_id: str | None = None,
+    ) -> OrderInfo:
+        if self._spot_unavailable and ":" in symbol:
+            params: dict[str, Any] = {"symbol": self._to_binance_symbol(symbol), "orderId": order_id}
+            if client_order_id:
+                params["origClientOrderId"] = client_order_id
+            raw = await self._binance_request("usdm", "DELETE", "/fapi/v1/order", params=params, signed=True)
+            return self._parse_direct_order(symbol, raw if isinstance(raw, dict) else {})
+        return await super().cancel_order(order_id, symbol, client_order_id=client_order_id)
 
     async def cancel_all(self, symbol: str | None = None) -> list[OrderInfo]:
         if symbol is None:

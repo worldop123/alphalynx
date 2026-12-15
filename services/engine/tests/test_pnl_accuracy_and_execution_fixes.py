@@ -393,3 +393,243 @@ async def test_sibling_bots_sharing_account_do_not_trigger_reconcile_mismatch(tm
     await rt1.dispatch_event(TimerEvent(timer_id="t1", interval_seconds=30, fired_at_ms=2000))
     await rt1.dispatch_event(TickEvent(exchange="okx", symbol="ETH/USDT:USDT", last=Decimal("1405"), ts_ms=2100))
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_binance_testnet_spot_451_falls_back_to_usdm() -> None:
+    """Spot Testnet 遇 451 地区限制时，BinanceAdapter 权限校验/余额/挂单/市场加载与合约下单应无缝走 USD-M。"""
+    import asyncio
+    import json
+    import httpx
+    from alphalynx_engine.exchanges.binance import BinanceAdapter
+    from alphalynx_engine.exchanges.exceptions import ExchangeMaintenanceError, map_exchange_exception
+    from alphalynx_engine.exchanges.types import OrderRequest, OrderTriggerType
+    from alphalynx_shared.resilience import CircuitState
+
+    BinanceAdapter._SPOT_UNAVAILABLE_ENVS.discard("testnet")
+
+    mapped = map_exchange_exception(
+        RuntimeError("Service unavailable from a restricted location"),
+        exchange="binance",
+        raw_code="451",
+    )
+    assert isinstance(mapped, ExchangeMaintenanceError)
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        path = request.url.path
+        if "testnet.binance.vision" in host:
+            return httpx.Response(451, json={"code": 0, "msg": "restricted location"})
+        if "testnet.binancefuture.com" in host:
+            if path == "/fapi/v2/account":
+                return httpx.Response(200, json={"canTrade": True, "assets": []})
+            if path == "/fapi/v2/balance":
+                return httpx.Response(
+                    200,
+                    json=[{"asset": "USDT", "balance": "5000.0", "availableBalance": "4800.0", "crossUnPnl": "12.5"}],
+                )
+            if path == "/fapi/v1/openOrders":
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "orderId": "9001",
+                            "clientOrderId": "user_manual_1",
+                            "symbol": "BTCUSDT",
+                            "side": "BUY",
+                            "type": "LIMIT",
+                            "origQty": "0.01",
+                            "executedQty": "0",
+                            "price": "50000",
+                            "time": 1700000000000,
+                            "updateTime": 1700000000000,
+                        }
+                    ],
+                )
+            if path == "/fapi/v1/exchangeInfo":
+                return httpx.Response(
+                    200,
+                    json={
+                        "symbols": [
+                            {
+                                "symbol": "BTCUSDT",
+                                "contractType": "PERPETUAL",
+                                "baseAsset": "BTC",
+                                "quoteAsset": "USDT",
+                                "marginAsset": "USDT",
+                                "status": "TRADING",
+                                "filters": [
+                                    {"filterType": "PRICE_FILTER", "tickSize": "0.10"},
+                                    {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001", "maxQty": "1000"},
+                                    {"filterType": "MIN_NOTIONAL", "notional": "5"},
+                                ],
+                            }
+                        ]
+                    },
+                )
+            if path == "/fapi/v1/order" and request.method == "POST":
+                return httpx.Response(
+                    200,
+                    json={
+                        "orderId": 9002,
+                        "clientOrderId": "alx_test_1",
+                        "symbol": "BTCUSDT",
+                        "side": "BUY",
+                        "type": "LIMIT",
+                        "status": "NEW",
+                        "origQty": "0.010",
+                        "executedQty": "0",
+                        "price": "60000.0",
+                        "updateTime": 1700000000100,
+                    },
+                )
+        return httpx.Response(404, text=f"unexpected {host}{path}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as mock_http:
+        adapter = BinanceAdapter(
+            env=AccountEnvironment.TESTNET,
+            api_key="test-key",
+            api_secret="test-secret",
+            http_client=mock_http,
+        )
+        # 模拟 CCXT 默认 Spot 请求遇 451
+        adapter._client.load_markets = AsyncMock(  # type: ignore[method-assign]
+            side_effect=ExchangeMaintenanceError("451 restricted location", exchange="binance", raw_code="451")
+        )
+        adapter._client.fetch_balance = AsyncMock(  # type: ignore[method-assign]
+            side_effect=ExchangeMaintenanceError("451 restricted location", exchange="binance", raw_code="451")
+        )
+        adapter._client.fetch_open_orders = AsyncMock(  # type: ignore[method-assign]
+            side_effect=ExchangeMaintenanceError("451 restricted location", exchange="binance", raw_code="451")
+        )
+
+        perms = await adapter.check_api_permissions()
+        assert perms.read is True and perms.trade is True
+
+        bals = await adapter.fetch_balance()
+        assert bals["USDT"].total == Decimal("5000.0")
+        assert bals["USDT"].equity == Decimal("5012.5")
+
+        open_orders = await adapter.fetch_all_open_orders()
+        assert len(open_orders) == 1
+        assert open_orders[0].symbol == "BTC/USDT:USDT"
+
+        markets = await adapter.load_markets()
+        assert "BTC/USDT:USDT" in markets
+        assert adapter._spot_unavailable is True
+
+        order = await adapter.create_order(
+            OrderRequest(
+                symbol="BTC/USDT:USDT",
+                side=OrderSide.BUY,
+                order_type=OrderTriggerType.LIMIT,
+                amount=Decimal("0.01"),
+                price=Decimal("60000"),
+                client_order_id="alx_test_1",
+            )
+        )
+        assert order.order_id == "9002"
+        assert adapter._circuit_breaker.state == CircuitState.CLOSED
+        adapter2 = BinanceAdapter(
+            env=AccountEnvironment.TESTNET,
+            api_key="test-key",
+            api_secret="test-secret",
+            http_client=mock_http,
+        )
+        assert adapter2._is_spot_unavailable() is True
+        bals2 = await adapter2.fetch_balance()
+        assert bals2["USDT"].total == Decimal("5000.0")
+        await adapter2.close()
+        await adapter.close()
+        BinanceAdapter._SPOT_UNAVAILABLE_ENVS.discard("testnet")
+
+
+@pytest.mark.asyncio
+async def test_dual_ws_keeps_usdm_connected_when_spot_returns_451() -> None:
+    """Binance Spot+USDM 双流并行时，Spot 流报 451 不得中断 USDM 实时流。"""
+    import asyncio
+    from alphalynx_engine.exchanges.exceptions import ExchangeMaintenanceError
+    from alphalynx_engine.streams.binance_ws import ParsedPrivateMessage
+    from alphalynx_engine.streams.pool_manager import PrivateStreamPoolManager
+
+    class _Spot451Client:
+        scope = "spot"
+
+        async def listen(self, _stop_ev):
+            raise ExchangeMaintenanceError("451 restricted location", exchange="binance", raw_code="451")
+            yield  # pragma: no cover
+
+    received_events: list[str] = []
+
+    class _UsdmOkClient:
+        scope = "usdm"
+
+        async def listen(self, stop_ev: asyncio.Event):
+            yield ParsedPrivateMessage(
+                event_type="balance_update",
+                exchange_ts=1700000001000,
+                symbol=None,
+                payload={"balances": {"USDT": {"free": "5000", "used": "0", "total": "5000"}}},
+            )
+            await asyncio.sleep(0.05)
+            stop_ev.set()
+
+    redis = _FakeRedis()
+    snap = AccountStateSnapshotStore(redis)  # type: ignore[arg-type]
+    norm = EventNormalizer(
+        bus=RedisEventBus(redis),  # type: ignore[arg-type]
+        seq_tracker=ChannelSequenceTracker(),
+        snapshot_store=snap,
+    )
+    redis.hashes = {}  # type: ignore[attr-defined]
+    async def _hset(key: str, field: str | None = None, value: str | None = None, mapping: dict[str, str] | None = None) -> int:
+        bucket = redis.hashes.setdefault(key, {})  # type: ignore[attr-defined]
+        if mapping:
+            bucket.update({str(k): str(v) for k, v in mapping.items()})
+        elif field is not None and value is not None:
+            bucket[str(field)] = str(value)
+        return 1
+    async def _hget(key: str, field: str) -> str | None:
+        return redis.hashes.get(key, {}).get(str(field))  # type: ignore[attr-defined]
+    async def _hgetall(key: str) -> dict[str, str]:
+        return dict(redis.hashes.get(key, {}))  # type: ignore[attr-defined]
+    redis.hset = _hset  # type: ignore[attr-defined]
+    redis.hget = _hget  # type: ignore[attr-defined]
+    redis.hgetall = _hgetall  # type: ignore[attr-defined]
+    mgr = PrivateStreamPoolManager(
+        worker_id="ws-test",
+        cluster_nodes=["ws-test"],
+        redis_client=redis,  # type: ignore[arg-type]
+        decryptor=AsyncMock(),
+        normalizer=norm,
+        snapshots=snap,
+        reconcile_interval_seconds=60.0,
+    )
+    mgr.reconcile_account_once = AsyncMock()  # type: ignore[method-assign]
+    mgr._persist_account_cached_equity = AsyncMock()  # type: ignore[method-assign]
+
+    acc = SimpleNamespace(
+        id=uuid.uuid4(),
+        user_id=uuid.uuid4(),
+        exchange="binance",
+        env="testnet",
+        label="bn-test",
+    )
+    lock = AsyncMock()
+    lock.refresh.return_value = True
+    stop_ev = asyncio.Event()
+
+    async def _stop_soon() -> None:
+        await asyncio.sleep(0.08)
+        stop_ev.set()
+
+    stopper = asyncio.create_task(_stop_soon())
+    await mgr._run_clients_and_reconcile(
+        account=acc,  # type: ignore[arg-type]
+        adapter=AsyncMock(),
+        ws_clients=[_Spot451Client(), _UsdmOkClient()],
+        lock=lock,
+        stop_event=stop_ev,
+    )
+    await stopper
+    assert len(redis.entries) >= 1

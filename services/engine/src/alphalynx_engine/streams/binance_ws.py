@@ -9,6 +9,7 @@
 import asyncio
 import contextlib
 import json
+import os
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from decimal import Decimal
@@ -250,7 +251,16 @@ class BinancePrivateStreamClient:
         self._endpoint = resolve_endpoints("binance", env, business_line=self.scope)
         self._keepalive_interval = keepalive_interval_seconds
         self._owns_http = http_client is None
-        self._http = http_client or httpx.AsyncClient(timeout=10.0)
+        proxy_url = (
+            os.getenv("EXCHANGE_HTTP_PROXY")
+            or os.getenv("HTTPS_PROXY")
+            or os.getenv("https_proxy")
+            or ""
+        ).strip()
+        self._http = http_client or httpx.AsyncClient(
+            timeout=10.0,
+            **({"proxy": proxy_url} if proxy_url else {}),
+        )
         self._ws_connect = ws_connect or websockets.connect
         self._listen_key: str | None = None
 
