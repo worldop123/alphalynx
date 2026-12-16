@@ -1928,7 +1928,7 @@ function CreateBotWizardInner(): ReactElement {
                     onChange={setDynamicHarvest}
                     allocatedUsdt={Number(allocatedUsdt) || 500}
                     leverage={tradingMode === "aggressive" ? 5 : tradingMode === "balanced" ? 3 : 2}
-                    entryPrice={liveSpotPrice || 65000}
+                    entryPrice={liveSpotPrice || 0}
                     tradingMode={tradingMode}
                     compact
                   />

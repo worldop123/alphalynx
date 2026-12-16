@@ -1,45 +1,30 @@
 "use client";
 
-import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Tabs, TabsContent, TabsList, TabsTrigger, asNum, asStr, errMsg, useLynxToast } from "@alphalynx/ui";
+import { Badge, Button, Card, CardContent, CardHeader, CardTitle, EmptyState, Tabs, TabsContent, TabsList, TabsTrigger, asNum, asStr, errMsg, useLynxToast } from "@alphalynx/ui";
 import { Award, Copy, ShieldCheck, Trophy } from "lucide-react";
 import { useEffect, useState, type ReactElement } from "react";
 import { useConsoleRealtime } from "../../../../lib/realtime/consoleContext";
 import { useAppStore } from "../../../../store/useAppStore";
 
-const VERIFIED_LISTINGS = [
-  {
-    id: "lst-live-1",
-    title: "BTC 多周期共振稳健策略",
-    creator: "QuantAlpha",
-    env: "live",
-    roi: "+24.8%",
-    sharpe: "2.31",
-    maxDd: "4.8%",
-    days: 68,
-    followers: 142,
-    price: "39 USDT/月",
-    rating: "4.9",
-  },
-  {
-    id: "lst-demo-2",
-    title: "ETH 震荡动态网格 Pro",
-    creator: "GridMaster",
-    env: "demo",
-    roi: "+16.2%",
-    sharpe: "1.85",
-    maxDd: "6.1%",
-    days: 45,
-    followers: 89,
-    price: "19 USDT/月",
-    rating: "4.7",
-  },
-];
+interface HubListingRow {
+  id: string;
+  title: string;
+  creator: string;
+  env: "live" | "demo";
+  roi: string;
+  sharpe: string;
+  maxDd: string;
+  days: number;
+  followers: number;
+  price: string;
+  rating: string;
+}
 
 export default function LynxHubCommunityPage(): ReactElement {
   const { toast } = useLynxToast();
   const { apiClient } = useConsoleRealtime();
   const accessToken = useAppStore((s) => s.accessToken);
-  const [listings, setListings] = useState(VERIFIED_LISTINGS);
+  const [listings, setListings] = useState<HubListingRow[]>([]);
   const [copyRatio, setCopyRatio] = useState("0.5");
   const [maxPerTrade, setMaxPerTrade] = useState("500");
   const [maxDd, setMaxDd] = useState("10");
@@ -103,6 +88,12 @@ export default function LynxHubCommunityPage(): ReactElement {
         </TabsList>
 
         <TabsContent value="market" className="space-y-4">
+          {listings.length === 0 ? (
+            <EmptyState
+              title="当前暂无已通过平台核验的跟单策略"
+              description="所有上架策略必须先完成实盘或官方模拟盘真实流水核验，禁止手工填报或伪造收益率。"
+            />
+          ) : (
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
             {listings.map((item) => (
               <Card key={item.id}>
@@ -230,6 +221,7 @@ export default function LynxHubCommunityPage(): ReactElement {
               </Card>
             ))}
           </div>
+          )}
         </TabsContent>
 
         <TabsContent value="leaderboard" className="space-y-4">

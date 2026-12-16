@@ -1,6 +1,7 @@
 "use client";
 
-import { Badge, Button, Card, CardContent, CardHeader, CardTitle, asNum, asStr, useLynxToast } from "@alphalynx/ui";
+import { Badge, Button, Card, CardContent, CardHeader, CardTitle, EmptyState, asNum, asStr, useLynxToast } from "@alphalynx/ui";
+import { resolveRuntimeApiOrigin } from "@alphalynx/sdk";
 import { CalendarClock, Cpu, Play } from "lucide-react";
 import { useEffect, useState, type ReactElement } from "react";
 import { useConsoleRealtime } from "../../../lib/realtime/consoleContext";
@@ -51,8 +52,35 @@ export default function AutomationEnginePage(): ReactElement {
   const [threshold, setThreshold] = useState("30");
   const [actionType, setActionType] = useState("switch_trading_mode");
   const [cooldown, setCooldown] = useState("1800");
-  const [rules, setRules] = useState(PRESET_TEMPLATES);
+  const [rules, setRules] = useState<typeof PRESET_TEMPLATES>([]);
   const [logs, setLogs] = useState<Array<{ id: string; text: string; ts: string }>>([]);
+  const [macroStats, setMacroStats] = useState<
+    Array<{ event_code: string; asset_symbol: string; window_label: string; avg_abs_move_pct: string; up_probability_pct: string }>
+  >([]);
+  const [macroHeadlines, setMacroHeadlines] = useState<Array<{ title: string; source: string; category: string }>>([]);
+
+  useEffect(() => {
+    void Promise.allSettled([
+      fetch(`${resolveRuntimeApiOrigin()}/api/v1/datahub/macro-impacts`, { cache: "no-store" }).then((r) =>
+        r.ok ? r.json() : null
+      ),
+      apiClient.getDatahubNews(4),
+    ]).then(([mRes, nRes]) => {
+      if (mRes.status === "fulfilled" && Array.isArray(mRes.value?.data)) {
+        setMacroStats(mRes.value.data.slice(0, 6));
+      }
+      const newsItems = (nRes.status === "fulfilled" ? (nRes.value.data as { items?: Array<Record<string, unknown>> } | undefined)?.items : undefined);
+      if (Array.isArray(newsItems)) {
+        setMacroHeadlines(
+          newsItems.slice(0, 4).map((it) => ({
+            title: asStr(it.title),
+            source: asStr(it.source),
+            category: asStr(it.category),
+          }))
+        );
+      }
+    });
+  }, [apiClient]);
 
   useEffect(() => {
     if (!accessToken) {
@@ -62,7 +90,7 @@ export default function AutomationEnginePage(): ReactElement {
       apiClient.listAutomationRules(),
       apiClient.listAutomationLogs(),
     ]).then(([rRes, lRes]) => {
-      if (rRes.status === "fulfilled" && Array.isArray(rRes.value.data) && rRes.value.data.length > 0) {
+      if (rRes.status === "fulfilled" && Array.isArray(rRes.value.data)) {
         setRules(
           rRes.value.data.map((r) => ({
             code: asStr(r.id),
@@ -287,28 +315,44 @@ export default function AutomationEnginePage(): ReactElement {
           <Card>
             <CardHeader>
               <CardTitle className="flex items-center gap-2 text-base">
-                <CalendarClock className="h-4 w-4 text-amber-400" /> 宏观经济事件日历
+                <CalendarClock className="h-4 w-4 text-amber-400" /> DataHub 宏观历史统计与实时舆情事件
               </CardTitle>
             </CardHeader>
             <CardContent className="space-y-2 text-xs">
-              {[
-                { code: "FOMC", title: "美联储 FOMC 利率决议", impact: "高", countdown: "T - 02d 14h" },
-                { code: "CPI", title: "美国核心 CPI 年率公布", impact: "高", countdown: "T - 05d 08h" },
-                { code: "NFP", title: "美国非农就业人口", impact: "中", countdown: "T - 11d 12h" },
-              ].map((e) => (
-                <div
-                  key={e.code}
-                  className="flex items-center justify-between rounded-lg border border-white/10 px-3 py-2"
-                >
-                  <div>
-                    <Badge variant="loss" className="mr-2">
-                      {e.code}
-                    </Badge>
-                    <span className="font-medium text-slate-200">{e.title}</span>
-                  </div>
-                  <span className="font-mono text-[#00E5FF]">{e.countdown}</span>
-                </div>
-              ))}
+              {macroStats.length === 0 && macroHeadlines.length === 0 ? (
+                <EmptyState
+                  title="暂未拉取到宏观统计数据"
+                  description="可点击左侧预设模板创建条件规则，或等待 DataHub 采集器同步最新宏观/黑天鹅舆情。"
+                />
+              ) : (
+                <>
+                  {macroStats.map((m) => (
+                    <div
+                      key={`${m.event_code}-${m.asset_symbol}-${m.window_label}`}
+                      className="flex items-center justify-between rounded-lg border border-white/10 px-3 py-2"
+                    >
+                      <div>
+                        <Badge variant="warning" className="mr-2">
+                          {m.event_code} · {m.asset_symbol}
+                        </Badge>
+                        <span className="font-medium text-slate-200">{m.window_label} 历史平均振幅</span>
+                      </div>
+                      <span className="font-mono text-[#00E5FF]">
+                        ±{Number(m.avg_abs_move_pct).toFixed(2)}% · 看涨 {Number(m.up_probability_pct).toFixed(0)}%
+                      </span>
+                    </div>
+                  ))}
+                  {macroHeadlines.map((h, i) => (
+                    <div
+                      key={`${h.title}-${String(i)}`}
+                      className="flex items-center justify-between gap-2 rounded-lg border border-white/10 px-3 py-2"
+                    >
+                      <span className="truncate font-medium text-slate-200">{h.title}</span>
+                      <span className="shrink-0 font-mono text-[10px] text-slate-400">{h.source}</span>
+                    </div>
+                  ))}
+                </>
+              )}
             </CardContent>
           </Card>
 

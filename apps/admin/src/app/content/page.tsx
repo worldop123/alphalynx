@@ -37,9 +37,7 @@ export default function AdminContentCmsPage(): ReactElement {
   const [announcementTitle, setAnnouncementTitle] = useState("");
   const [announcementLevel, setAnnouncementLevel] = useState<"info" | "warning" | "maintenance">("info");
   const [announcementBody, setAnnouncementBody] = useState("");
-  const [announcements, setAnnouncements] = useState<AnnouncementItem[]>([
-    { id: "ann-1", title: "OKX 统一账户期权希腊值数据接入升级完成", level: "info", date: "2026-12-13", pinned: true },
-  ]);
+  const [announcements, setAnnouncements] = useState<AnnouncementItem[]>([]);
   const [faqs, setFaqs] = useState<FaqItem[]>([]);
   const [newFaqQ, setNewFaqQ] = useState("");
   const [newFaqA, setNewFaqA] = useState("");

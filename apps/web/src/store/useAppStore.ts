@@ -107,6 +107,13 @@ export const useAppStore = create<AppStoreState>((set) => ({
     }));
   },
   setEnvironment: (environment) => {
+    if (typeof window !== "undefined") {
+      try {
+        window.localStorage.setItem("alphalynx_environment", environment);
+      } catch {
+        // ignore storage access errors
+      }
+    }
     set({ environment });
   },
   setRealtimeStatus: (wsState, wsLatencyMs, seq) => {

@@ -32,21 +32,46 @@ export function HeroSection(): ReactElement {
   const reduced = useReducedMotion();
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [demoEquity, setDemoEquity] = useState(10428.65);
-  const [demoPnl, setDemoPnl] = useState(428.65);
-  const [liveBtcPrice, setLiveBtcPrice] = useState(47785.0);
+  const [liveBtcPrice, setLiveBtcPrice] = useState<number>(0);
+  const [liveBtcChg, setLiveBtcChg] = useState<number>(0);
+  const [liveEthPrice, setLiveEthPrice] = useState<number>(0);
+  const [liveEthFunding, setLiveEthFunding] = useState<number>(0);
+  const [topOpp, setTopOpp] = useState<{ symbol: string; score: number; summary: string } | null>(null);
   const [bubbleIndex, setBubbleIndex] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
-    void fetch(`${resolveRuntimeApiOrigin()}/api/v1/market-data/quotes`, { cache: "no-store" })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((json: { data?: { quotes?: Array<{ base?: string; price?: number }> } } | null) => {
-        if (cancelled) return;
-        const btc = json?.data?.quotes?.find((q) => q.base === "BTC");
+    const base = resolveRuntimeApiOrigin();
+    void Promise.allSettled([
+      fetch(`${base}/api/v1/market-data/quotes`, { cache: "no-store" }).then((r) => (r.ok ? r.json() : null)),
+      fetch(`${base}/api/v1/realtime/public-radar-preview`, { cache: "no-store" }).then((r) =>
+        r.ok ? r.json() : null
+      ),
+    ]).then(([qRes, rRes]) => {
+      if (cancelled) return;
+      if (qRes.status === "fulfilled" && qRes.value?.data?.quotes) {
+        const quotes = qRes.value.data.quotes as Array<{
+          base?: string;
+          price?: number;
+          change24h?: number;
+          fundingPct?: number;
+        }>;
+        const btc = quotes.find((q) => q.base === "BTC");
+        const eth = quotes.find((q) => q.base === "ETH");
         if (btc?.price) setLiveBtcPrice(btc.price);
-      })
-      .catch(() => undefined);
+        if (typeof btc?.change24h === "number") setLiveBtcChg(btc.change24h);
+        if (eth?.price) setLiveEthPrice(eth.price);
+        if (typeof eth?.fundingPct === "number") setLiveEthFunding(eth.fundingPct);
+      }
+      if (rRes.status === "fulfilled" && Array.isArray(rRes.value?.data?.opportunities) && rRes.value.data.opportunities[0]) {
+        const o = rRes.value.data.opportunities[0] as { symbol?: string; score?: string | number; ai_summary?: string };
+        setTopOpp({
+          symbol: String(o.symbol ?? "BTC/USDT:USDT"),
+          score: Number(o.score ?? 0),
+          summary: String(o.ai_summary ?? ""),
+        });
+      }
+    });
     return () => {
       cancelled = true;
     };
@@ -55,17 +80,23 @@ export function HeroSection(): ReactElement {
   const decisionBubbles = [
     {
       agent: "Lynx Council · CDO",
-      text: "BTC/USDT 顺势信号确认 (置信度 0.81) → 送审 Lynx Shield",
+      text: liveBtcPrice > 0
+        ? `BTC/USDT 实时参考价 $${liveBtcPrice.toLocaleString()} (24h ${liveBtcChg >= 0 ? "+" : ""}${liveBtcChg.toFixed(2)}%) → 送审 Lynx Shield`
+        : "正在连接公开实时行情流，核验结构化入场信号 → 送审 Lynx Shield",
       status: "SHIELD ALLOW",
     },
     {
       agent: "Lynx Shield · 风控门禁",
-      text: "日亏损熔断余量充足 (0.4% / 3.0%)，自动补齐 ATR 止损单",
+      text: "全天候实时追踪账户回撤与单笔风险预算，自动补齐交易所端原生止损单",
       status: "SL PROTECTED",
     },
     {
       agent: "Lynx Radar · L2 深扫",
-      text: "ETH/USDT 资金费率飙升至 +0.0285%，发现套利候选评分 84.2",
+      text: topOpp
+        ? `${topOpp.symbol} 实时扫描综合评分 ${topOpp.score.toFixed(1)} · ${topOpp.summary.slice(0, 48)}`
+        : liveEthPrice > 0
+          ? `ETH/USDT 现价 $${liveEthPrice.toLocaleString()} · 资金费率 ${liveEthFunding >= 0 ? "+" : ""}${liveEthFunding.toFixed(4)}%`
+          : "正在扫描 OKX / Bitget / Gate 多交易所永续深度与资金费率...",
       status: "RADAR MATCH",
     },
   ];
@@ -112,16 +143,14 @@ export function HeroSection(): ReactElement {
     };
   }, [reduced]);
 
-  // 仅用于Hero右侧本地可视化演示数值轻微动画（严禁用于后端数据轮询）
+  // 仅用于轮播展示实时行情与风控决策气泡（不使用任何随机伪造数值）
   useEffect(() => {
     if (reduced) {
       return undefined;
     }
     const id = window.setInterval(() => {
-      setDemoEquity((prev) => Number((prev + (Math.random() - 0.44) * 18).toFixed(2)));
-      setDemoPnl((prev) => Number((prev + (Math.random() - 0.42) * 7.5).toFixed(2)));
       setBubbleIndex((prev) => (prev + 1) % 3);
-    }, 3200);
+    }, 3500);
     return () => {
       window.clearInterval(id);
     };
@@ -235,22 +264,22 @@ export function HeroSection(): ReactElement {
               </span>
             </div>
 
-            {/* 模拟账户权益与收益曲线 */}
+            {/* 实时行情参考与雷达快照 */}
             <div className="grid gap-4 sm:grid-cols-2">
               <div className="rounded-xl border border-[var(--lynx-glass-border)] bg-black/25 p-3.5">
-                <div className="text-[11px] text-[var(--lynx-text-muted)]">模拟权益净值 (USDT)</div>
+                <div className="text-[11px] text-[var(--lynx-text-muted)]">BTC 永续实时指数 (USDT)</div>
                 <div className="mt-1 text-2xl font-bold text-[var(--lynx-text)]">
-                  <TickerNumber value={demoEquity} prefix="$" decimals={2} />
+                  {liveBtcPrice > 0 ? <TickerNumber value={liveBtcPrice} prefix="$" decimals={1} /> : "--"}
                 </div>
                 <div className="mt-1 text-xs">
-                  今日浮动：<PnLText value={demoPnl} suffix="USDT" />
+                  24h 涨跌：<PnLText value={liveBtcChg} suffix="%" />
                 </div>
               </div>
 
               <div className="rounded-xl border border-[var(--lynx-glass-border)] bg-black/25 p-3.5">
                 <div className="mb-1 flex items-center justify-between text-[11px] text-[var(--lynx-text-muted)]">
-                  <span>演示净值曲线</span>
-                  <span className="text-[#16C784]">稳健模式 3x</span>
+                  <span>风控策略框架</span>
+                  <span className="text-[#16C784]">多所实时驱动</span>
                 </div>
                 <svg viewBox="0 0 340 100" className="h-14 w-full overflow-visible">
                   <defs>
@@ -270,26 +299,26 @@ export function HeroSection(): ReactElement {
               </div>
             </div>
 
-            {/* 机器人运行卡片 */}
+            {/* 实时币种卡片 */}
             <div className="mt-3.5 grid gap-2.5 sm:grid-cols-2">
               <div className="rounded-xl border border-[var(--lynx-glass-border)] bg-black/25 p-3 text-xs">
                 <div className="flex items-center justify-between">
-                  <span className="font-semibold">Trend-BTC-01</span>
-                  <Badge variant="profit">运行中</Badge>
+                  <span className="font-semibold">BTC/USDT:USDT</span>
+                  <Badge variant="profit">实时行情</Badge>
                 </div>
                 <div className="mt-1.5 flex items-center justify-between text-[var(--lynx-text-muted)]">
-                  <span>OKX 模拟 · 3x</span>
-                  <PriceText value={liveBtcPrice} decimals={1} />
+                  <span>OKX 永续指数</span>
+                  {liveBtcPrice > 0 ? <PriceText value={liveBtcPrice} decimals={1} /> : <span>同步中...</span>}
                 </div>
               </div>
               <div className="rounded-xl border border-[var(--lynx-glass-border)] bg-black/25 p-3 text-xs">
                 <div className="flex items-center justify-between">
-                  <span className="font-semibold">FundingArb-ETH</span>
-                  <Badge variant="cyan">Delta 中性</Badge>
+                  <span className="font-semibold">ETH/USDT:USDT</span>
+                  <Badge variant="cyan">费率监控</Badge>
                 </div>
                 <div className="mt-1.5 flex items-center justify-between text-[var(--lynx-text-muted)]">
-                  <span>Binance 套利</span>
-                  <PnLText value={86.4} suffix="U" />
+                  <span>{liveEthPrice > 0 ? `$${liveEthPrice.toLocaleString()}` : "同步中..."}</span>
+                  <PnLText value={liveEthFunding} suffix="%" />
                 </div>
               </div>
             </div>

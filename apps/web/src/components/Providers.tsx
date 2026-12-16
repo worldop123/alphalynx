@@ -22,8 +22,9 @@ export function Providers({ children }: { children: ReactNode }): ReactElement {
 
   const locale = useAppStore((s) => s.locale);
   const setLocale = useAppStore((s) => s.setLocale);
+  const setEnvironment = useAppStore((s) => s.setEnvironment);
 
-  // Hydrate persisted locale and tenant theme variables
+  // Hydrate persisted locale, environment and tenant theme variables
   useEffect(() => {
     if (typeof window === "undefined") {
       return;
@@ -32,6 +33,10 @@ export function Providers({ children }: { children: ReactNode }): ReactElement {
       const savedLoc = window.localStorage.getItem("alphalynx_locale");
       if (savedLoc === "zh-CN" || savedLoc === "en" || savedLoc === "zh-TW") {
         setLocale(savedLoc);
+      }
+      const savedEnv = window.localStorage.getItem("alphalynx_environment");
+      if (savedEnv === "live" || savedEnv === "demo" || savedEnv === "testnet" || savedEnv === "shadow") {
+        setEnvironment(savedEnv);
       }
     } catch {
       // ignore storage access errors

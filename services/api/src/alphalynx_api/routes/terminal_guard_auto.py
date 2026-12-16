@@ -83,7 +83,7 @@ async def _resolve_user_risk_context(
     account_id: uuid.UUID | None = None,
     requested_mode: TradingMode | None = None,
     allowed_strategies: tuple[str, ...] = ("lynx_terminal", "trend_following"),
-    fallback_equity: Decimal = Decimal("10000"),
+    fallback_equity: Decimal = ZERO,
 ) -> tuple[RiskPolicy, AccountRiskSnapshot]:
     """从真实账户快照/DB 查询用户最新权益与交易模式配置，禁止写死或盲信客户端入参。"""
     mode_row: TradingModeProfile | None = None

@@ -27,11 +27,9 @@ export default function AdminRiskCenterPage(): ReactElement {
     bybit: false,
     deribit: false,
   });
-  const [riskEvents, setRiskEvents] = useState([
-    { id: "re-1", rule: "DAILY_LOSS_CIRCUIT", target: "bot-009 (quant.studio@io.dev)", action: "REJECT + 停止开新仓", time: "2026-12-14 02:02:11Z" },
-    { id: "re-2", rule: "SELF_TRADE_PREVENTION", target: "usr-1001 (BTC/USDT)", action: "REJECT", time: "2026-12-14 01:25:19Z" },
-    { id: "re-3", rule: "FAT_FINGER_DEVIATION", target: "bot-014 (SOL/USDT)", action: "REDUCE (-25%)", time: "2026-12-14 00:40:02Z" },
-  ]);
+  const [riskEvents, setRiskEvents] = useState<
+    Array<{ id: string; rule: string; target: string; action: string; time: string }>
+  >([]);
 
   useEffect(() => {
     if (!isAuthenticated) {

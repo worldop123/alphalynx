@@ -735,7 +735,7 @@ export default function BotDetailPage(): ReactElement {
               onChange={setDynConfig}
               allocatedUsdt={allocatedUsdt}
               leverage={Number(liveBot?.strategy_params?.leverage ?? 2)}
-              entryPrice={lastPrice || 65000}
+              entryPrice={lastPrice || 0}
               tradingMode={liveBot?.trading_mode ?? "steady"}
             />
             <div className="flex justify-end">

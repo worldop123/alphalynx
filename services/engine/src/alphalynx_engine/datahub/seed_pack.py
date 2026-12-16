@@ -138,7 +138,12 @@ BLACK_SWAN_PACKS: tuple[dict[str, Any], ...] = (
 )
 
 
-async def seed_datahub(session: AsyncSession, *, settings: Any | None = None) -> dict[str, Any]:
+async def seed_datahub(
+    session: AsyncSession,
+    *,
+    settings: Any | None = None,
+    include_synthetic_samples: bool = True,
+) -> dict[str, Any]:
     """幂等执行 DataHub 2.0 一键冷启动包导入（可从 CLI 与后台管理接口调用）。"""
     cfg = settings or get_settings()
     resolver = SymbolLineageResolver()
@@ -197,7 +202,7 @@ async def seed_datahub(session: AsyncSession, *, settings: Any | None = None) ->
             )
             swans_inserted += 1
 
-    # 3. 导入主流币 + 已下架币种历史 K 线与资金费率冷启动样本
+    # 3. 导入主流币 + 已下架币种历史 K 线与资金费率冷启动样本（仅测试环境显式启用，生产禁用避免污染真实 OHLCV）
     seed_symbols = [
         ("binance", "BTC/USDT", Decimal("92000"), Decimal("4.2")),
         ("binance", "ETH/USDT", Decimal("3250"), Decimal("5.5")),
@@ -208,62 +213,63 @@ async def seed_datahub(session: AsyncSession, *, settings: Any | None = None) ->
     ]
     bars_inserted = 0
     funding_inserted = 0
-    base_dt = datetime(2024, 12, 1, 0, 0, tzinfo=UTC)
-    for ex, sym, px0, shock in seed_symbols:
-        crash_or_trend = _build_crash_bars(
-            symbol=sym, start_dt=base_dt, start_px=px0, shock_pct=shock, count=24
-        )
-        for idx, b in enumerate(crash_or_trend):
-            open_dt = datetime.fromisoformat(b["open_time"])
-            exists_bar = await session.scalar(
-                select(OhlcvBar).where(
-                    OhlcvBar.exchange == ex,
-                    OhlcvBar.symbol == sym,
-                    OhlcvBar.timeframe == "1h",
-                    OhlcvBar.open_time == open_dt,
-                )
+    if include_synthetic_samples:
+        base_dt = datetime(2024, 12, 1, 0, 0, tzinfo=UTC)
+        for ex, sym, px0, shock in seed_symbols:
+            crash_or_trend = _build_crash_bars(
+                symbol=sym, start_dt=base_dt, start_px=px0, shock_pct=shock, count=24
             )
-            if exists_bar is None:
-                session.add(
-                    OhlcvBar(
-                        exchange=ex,
-                        symbol=sym,
-                        timeframe="1h",
-                        open_time=open_dt,
-                        open=Decimal(b["open"]),
-                        high=Decimal(b["high"]),
-                        low=Decimal(b["low"]),
-                        close=Decimal(b["close"]),
-                        volume=Decimal(b["volume"]),
-                        is_closed=True,
+            for idx, b in enumerate(crash_or_trend):
+                open_dt = datetime.fromisoformat(b["open_time"])
+                exists_bar = await session.scalar(
+                    select(OhlcvBar).where(
+                        OhlcvBar.exchange == ex,
+                        OhlcvBar.symbol == sym,
+                        OhlcvBar.timeframe == "1h",
+                        OhlcvBar.open_time == open_dt,
                     )
                 )
-                bars_inserted += 1
-            if idx % 8 == 0:
-                exists_fr = await session.scalar(
-                    select(FundingRateRecord).where(
-                        FundingRateRecord.exchange == ex,
-                        FundingRateRecord.symbol == sym,
-                        FundingRateRecord.funding_time == open_dt,
-                    )
-                )
-                if exists_fr is None:
-                    rate = (
-                        Decimal("-0.0015")
-                        if sym in ("LUNA/USDT", "FTT/USDT")
-                        else Decimal("0.0001")
-                    )
+                if exists_bar is None:
                     session.add(
-                        FundingRateRecord(
+                        OhlcvBar(
                             exchange=ex,
                             symbol=sym,
-                            funding_time=open_dt,
-                            funding_rate=rate,
-                            mark_price=Decimal(b["close"]),
-                            index_price=Decimal(b["close"]),
+                            timeframe="1h",
+                            open_time=open_dt,
+                            open=Decimal(b["open"]),
+                            high=Decimal(b["high"]),
+                            low=Decimal(b["low"]),
+                            close=Decimal(b["close"]),
+                            volume=Decimal(b["volume"]),
+                            is_closed=True,
                         )
                     )
-                    funding_inserted += 1
+                    bars_inserted += 1
+                if idx % 8 == 0:
+                    exists_fr = await session.scalar(
+                        select(FundingRateRecord).where(
+                            FundingRateRecord.exchange == ex,
+                            FundingRateRecord.symbol == sym,
+                            FundingRateRecord.funding_time == open_dt,
+                        )
+                    )
+                    if exists_fr is None:
+                        rate = (
+                            Decimal("-0.0015")
+                            if sym in ("LUNA/USDT", "FTT/USDT")
+                            else Decimal("0.0001")
+                        )
+                        session.add(
+                            FundingRateRecord(
+                                exchange=ex,
+                                symbol=sym,
+                                funding_time=open_dt,
+                                funding_rate=rate,
+                                mark_price=Decimal(b["close"]),
+                                index_price=Decimal(b["close"]),
+                            )
+                        )
+                        funding_inserted += 1
 
     # 4. 生成默认防幸存者偏差数据集版本号
     ds_ver = "ds_v2_survivor_free_default"
@@ -326,9 +332,9 @@ async def seed_datahub(session: AsyncSession, *, settings: Any | None = None) ->
             )
             macro_inserted += 1
 
-    # 6. 生成一条初始合成全景指标快照
+    # 6. 仅在测试合成样本模式下写入占位全景指标（生产环境由实时行情驱动计算）
     existing_syn = await session.scalar(select(SyntheticPanoramicIndex).limit(1))
-    if existing_syn is None:
+    if include_synthetic_samples and existing_syn is None:
         snap = SyntheticIndexEngine.build_snapshot(
             returns_pct_by_symbol={
                 "BTC": Decimal("2.5"),

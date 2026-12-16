@@ -12,19 +12,19 @@ export default function TradeJournalAndReportsPage(): ReactElement {
   const { apiClient } = useConsoleRealtime();
   const accessToken = useAppStore((s) => s.accessToken);
   const [symbolFilter, setSymbolFilter] = useState("");
-  const [notes, setNotes] = useState("顺势突破确认后进场，严格执行 2% 止损。");
-  const [tags, setTags] = useState("trend,breakout");
-  const [entries, setEntries] = useState([
-    {
-      id: "j-1",
-      symbol: "BTC/USDT:USDT",
-      exchange: "okx",
-      strategy: "trend_following",
-      notes: "突破回踩完美买点，未追高",
-      tags: ["trend", "discipline"],
-      time: "2026-12-13 18:20 UTC",
-    },
-  ]);
+  const [notes, setNotes] = useState("");
+  const [tags, setTags] = useState("");
+  const [entries, setEntries] = useState<
+    Array<{
+      id: string;
+      symbol: string;
+      exchange: string;
+      strategy: string;
+      notes: string;
+      tags: string[];
+      time: string;
+    }>
+  >([]);
 
   useEffect(() => {
     if (!accessToken) {

@@ -3,7 +3,7 @@
 import { Badge, Button, EmptyState, asStr, errMsg, useLynxToast } from "@alphalynx/ui";
 import { Bell, CheckCheck, MoonStar } from "lucide-react";
 import { useEffect, useState, type ReactElement } from "react";
-import { SAMPLE_NOTIFICATIONS } from "../../../lib/console/data";
+import type { SAMPLE_NOTIFICATIONS } from "../../../lib/console/data";
 import { useConsoleRealtime } from "../../../lib/realtime/consoleContext";
 import { useAppStore } from "../../../store/useAppStore";
 
@@ -15,7 +15,7 @@ export default function NotificationsPage(): ReactElement {
   const { apiClient } = useConsoleRealtime();
   const accessToken = useAppStore((s) => s.accessToken);
   const markAllReadStore = useAppStore((s) => s.markAllNotificationsRead);
-  const [items, setItems] = useState(SAMPLE_NOTIFICATIONS);
+  const [items, setItems] = useState<typeof SAMPLE_NOTIFICATIONS>([]);
   const [filter, setFilter] = useState<"all" | "risk" | "radar" | "order" | "system">("all");
   const [dndEnabled, setDndEnabled] = useState(true);
   const [dndStart, setDndStart] = useState("23:00");

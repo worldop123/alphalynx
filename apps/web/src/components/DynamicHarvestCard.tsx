@@ -71,7 +71,7 @@ export function DynamicHarvestCard({
   onChange,
   allocatedUsdt = 500,
   leverage = 2,
-  entryPrice = 65000,
+  entryPrice = 0,
   tradingMode = "steady",
   compact = false,
 }: DynamicHarvestCardProps): ReactElement {

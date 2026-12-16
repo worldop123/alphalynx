@@ -40,7 +40,6 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useMemo, useState, type ReactElement, type ReactNode } from "react";
 import { CommandPalette } from "./CommandPalette";
-import { FULL_MARKET_QUOTE_ROWS } from "../lib/console/data";
 import { useConsoleRealtime } from "../lib/realtime/consoleContext";
 import { type AppLocale } from "../i18n/messages";
 import { useAppStore } from "../store/useAppStore";
@@ -203,6 +202,26 @@ export function AppShell({ children }: { children: ReactNode }): ReactElement {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [cmdOpen, setCmdOpen] = useState(false);
+  const [liveSymbols, setLiveSymbols] = useState<string[]>([]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void apiClient
+      .getMarketQuotes()
+      .then((res) => {
+        if (!cancelled && Array.isArray(res.data.quotes)) {
+          setLiveSymbols(
+            res.data.quotes
+              .map((q) => (typeof q.symbol === "string" ? q.symbol : ""))
+              .filter(Boolean)
+          );
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [apiClient]);
   const [avatarMenuOpen, setAvatarMenuOpen] = useState(false);
 
   useEffect(() => {
@@ -245,15 +264,15 @@ export function AppShell({ children }: { children: ReactNode }): ReactElement {
     const routeHits = NAV_GROUPS.flatMap((g) => g.items)
       .filter((item) => item.label[locale].toLowerCase().includes(q))
       .map((item) => ({ label: item.label[locale], href: item.href, tag: locale === "en" ? "Page" : "页面" }));
-    const symbolHits = FULL_MARKET_QUOTE_ROWS.filter((r) => r.symbol.toLowerCase().includes(q)).map(
-      (r) => ({
-        label: r.symbol,
-        href: `/markets/${r.symbol.replace("/", "-").replace(":", "-")}`,
+    const symbolHits = liveSymbols
+      .filter((sym) => sym.toLowerCase().includes(q))
+      .map((sym) => ({
+        label: sym,
+        href: `/markets/${sym.replace("/", "-").replace(":", "-")}`,
         tag: "币种",
-      })
-    );
+      }));
     return [...symbolHits, ...routeHits].slice(0, 6);
-  }, [searchQuery]);
+  }, [liveSymbols, locale, searchQuery]);
 
   const sidebarBody = (
     <>

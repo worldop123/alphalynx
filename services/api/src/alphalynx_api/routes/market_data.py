@@ -801,9 +801,9 @@ async def search_exchange_markets(
         ex_price_key = f"{ex}Price"
         price = float(q_row.get(ex_price_key) or q_row.get("price") or 0)
         change24h = float(q_row.get("change24h") or 0)
-        vol24h = float(q_row.get("volumeUsdt") or 25_000_000)
+        vol24h = float(q_row.get("volumeUsdt") or 0)
         funding_pct = float(q_row.get("fundingPct") or 0) if mt != "spot" else 0.0
-        radar_score = float(radar_by_base.get(base_u) or q_row.get("score") or 65.0)
+        radar_score = float(radar_by_base.get(base_u) or q_row.get("score") or 0)
 
         min_notional = float(m.min_notional)
         if base_u == "BTC" and mt in {"linear_perp", "inverse_perp", "delivery", "option"}:

@@ -46,15 +46,35 @@ export default function AiCouncilAssistantPage(): ReactElement {
 
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
+  const [liveCurvePoints, setLiveCurvePoints] = useState<Array<{ time: number; value: number }>>([]);
   const [messages, setMessages] = useState<ChatMessage[]>([
     {
       id: "init-1",
       role: "assistant",
       content:
-        "你好！我是 AI 助手 **小灵**。我可以读取你的账户持仓、机器人状态、雷达机会与 Lynx Shield 风控日志并生成分析图表卡片。\n\n> 安全原则：小灵仅具备只读查询能力，禁止绕过 Lynx Shield 直接执行下单操作。",
+        "你好！我是 AI 助手 **小灵**。我可以读取你的账户持仓、机器人状态、雷达机会与 Lynx Shield 风控日志并生成分析结论。\n\n> 安全原则：小灵仅具备只读查询能力，禁止绕过 Lynx Shield 直接执行下单操作。",
       includeChart: true,
     },
   ]);
+
+  useEffect(() => {
+    if (!accessToken) {
+      setLiveCurvePoints([]);
+      return;
+    }
+    let cancelled = false;
+    void apiClient
+      .getAccountEquityCurve("7d", "demo")
+      .then((res) => {
+        if (!cancelled && Array.isArray(res.data.points)) {
+          setLiveCurvePoints(res.data.points.map((p) => ({ time: p.time, value: p.value })));
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [accessToken, apiClient]);
 
   // AI 量化研究员与人工审核队列
   const [hypTitle, setHypTitle] = useState("双均线趋势+动量共振");
@@ -261,21 +281,19 @@ export default function AiCouncilAssistantPage(): ReactElement {
                   </div>
                   <div className="whitespace-pre-wrap text-slate-200">{msg.content}</div>
 
-                  {msg.includeChart ? (
+                  {msg.includeChart && liveCurvePoints.length >= 2 ? (
                     <div className="mt-3 rounded-xl border border-[var(--lynx-glass-border)] bg-black/40 p-3">
                       <div className="mb-2 flex items-center justify-between text-[11px]">
                         <span className="font-semibold">账户近 7 日实时权益走势卡片</span>
-                        <PnLText value={570.5} suffix="USDT" />
+                        <PnLText
+                          value={
+                            (liveCurvePoints[liveCurvePoints.length - 1]?.value ?? 0) -
+                            (liveCurvePoints[0]?.value ?? 0)
+                          }
+                          suffix="USDT"
+                        />
                       </div>
-                      <EquityCurve
-                        data={[
-                          { time: 1734000000, value: 13715 },
-                          { time: 1734086400, value: 13890 },
-                          { time: 1734172800, value: 14040 },
-                          { time: 1734259200, value: 14286 },
-                        ]}
-                        height={140}
-                      />
+                      <EquityCurve data={liveCurvePoints} height={140} />
                     </div>
                   ) : null}
                 </div>

@@ -127,7 +127,7 @@ async def fetch_live_multi_exchange_quotes(
     http_client: httpx.AsyncClient | None = None,
     timeout_seconds: float = 3.5,
 ) -> dict[str, Any]:
-    """并发抓取 Binance Futures、OKX Swap 与 Bybit Linear 全市场真实 24h 行情并汇总。"""
+    """并发抓取 Binance / OKX / Bybit / Bitget / Gate 全市场真实 24h 行情、资金费率与持仓量并汇总。"""
     owns = http_client is None
     client = http_client or httpx.AsyncClient(timeout=timeout_seconds)
     try:
@@ -137,6 +137,12 @@ async def fetch_live_multi_exchange_quotes(
             client.get("https://www.okx.com/api/v5/market/tickers?instType=SWAP"),
             client.get("https://api.bybit.com/v5/market/tickers?category=linear"),
             client.get("https://api.alternative.me/fng/?limit=1"),
+            client.get("https://www.okx.com/api/v5/public/funding-rate?instId=ANY"),
+            client.get("https://www.okx.com/api/v5/public/open-interest?instType=SWAP"),
+            client.get("https://www.okx.com/api/v5/public/mark-price?instType=SWAP"),
+            client.get("https://api.bitget.com/api/v2/mix/market/tickers?productType=USDT-FUTURES"),
+            client.get("https://api.gateio.ws/api/v4/futures/usdt/tickers"),
+            client.get("https://data-api.binance.vision/api/v3/ticker/24hr"),
             return_exceptions=True,
         )
     finally:
@@ -148,6 +154,12 @@ async def fetch_live_multi_exchange_quotes(
     okx_raw = _safe_json_get(resps[2])
     bybit_raw = _safe_json_get(resps[3])
     fng_raw = _safe_json_get(resps[4])
+    okx_fr_raw = _safe_json_get(resps[5])
+    okx_oi_raw = _safe_json_get(resps[6])
+    okx_mark_raw = _safe_json_get(resps[7])
+    bitget_raw = _safe_json_get(resps[8])
+    gate_raw = _safe_json_get(resps[9])
+    bn_vision_raw = _safe_json_get(resps[10])
 
     bn_24h_map: dict[str, dict[str, Any]] = (
         {str(x["symbol"]): x for x in bn_24h_raw if isinstance(x, dict) and "symbol" in x}
@@ -159,6 +171,11 @@ async def fetch_live_multi_exchange_quotes(
         if isinstance(bn_prem_raw, list)
         else {}
     )
+    bn_vision_map: dict[str, dict[str, Any]] = (
+        {str(x["symbol"]): x for x in bn_vision_raw if isinstance(x, dict) and "symbol" in x}
+        if isinstance(bn_vision_raw, list)
+        else {}
+    )
     okx_map: dict[str, dict[str, Any]] = (
         {
             str(x["instId"]): x
@@ -168,6 +185,33 @@ async def fetch_live_multi_exchange_quotes(
         if isinstance(okx_raw, dict)
         else {}
     )
+    okx_fr_map: dict[str, dict[str, Any]] = (
+        {
+            str(x["instId"]): x
+            for x in (okx_fr_raw.get("data") or [])
+            if isinstance(x, dict) and "instId" in x
+        }
+        if isinstance(okx_fr_raw, dict)
+        else {}
+    )
+    okx_oi_map: dict[str, dict[str, Any]] = (
+        {
+            str(x["instId"]): x
+            for x in (okx_oi_raw.get("data") or [])
+            if isinstance(x, dict) and "instId" in x
+        }
+        if isinstance(okx_oi_raw, dict)
+        else {}
+    )
+    okx_mark_map: dict[str, dict[str, Any]] = (
+        {
+            str(x["instId"]): x
+            for x in (okx_mark_raw.get("data") or [])
+            if isinstance(x, dict) and "instId" in x
+        }
+        if isinstance(okx_mark_raw, dict)
+        else {}
+    )
     bybit_map: dict[str, dict[str, Any]] = (
         {
             str(x["symbol"]): x
@@ -175,6 +219,20 @@ async def fetch_live_multi_exchange_quotes(
             if isinstance(x, dict) and "symbol" in x
         }
         if isinstance(bybit_raw, dict)
+        else {}
+    )
+    bitget_map: dict[str, dict[str, Any]] = (
+        {
+            str(x["symbol"]): x
+            for x in (bitget_raw.get("data") or [])
+            if isinstance(x, dict) and "symbol" in x
+        }
+        if isinstance(bitget_raw, dict)
+        else {}
+    )
+    gate_map: dict[str, dict[str, Any]] = (
+        {str(x["contract"]): x for x in gate_raw if isinstance(x, dict) and "contract" in x}
+        if isinstance(gate_raw, list)
         else {}
     )
 
@@ -187,36 +245,143 @@ async def fetch_live_multi_exchange_quotes(
     for spec in TRACKED_MARKETS:
         bn = bn_24h_map.get(spec.binance_symbol)
         bp = bn_prem_map.get(spec.binance_symbol)
+        bn_v = bn_vision_map.get(spec.binance_symbol)
         ok = okx_map.get(spec.okx_inst_id)
+        ok_fr = okx_fr_map.get(spec.okx_inst_id)
+        ok_oi = okx_oi_map.get(spec.okx_inst_id)
+        ok_mk = okx_mark_map.get(spec.okx_inst_id)
         by = bybit_map.get(spec.bybit_symbol)
+        bg = bitget_map.get(spec.binance_symbol)
+        gt = gate_map.get(f"{spec.base}_USDT")
 
-        bn_px = _d(bn.get("lastPrice")) / spec.binance_divisor if bn else ZERO
+        bn_px = _d(bn.get("lastPrice")) / spec.binance_divisor if bn else (
+            _d(bn_v.get("lastPrice")) / spec.binance_divisor if bn_v else ZERO
+        )
         ok_px = _d(ok.get("last")) if ok else ZERO
         by_px = _d(by.get("lastPrice")) / spec.bybit_divisor if by else ZERO
+        bg_px = _d(bg.get("lastPr")) / spec.binance_divisor if bg else ZERO
+        gt_px = _d(gt.get("last")) / spec.binance_divisor if gt else ZERO
 
-        primary_ex = "okx" if ok_px > ZERO else ("binance" if bn_px > ZERO else "bybit")
-        last_px = ok_px if ok_px > ZERO else (bn_px if bn_px > ZERO else by_px)
+        primary_ex = (
+            "okx"
+            if ok_px > ZERO
+            else ("binance" if bn_px > ZERO else ("bybit" if by_px > ZERO else ("bitget" if bg_px > ZERO else "gate")))
+        )
+        last_px = (
+            ok_px
+            if ok_px > ZERO
+            else (bn_px if bn_px > ZERO else (by_px if by_px > ZERO else (bg_px if bg_px > ZERO else gt_px)))
+        )
         if last_px <= ZERO:
             continue
 
-        bid_px = _d(ok.get("bidPx")) if ok else _d(by.get("bid1Price") if by else None, last_px)
-        ask_px = _d(ok.get("askPx")) if ok else _d(by.get("ask1Price") if by else None, last_px)
+        bid_px = (
+            _d(ok.get("bidPx"))
+            if ok
+            else (_d(bg.get("bidPr")) if bg else (_d(bn_v.get("bidPrice")) if bn_v else _d(by.get("bid1Price") if by else None, last_px)))
+        )
+        ask_px = (
+            _d(ok.get("askPx"))
+            if ok
+            else (_d(bg.get("askPr")) if bg else (_d(bn_v.get("askPrice")) if bn_v else _d(by.get("ask1Price") if by else None, last_px)))
+        )
         if bid_px <= ZERO:
             bid_px = last_px
         if ask_px <= ZERO:
             ask_px = last_px
 
-        high_24h = _d(bn.get("highPrice")) / spec.binance_divisor if bn else _d(ok.get("high24h") if ok else None, last_px)
-        low_24h = _d(bn.get("lowPrice")) / spec.binance_divisor if bn else _d(ok.get("low24h") if ok else None, last_px)
-        vol_usdt = _d(bn.get("quoteVolume")) if bn else _d(by.get("turnover24h") if by else None, ZERO)
-        chg_pct = _d(bn.get("priceChangePercent")) if bn else (_d(by.get("price24hPcnt") if by else None) * Decimal("100"))
-        if ok and bn is None and _d(ok.get("open24h")) > ZERO:
-            chg_pct = ((ok_px - _d(ok.get("open24h"))) / _d(ok.get("open24h"))) * Decimal("100")
+        high_24h = (
+            _d(bn.get("highPrice")) / spec.binance_divisor
+            if bn
+            else (_d(ok.get("high24h")) if ok and _d(ok.get("high24h")) > ZERO else (_d(bg.get("high24h")) if bg else _d(bn_v.get("highPrice") if bn_v else None, last_px)))
+        )
+        low_24h = (
+            _d(bn.get("lowPrice")) / spec.binance_divisor
+            if bn
+            else (_d(ok.get("low24h")) if ok and _d(ok.get("low24h")) > ZERO else (_d(bg.get("low24h")) if bg else _d(bn_v.get("lowPrice") if bn_v else None, last_px)))
+        )
 
-        funding_rate = _d(bp.get("lastFundingRate")) if bp else _d(by.get("fundingRate") if by else None)
-        mark_px = _d(bp.get("markPrice")) if bp else _d(by.get("markPrice") if by else None, last_px)
-        index_px = _d(bp.get("indexPrice")) if bp else _d(by.get("indexPrice") if by else None, last_px)
-        oi_usdt = _d(by.get("openInterestValue")) if by else ZERO
+        okx_vol_usdt = _d(ok.get("volCcy24h")) * ok_px if ok and _d(ok.get("volCcy24h")) > ZERO and ok_px > ZERO else ZERO
+        vol_usdt = (
+            _d(bn.get("quoteVolume"))
+            if bn and _d(bn.get("quoteVolume")) > ZERO
+            else (
+                okx_vol_usdt
+                if okx_vol_usdt > ZERO
+                else (
+                    _d(bg.get("usdtVolume"))
+                    if bg and _d(bg.get("usdtVolume")) > ZERO
+                    else (
+                        _d(gt.get("volume_24h_quote"))
+                        if gt and _d(gt.get("volume_24h_quote")) > ZERO
+                        else (_d(bn_v.get("quoteVolume")) if bn_v and _d(bn_v.get("quoteVolume")) > ZERO else _d(by.get("turnover24h") if by else None, ZERO))
+                    )
+                )
+            )
+        )
+
+        chg_pct = _d(bn.get("priceChangePercent")) if bn else (
+            ((ok_px - _d(ok.get("open24h"))) / _d(ok.get("open24h"))) * Decimal("100")
+            if ok and _d(ok.get("open24h")) > ZERO
+            else (
+                _d(bn_v.get("priceChangePercent"))
+                if bn_v
+                else (
+                    _d(bg.get("change24h")) * Decimal("100")
+                    if bg and bg.get("change24h") is not None
+                    else (_d(gt.get("change_percentage")) if gt else (_d(by.get("price24hPcnt") if by else None) * Decimal("100")))
+                )
+            )
+        )
+
+        funding_rate = (
+            _d(bp.get("lastFundingRate"))
+            if bp and bp.get("lastFundingRate") is not None
+            else (
+                _d(ok_fr.get("fundingRate"))
+                if ok_fr and ok_fr.get("fundingRate") is not None
+                else (
+                    _d(bg.get("fundingRate"))
+                    if bg and bg.get("fundingRate") is not None
+                    else (
+                        _d(gt.get("funding_rate") or gt.get("funding_rate_indicative"))
+                        if gt
+                        else _d(by.get("fundingRate") if by else None)
+                    )
+                )
+            )
+        )
+        mark_px = (
+            _d(bp.get("markPrice"))
+            if bp and _d(bp.get("markPrice")) > ZERO
+            else (
+                _d(ok_mk.get("markPx"))
+                if ok_mk and _d(ok_mk.get("markPx")) > ZERO
+                else (
+                    _d(gt.get("mark_price"))
+                    if gt and _d(gt.get("mark_price")) > ZERO
+                    else _d(by.get("markPrice") if by else None, last_px)
+                )
+            )
+        )
+        index_px = (
+            _d(bp.get("indexPrice"))
+            if bp and _d(bp.get("indexPrice")) > ZERO
+            else (
+                _d(bg.get("indexPrice"))
+                if bg and _d(bg.get("indexPrice")) > ZERO
+                else (_d(gt.get("index_price")) if gt and _d(gt.get("index_price")) > ZERO else _d(by.get("indexPrice") if by else None, last_px))
+            )
+        )
+        oi_usdt = (
+            _d(ok_oi.get("oiUsd"))
+            if ok_oi and _d(ok_oi.get("oiUsd")) > ZERO
+            else (
+                _d(bg.get("holdingAmount")) * (bg_px if bg_px > ZERO else last_px)
+                if bg and _d(bg.get("holdingAmount")) > ZERO
+                else _d(by.get("openInterestValue") if by else None)
+            )
+        )
 
         # 计算 0-100 的实时量化信号综合热度分（纯基于真实行情振幅/量能/资金费率）
         abs_chg = min(abs(float(chg_pct)), 15.0) / 15.0 * 35.0
@@ -224,7 +389,7 @@ async def fetch_live_multi_exchange_quotes(
         fr_score = min(abs(float(funding_rate)) / 0.0005, 1.0) * 15.0
         range_pct = float(((high_24h - low_24h) / last_px) * Decimal("100")) if last_px > ZERO else 0.0
         range_score = min(range_pct / 10.0, 1.0) * 15.0
-        radar_score = round(min(99.0, max(45.0, 42.0 + abs_chg + vol_score + fr_score + range_score)), 1)
+        radar_score = round(min(99.0, max(35.0, 35.0 + abs_chg + vol_score + fr_score + range_score)), 1)
 
         quotes.append(
             {
@@ -244,9 +409,11 @@ async def fetch_live_multi_exchange_quotes(
                 "indexPrice": float(index_px),
                 "openInterestUsdt": float(oi_usdt),
                 "score": radar_score,
-                "okxPrice": float(ok_px) if ok_px > ZERO else float(last_px),
-                "binancePrice": float(bn_px) if bn_px > ZERO else float(last_px),
-                "bybitPrice": float(by_px) if by_px > ZERO else float(last_px),
+                "okxPrice": float(ok_px) if ok_px > ZERO else None,
+                "binancePrice": float(bn_px) if bn_px > ZERO else None,
+                "bybitPrice": float(by_px) if by_px > ZERO else None,
+                "bitgetPrice": float(bg_px) if bg_px > ZERO else None,
+                "gatePrice": float(gt_px) if gt_px > ZERO else None,
                 "timestamp_ms": now_ms,
             }
         )
@@ -276,7 +443,7 @@ async def fetch_live_multi_exchange_quotes(
                 last_price=last_px,
                 bid_price=bid_px,
                 ask_price=ask_px,
-                volume_24h_usdt=vol_usdt if vol_usdt > ZERO else Decimal("1000000"),
+                volume_24h_usdt=vol_usdt,
                 price_change_pct_24h=chg_pct,
                 funding_rate=funding_rate,
                 liquidation_1h_usdt=ZERO,
@@ -693,10 +860,13 @@ async def fetch_live_oi_long_short(
     limit: int = 8,
     http_client: httpx.AsyncClient | None = None,
 ) -> dict[str, Any]:
-    """从 Binance Futures 抓取指定合约的真实 OI 持仓量与大户多空比序列。"""
+    """抓取指定合约的真实 OI 持仓量与大户多空比序列（优先 Binance Futures，受限时无缝回落 OKX Rubik 真实数据）。"""
     owns = http_client is None
     client = http_client or httpx.AsyncClient(timeout=6.0)
     ex_sym, _ = resolve_exchange_symbol(symbol, "binance")
+    base = symbol.strip().upper().split("/")[0].split("-")[0] or "BTC"
+    okx_period_map = {"5m": "5m", "15m": "15m", "30m": "30m", "1h": "1H", "4h": "4H", "1d": "1D"}
+    okx_period = okx_period_map.get(period.lower(), "1H")
     try:
         r_oi, r_ls = await asyncio.gather(
             client.get(
@@ -719,13 +889,43 @@ async def fetch_live_oi_long_short(
             if isinstance(ls_raw, list)
             else {}
         )
-        if isinstance(oi_raw, list):
+        if isinstance(oi_raw, list) and oi_raw:
             for x in oi_raw:
                 ts_ms = int(x["timestamp"])
                 dt = datetime.fromtimestamp(ts_ms / 1000, tz=UTC).astimezone()
                 labels.append(dt.strftime("%H:%M"))
                 oi_millions.append(round(float(_d(x.get("sumOpenInterestValue"))) / 1_000_000.0, 2))
                 ls_ratios.append(round(ls_map.get(ts_ms, 1.0), 3))
+            return {"labels": labels, "oi_millions": oi_millions, "long_short_ratios": ls_ratios}
+
+        # 回落 OKX Rubik 公开全合约真实 OI 与多空账户比
+        okx_oi_r, okx_ls_r = await asyncio.gather(
+            client.get(
+                "https://www.okx.com/api/v5/rubik/stat/contracts/open-interest-volume",
+                params={"ccy": base, "period": okx_period},
+            ),
+            client.get(
+                "https://www.okx.com/api/v5/rubik/stat/contracts/long-short-account-ratio",
+                params={"ccy": base, "period": okx_period},
+            ),
+            return_exceptions=True,
+        )
+        okx_oi_json = _safe_json_get(okx_oi_r)
+        okx_ls_json = _safe_json_get(okx_ls_r)
+        okx_oi_rows = (okx_oi_json.get("data") or []) if isinstance(okx_oi_json, dict) else []
+        okx_ls_rows = (okx_ls_json.get("data") or []) if isinstance(okx_ls_json, dict) else []
+        okx_ls_map: dict[int, float] = {}
+        for item in okx_ls_rows:
+            if isinstance(item, (list, tuple)) and len(item) >= 2:
+                okx_ls_map[int(item[0])] = float(_d(item[1], Decimal("1")))
+        for item in reversed(okx_oi_rows[:limit]):
+            if not isinstance(item, (list, tuple)) or len(item) < 2:
+                continue
+            ts_ms = int(item[0])
+            dt = datetime.fromtimestamp(ts_ms / 1000, tz=UTC).astimezone()
+            labels.append(dt.strftime("%H:%M"))
+            oi_millions.append(round(float(_d(item[1])) / 1_000_000.0, 2))
+            ls_ratios.append(round(okx_ls_map.get(ts_ms, 1.0), 3))
         return {"labels": labels, "oi_millions": oi_millions, "long_short_ratios": ls_ratios}
     except Exception as exc:  # noqa: BLE001
         logger.warning("live_oi_ls_fetch_failed", symbol=symbol, error=str(exc))

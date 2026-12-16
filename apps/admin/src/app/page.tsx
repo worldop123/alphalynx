@@ -1,5 +1,6 @@
 "use client";
 
+import { resolveRuntimeApiOrigin } from "@alphalynx/sdk";
 import {
   Badge,
   FlashCell,
@@ -9,11 +10,27 @@ import {
 } from "@alphalynx/ui";
 import * as echarts from "echarts";
 import { Activity, Bot, Compass, Radar, ShieldAlert } from "lucide-react";
-import { useEffect, useRef, type ReactElement } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import { useAdminContext, useAdminRealtimeChannel } from "../lib/adminContext";
 
+interface LiveTradeRow {
+  id: string;
+  price: number;
+  size: number;
+  side: "buy" | "sell";
+  timeLabel: string;
+}
+
+interface ExchangeHealthRow {
+  exchange: string;
+  label: string;
+  type: string;
+  connected_accounts: number;
+  ws_channels: number;
+}
+
 /**
- * 1. 管理端实时仪表盘（订阅 admin 频道刷新全部运营、风控、流连接与成本指标）。
+ * 1. 管理端实时仪表盘（订阅 admin 频道与后端实时接口刷新运营、风控、流连接与成本指标）。
  */
 export default function AdminDashboardPage(): ReactElement {
   const adminStream = useAdminRealtimeChannel<{
@@ -33,7 +50,76 @@ export default function AdminDashboardPage(): ReactElement {
     events?: Array<{ id: string; level: string; detail: string; time: string }>;
   }>("admin:risk");
 
+  const { dashboardMetrics, isAuthenticated, bots, users, latencyMs, wsBadgeState } = useAdminContext();
+  const [liveTrades, setLiveTrades] = useState<LiveTradeRow[]>([]);
+  const [exHealth, setExHealth] = useState<ExchangeHealthRow[]>([]);
   const trendChartRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const baseUrl = resolveRuntimeApiOrigin();
+    const token =
+      typeof window !== "undefined" ? window.localStorage.getItem("alphalynx_admin_token") : null;
+    const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
+
+    void Promise.allSettled([
+      fetch(`${baseUrl}/api/v1/market-data/trades?exchange=okx&symbol=BTC%2FUSDT%3AUSDT&limit=8`, {
+        cache: "no-store",
+      }).then((r) => (r.ok ? r.json() : null)),
+      isAuthenticated && token
+        ? fetch(`${baseUrl}/api/admin/v1/ops/exchanges/health`, {
+            headers,
+            cache: "no-store",
+          }).then((r) => (r.ok ? r.json() : null))
+        : Promise.resolve(null),
+    ]).then(([trRes, exRes]) => {
+      if (cancelled) return;
+      if (trRes.status === "fulfilled" && Array.isArray(trRes.value?.data)) {
+        setLiveTrades(
+          trRes.value.data.slice(0, 8).map((t: Record<string, unknown>, idx: number) => ({
+            id: String(t.id ?? `tr-${String(idx)}`),
+            price: Number(t.price ?? 0),
+            size: Number(t.size ?? 0),
+            side: String(t.side) === "sell" ? "sell" : "buy",
+            timeLabel: String(t.timeLabel ?? ""),
+          }))
+        );
+      }
+      if (exRes.status === "fulfilled" && Array.isArray(exRes.value?.data)) {
+        setExHealth(
+          exRes.value.data.map((row: Record<string, unknown>) => ({
+            exchange: String(row.exchange ?? ""),
+            label: String(row.label ?? row.exchange ?? ""),
+            type: String(row.type ?? "CEX"),
+            connected_accounts: Number(row.connected_accounts ?? 0),
+            ws_channels: Number(row.ws_channels ?? 0),
+          }))
+        );
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isAuthenticated]);
+
+  const m = adminStream.data;
+  const onlineUsers = m?.online_users ?? dashboardMetrics?.active_users ?? 0;
+  const totalUsers = dashboardMetrics?.total_users ?? users.length;
+  const mrr = m?.mrr_usd ?? (dashboardMetrics ? Number(dashboardMetrics.mrr_usdt) : 0);
+  const arr = m?.arr_usd ?? (dashboardMetrics ? Number(dashboardMetrics.arr_usdt) : mrr * 12);
+  const liveBots = m?.live_bots ?? dashboardMetrics?.live_running_bots ?? 0;
+  const demoBots = m?.demo_bots ?? dashboardMetrics?.demo_running_bots ?? 0;
+  const abnormalBots = dashboardMetrics?.abnormal_bots ?? 0;
+  const wsCount = m?.private_ws_count ?? dashboardMetrics?.active_private_streams ?? 0;
+  const p95Latency = m?.p95_latency_ms ?? latencyMs ?? 0;
+  const radarPairs = m?.radar_pairs ?? dashboardMetrics?.radar_markets_covered ?? 0;
+  const aiCalls = m?.ai_calls_today ?? dashboardMetrics?.ai_calls_count ?? 0;
+  const aiCost = m?.ai_cost_usd ?? (dashboardMetrics ? Number(dashboardMetrics.ai_cost_usd) : 0);
+  const activeBotsTotal = Math.max(1, liveBots + demoBots);
+  const liveSharePct = liveBots + demoBots > 0 ? Math.round((liveBots / activeBotsTotal) * 100) : 0;
+  const demoSharePct = liveBots + demoBots > 0 ? 100 - liveSharePct : 0;
+  const managedPnlSum = bots.reduce((acc, b) => acc + b.pnlUsdt, 0);
+  const paidSubsCount = dashboardMetrics?.paid_subscriptions ?? users.filter((u) => u.planTier !== "free").length;
 
   useEffect(() => {
     const el = trendChartRef.current;
@@ -44,16 +130,10 @@ export default function AdminDashboardPage(): ReactElement {
     chart.setOption({
       backgroundColor: "transparent",
       tooltip: { trigger: "axis" },
-      legend: {
-        top: 0,
-        right: 8,
-        data: ["新增注册", "日活用户 DAU", "付费用户"],
-        textStyle: { color: "#94A3B8", fontSize: 11 },
-      },
-      grid: { left: 48, right: 20, top: 40, bottom: 28 },
+      grid: { left: 48, right: 20, top: 24, bottom: 28 },
       xAxis: {
         type: "category",
-        data: ["D-6", "D-5", "D-4", "D-3", "D-2", "D-1", "今日"],
+        data: ["注册用户", "活跃用户", "付费订阅", "实盘机器人", "模拟机器人", "异常机器人"],
         axisLabel: { color: "#94A3B8", fontSize: 10 },
       },
       yAxis: {
@@ -62,33 +142,46 @@ export default function AdminDashboardPage(): ReactElement {
         splitLine: { lineStyle: { color: "rgba(148,163,184,0.1)" } },
       },
       series: [
-        { name: "新增注册", type: "bar", data: [142, 168, 195, 180, 210, 248, 265], itemStyle: { color: "#00E5FF" } },
-        { name: "日活用户 DAU", type: "line", smooth: true, data: [1120, 1185, 1260, 1290, 1340, 1410, 1495], itemStyle: { color: "#7C3AED" } },
-        { name: "付费用户", type: "line", smooth: true, data: [310, 322, 338, 345, 360, 381, 396], itemStyle: { color: "#16C784" } },
+        {
+          name: "实时统计",
+          type: "bar",
+          data: [
+            { value: totalUsers, itemStyle: { color: "#00E5FF" } },
+            { value: onlineUsers, itemStyle: { color: "#7C3AED" } },
+            { value: paidSubsCount, itemStyle: { color: "#16C784" } },
+            { value: liveBots, itemStyle: { color: "#F59E0B" } },
+            { value: demoBots, itemStyle: { color: "#38BDF8" } },
+            { value: abnormalBots, itemStyle: { color: "#EA3943" } },
+          ],
+        },
       ],
     });
     return () => {
       chart.dispose();
     };
-  }, []);
+  }, [abnormalBots, demoBots, liveBots, onlineUsers, paidSubsCount, totalUsers]);
 
-  const { dashboardMetrics, isAuthenticated, bots, users, latencyMs, wsBadgeState } = useAdminContext();
-  const m = adminStream.data;
-  const onlineUsers = m?.online_users ?? dashboardMetrics?.active_users ?? (isAuthenticated ? 0 : 482);
-  const mrr = m?.mrr_usd ?? (dashboardMetrics ? Number(dashboardMetrics.mrr_usdt) : isAuthenticated ? 0 : 28450);
-  const arr = m?.arr_usd ?? (dashboardMetrics ? Number(dashboardMetrics.arr_usdt) : mrr * 12);
-  const liveBots = m?.live_bots ?? dashboardMetrics?.live_running_bots ?? (isAuthenticated ? 0 : 186);
-  const demoBots = m?.demo_bots ?? dashboardMetrics?.demo_running_bots ?? (isAuthenticated ? 0 : 642);
-  const wsCount = m?.private_ws_count ?? dashboardMetrics?.active_private_streams ?? (isAuthenticated ? 0 : 814);
-  const p95Latency = m?.p95_latency_ms ?? (latencyMs ?? (isAuthenticated ? 0 : 118));
-  const radarPairs = m?.radar_pairs ?? dashboardMetrics?.radar_markets_covered ?? (isAuthenticated ? 0 : 5420);
-  const aiCalls = m?.ai_calls_today ?? dashboardMetrics?.ai_calls_count ?? (isAuthenticated ? 0 : 18420);
-  const aiCost = m?.ai_cost_usd ?? (dashboardMetrics ? Number(dashboardMetrics.ai_cost_usd) : isAuthenticated ? 0 : 14.82);
-  const activeBotsTotal = Math.max(1, liveBots + demoBots);
-  const liveSharePct = liveBots + demoBots > 0 ? Math.round((liveBots / activeBotsTotal) * 100) : 0;
-  const demoSharePct = liveBots + demoBots > 0 ? 100 - liveSharePct : 0;
-  const managedPnlSum = bots.reduce((acc, b) => acc + b.pnlUsdt, 0);
-  const paidSubsCount = dashboardMetrics?.paid_subscriptions ?? users.filter((u) => u.planTier !== "free").length;
+  const tierSlices = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const u of users) {
+      const tier = u.planTier.toUpperCase();
+      counts.set(tier, (counts.get(tier) ?? 0) + 1);
+    }
+    const entries = Array.from(counts.entries()).map(([tier, val]) => ({
+      name: `${tier} (${String(val)} 人)`,
+      value: val,
+    }));
+    if (entries.length > 0) return entries;
+    const botCounts = new Map<string, number>();
+    for (const b of bots) {
+      const ex = b.exchange.toUpperCase();
+      botCounts.set(ex, (botCounts.get(ex) ?? 0) + 1);
+    }
+    return Array.from(botCounts.entries()).map(([ex, val]) => ({
+      name: `${ex} 机器人 (${String(val)})`,
+      value: val,
+    }));
+  }, [bots, users]);
 
   const riskFeed =
     riskStream.data?.events ??
@@ -99,13 +192,7 @@ export default function AdminDashboardPage(): ReactElement {
           detail: `${ev.rule_name} (${ev.symbol ?? "ALL"}) -> ${ev.decision}: ${ev.reason}`,
           time: ev.created_at,
         }))
-      : isAuthenticated
-        ? []
-        : [
-            { id: "r1", level: "HIGH", detail: "bot-009 (Binance) 触发 3% 日亏损熔断并禁止开新仓", time: "02:02:11Z" },
-            { id: "r2", level: "WARN", detail: "用户 demo@alphalynx.io 尝试绑定含提现权限 API Key 已拦截", time: "01:48:04Z" },
-            { id: "r3", level: "INFO", detail: "防自成交规则拦截同一账户双向交叉挂单 (BTC/USDT)", time: "01:25:19Z" },
-          ]);
+      : []);
 
   return (
     <div className="space-y-6">
@@ -196,56 +283,54 @@ export default function AdminDashboardPage(): ReactElement {
         </div>
       </div>
 
-      {/* 趋势图 + 收入构成 */}
+      {/* 平台概览统计 + 用户套餐构成 */}
       <div className="grid gap-5 lg:grid-cols-12">
         <div className="lynx-glass rounded-2xl p-5 lg:col-span-8">
-          <h2 className="mb-2 text-sm font-bold">注册 / 活跃 / 付费用户增长趋势</h2>
+          <h2 className="mb-2 text-sm font-bold">平台真实用户与机器人规模分布</h2>
           <div ref={trendChartRef} className="h-[250px] w-full" />
         </div>
         <div className="lynx-glass rounded-2xl p-5 lg:col-span-4">
-          <h2 className="mb-2 text-sm font-bold">平台订阅收入构成</h2>
-          <PieAllocation
-            slices={[
-              { name: "Pro 专业版", value: 14200 },
-              { name: "Elite 旗舰版", value: 9850 },
-              { name: "Team 机构版", value: 4400 },
-            ]}
-            height={230}
-          />
+          <h2 className="mb-2 text-sm font-bold">用户套餐 / 机器人分布构成</h2>
+          {tierSlices.length > 0 ? (
+            <PieAllocation slices={tierSlices} height={230} />
+          ) : (
+            <div className="flex h-[230px] items-center justify-center text-xs text-[var(--lynx-text-muted)]">
+              暂无已登录实时分布统计
+            </div>
+          )}
         </div>
       </div>
 
-      {/* 交易所 API 健康度 + 实时订单流 + 风险事件实时流 */}
+      {/* 交易所 API 健康度 + 实时成交流 + 风险事件实时流 */}
       <div className="grid gap-5 lg:grid-cols-12">
         <div className="lynx-glass space-y-3 rounded-2xl p-5 text-xs lg:col-span-4">
-          <h2 className="text-sm font-bold">各交易所 API 健康度与错误率</h2>
-          {[
-            { name: "OKX", status: "Healthy", errRate: "0.04%", lat: "64ms" },
-            { name: "Binance", status: "Healthy", errRate: "0.08%", lat: "78ms" },
-            { name: "Bybit", status: "Degraded", errRate: "0.92%", lat: "195ms" },
-            { name: "Deribit", status: "Healthy", errRate: "0.02%", lat: "88ms" },
-          ].map((ex) => (
-            <div
-              key={ex.name}
-              className="flex items-center justify-between rounded-xl border border-[var(--lynx-glass-border)] bg-black/25 px-3 py-2"
-            >
-              <span className="font-bold">{ex.name}</span>
-              <span className="lynx-mono-num text-[11px] text-[var(--lynx-text-muted)]">
-                err {ex.errRate} · {ex.lat}
-              </span>
-              <Badge variant={ex.status === "Healthy" ? "profit" : "warning"}>{ex.status}</Badge>
+          <h2 className="text-sm font-bold">各交易所连接账户与频道健康度</h2>
+          {exHealth.length === 0 ? (
+            <div className="rounded-xl border border-[var(--lynx-glass-border)] bg-black/25 p-4 text-center text-[var(--lynx-text-muted)]">
+              {isAuthenticated ? "正在同步交易所接入健康度..." : "登录后查看实时交易所健康度"}
             </div>
-          ))}
+          ) : (
+            exHealth.map((ex) => (
+              <div
+                key={ex.exchange}
+                className="flex items-center justify-between rounded-xl border border-[var(--lynx-glass-border)] bg-black/25 px-3 py-2"
+              >
+                <span className="font-bold">
+                  {ex.label} ({ex.type})
+                </span>
+                <span className="lynx-mono-num text-[11px] text-[var(--lynx-text-muted)]">
+                  账户 {ex.connected_accounts} · WS {ex.ws_channels}
+                </span>
+                <Badge variant={ex.connected_accounts > 0 ? "profit" : "default"}>
+                  {ex.connected_accounts > 0 ? "Active" : "Standby"}
+                </Badge>
+              </div>
+            ))
+          )}
         </div>
 
         <div className="lg:col-span-4">
-          <TradesTape
-            trades={[
-              { id: "o1", price: 95420.5, size: 0.12, side: "buy", timeLabel: "02:18:04" },
-              { id: "o2", price: 3425.1, size: 2.5, side: "sell", timeLabel: "02:18:02" },
-              { id: "o3", price: 218.4, size: 18.0, side: "buy", timeLabel: "02:17:58" },
-            ]}
-          />
+          <TradesTape trades={liveTrades} />
         </div>
 
         <div className="lynx-glass space-y-2.5 rounded-2xl p-5 text-xs lg:col-span-4">
@@ -253,22 +338,28 @@ export default function AdminDashboardPage(): ReactElement {
             <ShieldAlert className="h-4 w-4" />
             <span>风险事件实时流</span>
           </h2>
-          {riskFeed.map((evt) => (
-            <div
-              key={evt.id}
-              className="rounded-xl border border-[var(--lynx-glass-border)] bg-black/25 p-3"
-            >
-              <div className="flex items-center justify-between">
-                <Badge variant={evt.level === "HIGH" ? "loss" : evt.level === "WARN" ? "warning" : "cyan"}>
-                  {evt.level}
-                </Badge>
-                <span className="lynx-mono-num text-[10px] text-[var(--lynx-text-muted)]">
-                  {evt.time}
-                </span>
-              </div>
-              <p className="mt-1.5 text-slate-300">{evt.detail}</p>
+          {riskFeed.length === 0 ? (
+            <div className="rounded-xl border border-[var(--lynx-glass-border)] bg-black/25 p-4 text-center text-[var(--lynx-text-muted)]">
+              当前暂无新增风控事件
             </div>
-          ))}
+          ) : (
+            riskFeed.map((evt) => (
+              <div
+                key={evt.id}
+                className="rounded-xl border border-[var(--lynx-glass-border)] bg-black/25 p-3"
+              >
+                <div className="flex items-center justify-between">
+                  <Badge variant={evt.level === "HIGH" ? "loss" : evt.level === "WARN" ? "warning" : "cyan"}>
+                    {evt.level}
+                  </Badge>
+                  <span className="lynx-mono-num text-[10px] text-[var(--lynx-text-muted)]">
+                    {evt.time}
+                  </span>
+                </div>
+                <p className="mt-1.5 text-slate-300">{evt.detail}</p>
+              </div>
+            ))
+          )}
         </div>
       </div>
     </div>

@@ -97,10 +97,72 @@ async def get_datahub_collectors_health(
 
 @datahub_router.get("/indices", response_model=ApiResponse[list[dict[str, Any]]])
 async def get_panoramic_indices(
+    request: Request,
     limit: int = Query(default=24, ge=1, le=500),
     session: AsyncSession = Depends(get_public_db_session),  # noqa: B008
 ) -> ApiResponse[list[dict[str, Any]]]:
-    """查询内置合成全景指标（全市场等权/山寨季/资金费率热力/25D Skew/期限结构/VRP）。"""
+    """查询实时计算与历史合成全景指标（全市场等权/山寨季/资金费率热力/25D Skew/期限结构/VRP）。"""
+    import json
+    from decimal import Decimal
+    from alphalynx_engine.datahub.synthetic_indices import SyntheticIndexEngine
+
+    live_items: list[dict[str, Any]] = []
+    kv = getattr(request.app.state, "market_kv_store", None) or getattr(
+        request.app.state, "kv_store", None
+    )
+    if kv is not None and hasattr(kv, "get"):
+        try:
+            raw_q = await kv.get("market:latest:quotes_summary")
+            if raw_q:
+                q_doc = json.loads(raw_q.decode("utf-8") if isinstance(raw_q, bytes) else str(raw_q))
+                q_rows = q_doc.get("quotes") if isinstance(q_doc, dict) else None
+                if isinstance(q_rows, list) and q_rows:
+                    returns_by_sym: dict[str, Decimal] = {}
+                    alt_returns: dict[str, Decimal] = {}
+                    funding_oi: list[tuple[Decimal, Decimal]] = []
+                    btc_ret = Decimal("0")
+                    for qr in q_rows:
+                        if not isinstance(qr, dict) or not qr.get("base"):
+                            continue
+                        base = str(qr["base"]).upper()
+                        chg = Decimal(str(qr.get("change24h") or 0))
+                        returns_by_sym[base] = chg
+                        if base == "BTC":
+                            btc_ret = chg
+                        else:
+                            alt_returns[base] = chg
+                        fr_dec = Decimal(str(qr.get("fundingPct") or 0)) / Decimal("100")
+                        oi_val = Decimal(str(qr.get("openInterestUsdt") or qr.get("volumeUsdt") or 0))
+                        if oi_val > Decimal("0"):
+                            funding_oi.append((fr_dec, oi_val))
+                    if returns_by_sym:
+                        snap = SyntheticIndexEngine.build_snapshot(
+                            returns_pct_by_symbol=returns_by_sym,
+                            btc_90d_return_pct=btc_ret,
+                            alt_90d_returns_pct=alt_returns,
+                            funding_with_oi=funding_oi,
+                            put_25d_iv_pct=Decimal("0"),
+                            call_25d_iv_pct=Decimal("0"),
+                            near_atm_iv_pct=Decimal("0"),
+                            far_atm_iv_pct=Decimal("0"),
+                            realized_vol_30d_pct=Decimal("0"),
+                        )
+                        live_items.append(
+                            {
+                                "id": "live-computed",
+                                "equal_weight_index": format(snap.equal_weight_index, "f"),
+                                "altcoin_season_index": format(snap.altcoin_season_index, "f"),
+                                "global_weighted_funding_heat": format(snap.global_weighted_funding_heat, "f"),
+                                "opt_25d_skew": format(snap.opt_25d_skew, "f"),
+                                "opt_term_structure_iv_diff": format(snap.opt_term_structure_iv_diff, "f"),
+                                "opt_vrp": format(snap.opt_vrp, "f"),
+                                "components": dict(snap.components),
+                                "computed_at": snap.computed_at.isoformat(),
+                            }
+                        )
+        except Exception:
+            pass
+
     rows = (
         await session.scalars(
             select(SyntheticPanoramicIndex)
@@ -108,22 +170,21 @@ async def get_panoramic_indices(
             .limit(limit)
         )
     ).all()
-    return success_response(
-        [
-            {
-                "id": str(r.id),
-                "equal_weight_index": format(r.equal_weight_index, "f"),
-                "altcoin_season_index": format(r.altcoin_season_index, "f"),
-                "global_weighted_funding_heat": format(r.global_weighted_funding_heat, "f"),
-                "opt_25d_skew": format(r.opt_25d_skew, "f"),
-                "opt_term_structure_iv_diff": format(r.opt_term_structure_iv_diff, "f"),
-                "opt_vrp": format(r.opt_vrp, "f"),
-                "components": dict(r.components_json or {}),
-                "computed_at": r.computed_at.isoformat(),
-            }
-            for r in rows
-        ]
-    )
+    db_items = [
+        {
+            "id": str(r.id),
+            "equal_weight_index": format(r.equal_weight_index, "f"),
+            "altcoin_season_index": format(r.altcoin_season_index, "f"),
+            "global_weighted_funding_heat": format(r.global_weighted_funding_heat, "f"),
+            "opt_25d_skew": format(r.opt_25d_skew, "f"),
+            "opt_term_structure_iv_diff": format(r.opt_term_structure_iv_diff, "f"),
+            "opt_vrp": format(r.opt_vrp, "f"),
+            "components": dict(r.components_json or {}),
+            "computed_at": r.computed_at.isoformat(),
+        }
+        for r in rows
+    ]
+    return success_response((live_items + db_items)[:limit])
 
 
 @datahub_router.get("/macro-impacts", response_model=ApiResponse[list[dict[str, Any]]])
@@ -316,8 +377,12 @@ async def admin_seed_datahub(
     _2fa: TenantUserContext = Depends(require_admin_totp),  # noqa: B008
     session: AsyncSession = Depends(get_rls_session),  # noqa: B008
 ) -> ApiResponse[dict[str, Any]]:
-    """后台一键导入 DataHub 冷启动数据包（含已下架币与 5 大黑天鹅回放包）。"""
-    summary = await seed_datahub(session, settings=get_api_settings(request))
+    """后台安全导入 DataHub 元数据（谱系/黑天鹅回放，禁止注入合成模拟 K 线或静态全景指标）。"""
+    summary = await seed_datahub(
+        session,
+        settings=get_api_settings(request),
+        include_synthetic_samples=False,
+    )
     session.add(
         AuditLog(
             tenant_id=ctx.tenant_id,

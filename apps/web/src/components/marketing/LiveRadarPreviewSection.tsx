@@ -5,11 +5,7 @@ import { ArrowUpRight, Lock, Radar } from "lucide-react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useEffect, useState, type ReactElement } from "react";
-import {
-  DELAYED_RADAR_FALLBACK_OPPORTUNITIES,
-  DELAYED_TREEMAP_NODES,
-  MARKETING_COPY,
-} from "../../lib/marketing/content";
+import { MARKETING_COPY } from "../../lib/marketing/content";
 import { LynxRealtimeClient } from "../../lib/realtime/centrifugeClient";
 import { resolveRuntimeApiOrigin, resolveRuntimeWsUrl } from "@alphalynx/sdk";
 import { useAppStore } from "../../store/useAppStore";
@@ -45,9 +41,9 @@ export function LiveRadarPreviewSection(): ReactElement {
   const locale = useAppStore((s) => s.locale);
   const copy = MARKETING_COPY[locale];
 
-  const [rows, setRows] = useState<PublicOpportunityRow[]>([...DELAYED_RADAR_FALLBACK_OPPORTUNITIES]);
+  const [rows, setRows] = useState<PublicOpportunityRow[]>([]);
   const [treemapItems, setTreemapItems] = useState<Array<{ symbol: string; volumeUsdt: number; changePct: number }>>(
-    DELAYED_TREEMAP_NODES
+    []
   );
   const [wsState, setWsState] = useState<WsConnectionState>("disconnected");
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
@@ -212,38 +208,44 @@ const OPP_LABEL_MAP: Record<string, string> = {
           </div>
 
           <div className="space-y-2.5">
-            {rows.map((item) => (
-              <Link
-                key={item.id}
-                href="/register"
-                className="group flex flex-col justify-between gap-2 rounded-xl border border-[var(--lynx-glass-border)] bg-[var(--lynx-surface)]/50 p-3 transition-colors hover:border-[#00E5FF]/50 sm:flex-row sm:items-center"
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="lynx-mono-num text-sm font-bold text-[var(--lynx-text)]">
-                      {item.symbol}
-                    </span>
-                    <Badge variant="cyan">{item.exchange.toUpperCase()}</Badge>
-                    <Badge variant="purple">
-                      {OPP_LABEL_MAP[item.opportunity_type] ?? item.opportunity_type}
-                    </Badge>
-                  </div>
-                  <p className="mt-1 truncate text-xs text-[var(--lynx-text-muted)]">
-                    {item.ai_summary ?? "点击注册解锁完整 DeepSeek 策略解读与一键回测"}
-                  </p>
-                </div>
-
-                <div className="flex shrink-0 items-center gap-3">
-                  <div className="text-right">
-                    <div className="text-[10px] text-[var(--lynx-text-muted)]">雷达评分</div>
-                    <div className="lynx-mono-num text-base font-bold text-[#00E5FF]">
-                      {item.score.toFixed(1)}
+            {rows.length === 0 ? (
+              <div className="rounded-xl border border-[var(--lynx-glass-border)] bg-[var(--lynx-surface)]/40 p-6 text-center text-xs text-[var(--lynx-text-muted)]">
+                正在同步公开实时雷达机会流...
+              </div>
+            ) : (
+              rows.map((item) => (
+                <Link
+                  key={item.id}
+                  href="/register"
+                  className="group flex flex-col justify-between gap-2 rounded-xl border border-[var(--lynx-glass-border)] bg-[var(--lynx-surface)]/50 p-3 transition-colors hover:border-[#00E5FF]/50 sm:flex-row sm:items-center"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="lynx-mono-num text-sm font-bold text-[var(--lynx-text)]">
+                        {item.symbol}
+                      </span>
+                      <Badge variant="cyan">{item.exchange.toUpperCase()}</Badge>
+                      <Badge variant="purple">
+                        {OPP_LABEL_MAP[item.opportunity_type] ?? item.opportunity_type}
+                      </Badge>
                     </div>
+                    <p className="mt-1 truncate text-xs text-[var(--lynx-text-muted)]">
+                      {item.ai_summary ?? "点击注册解锁完整 DeepSeek 策略解读与一键回测"}
+                    </p>
                   </div>
-                  <ArrowUpRight className="h-4 w-4 text-[var(--lynx-text-muted)] transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-[#00E5FF]" />
-                </div>
-              </Link>
-            ))}
+
+                  <div className="flex shrink-0 items-center gap-3">
+                    <div className="text-right">
+                      <div className="text-[10px] text-[var(--lynx-text-muted)]">雷达评分</div>
+                      <div className="lynx-mono-num text-base font-bold text-[#00E5FF]">
+                        {item.score.toFixed(1)}
+                      </div>
+                    </div>
+                    <ArrowUpRight className="h-4 w-4 text-[var(--lynx-text-muted)] transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-[#00E5FF]" />
+                  </div>
+                </Link>
+              ))
+            )}
           </div>
         </div>
 
@@ -253,23 +255,16 @@ const OPP_LABEL_MAP: Record<string, string> = {
             <div className="mb-3 flex items-center justify-between">
               <h3 className="text-sm font-semibold">全市场成交与涨跌热力图</h3>
               <Badge variant="default">
-                {isLiveBacked ? "实时延迟流同步" : "8 大交易所聚合"}
+                {isLiveBacked ? "实时延迟流同步" : "多交易所聚合"}
               </Badge>
             </div>
-            <DynamicMarketTreemap
-              items={
-                treemapItems.length > 0
-                  ? treemapItems
-                  : isLiveBacked && rows.length > 0
-                    ? rows.map((r) => ({
-                        symbol: r.symbol,
-                        changePct: r.change24hPct ?? Number(((r.score - 70) / 3).toFixed(2)),
-                        volumeUsdt: Math.max(5_000_000, Math.round(r.score * 4_500_000)),
-                      }))
-                    : DELAYED_TREEMAP_NODES
-              }
-              height={280}
-            />
+            {treemapItems.length > 0 ? (
+              <DynamicMarketTreemap items={treemapItems} height={280} />
+            ) : (
+              <div className="flex h-[280px] items-center justify-center rounded-xl border border-[var(--lynx-glass-border)] text-xs text-[var(--lynx-text-muted)]">
+                正在加载多交易所实时行情热力图...
+              </div>
+            )}
           </div>
 
           <div className="mt-4 rounded-xl border border-[#00E5FF]/30 bg-[#00E5FF]/10 p-3.5">

@@ -1,9 +1,9 @@
 "use client";
 
-import { Badge, PnLText, asNum, asStr } from "@alphalynx/ui";
+import { Badge, EmptyState, PnLText, asNum, asStr } from "@alphalynx/ui";
 import { FileBarChart } from "lucide-react";
 import { useEffect, useState, type ReactElement } from "react";
-import { SAMPLE_REVIEWS } from "../../../lib/console/data";
+import type { SAMPLE_REVIEWS } from "../../../lib/console/data";
 import { useConsoleRealtime } from "../../../lib/realtime/consoleContext";
 import { useAppStore } from "../../../store/useAppStore";
 
@@ -13,8 +13,8 @@ import { useAppStore } from "../../../store/useAppStore";
 export default function AiReportsPage(): ReactElement {
   const { apiClient } = useConsoleRealtime();
   const accessToken = useAppStore((s) => s.accessToken);
-  const [reviews, setReviews] = useState(SAMPLE_REVIEWS);
-  const [selectedId, setSelectedId] = useState(SAMPLE_REVIEWS[0]?.id ?? "");
+  const [reviews, setReviews] = useState<typeof SAMPLE_REVIEWS>([]);
+  const [selectedId, setSelectedId] = useState("");
 
   useEffect(() => {
     if (!accessToken) {
@@ -57,7 +57,16 @@ export default function AiReportsPage(): ReactElement {
       </div>
 
       <div className="grid gap-5 lg:grid-cols-12">
-        <div className="space-y-3 lg:col-span-5">
+        {reviews.length === 0 ? (
+          <div className="lg:col-span-12">
+            <EmptyState
+              title="暂无 AI 复盘报告记录"
+              description="当账户或机器人产生真实成交并触发每日/每周复盘任务后，这里将展示完整 AI 盈亏归因与调参建议。"
+            />
+          </div>
+        ) : (
+          <>
+            <div className="space-y-3 lg:col-span-5">
           {reviews.map((rep) => (
             <button
               key={rep.id}
@@ -125,6 +134,8 @@ export default function AiReportsPage(): ReactElement {
             </div>
           ) : null}
         </div>
+          </>
+        )}
       </div>
     </div>
   );
