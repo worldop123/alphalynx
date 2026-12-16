@@ -375,8 +375,8 @@ export function AppShell({ children }: { children: ReactNode }): ReactElement {
       <div className="flex min-w-0 flex-1 flex-col">
         {/* 顶部栏：实时 LiveBadge + 全局模拟盘/实盘切换 + 涨跌色/主题/语言 + 通知 + 用户菜单 */}
         <header className="lynx-glass sticky top-0 z-30 border-b border-[var(--lynx-glass-border)] px-3 py-2 sm:px-6 sm:py-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden sm:gap-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-1.5 sm:gap-2.5">
               <button
                 type="button"
                 aria-label="Open menu"

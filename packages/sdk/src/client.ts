@@ -498,7 +498,7 @@ export class AlphaLynxApiClient {
     return this.request(`/api/v1/exchange-accounts/funding-diagnosis?${sp.toString()}`);
   }
 
-  public async getAccountEquityCurve(range = "7d"): Promise<
+  public async getAccountEquityCurve(range = "7d", environment?: string): Promise<
     ApiResponse<{
       range: string;
       points: Array<{
@@ -509,7 +509,8 @@ export class AlphaLynxApiClient {
       }>;
     }>
   > {
-    return this.request(`/api/v1/exchange-accounts/equity-curve?range=${encodeURIComponent(range)}`);
+    const envParam = environment ? `&environment=${encodeURIComponent(environment)}` : "";
+    return this.request(`/api/v1/exchange-accounts/equity-curve?range=${encodeURIComponent(range)}${envParam}`);
   }
 
   public async getPublicRadarPreview(): Promise<ApiResponse<Record<string, unknown>>> {

@@ -584,42 +584,88 @@ async def diagnose_cross_account_funding(
 @router.get("/equity-curve", response_model=ApiResponse[dict[str, Any]])
 async def get_user_equity_curve(
     range_key: str = Query(default="7d", alias="range"),
+    environment: str | None = Query(default=None),
     ctx: TenantUserContext = Depends(get_current_user),  # noqa: B008
     session: AsyncSession = Depends(get_rls_session),  # noqa: B008
 ) -> ApiResponse[dict[str, Any]]:
-    """获取当前用户的真实账户净值时间序列曲线（读取 EquitySnapshot 时序快照）。"""
+    """获取当前用户的真实账户净值时间序列曲线（按环境筛选最新 EquitySnapshot 时序快照）。"""
     from datetime import timedelta
     from alphalynx_shared.db.models import EquitySnapshot
 
     range_days = {"1d": 1, "7d": 7, "30d": 30, "90d": 90}.get(range_key, 7)
     cutoff = utc_now() - timedelta(days=range_days)
+    env_filter = environment.strip().lower() if environment else None
 
-    user_snaps = (
-        await session.scalars(
-            select(EquitySnapshot)
-            .where(
-                EquitySnapshot.user_id == ctx.user_id,
-                EquitySnapshot.scope == "user",
-                EquitySnapshot.snapshot_at >= cutoff,
-            )
-            .order_by(EquitySnapshot.snapshot_at.asc())
-            .limit(400)
-        )
-    ).all()
-
-    if not user_snaps:
-        user_snaps = (
-            await session.scalars(
-                select(EquitySnapshot)
-                .where(
-                    EquitySnapshot.user_id == ctx.user_id,
-                    EquitySnapshot.scope == "account",
-                    EquitySnapshot.snapshot_at >= cutoff,
+    scoped_accounts: list[ExchangeAccount] = []
+    if env_filter and env_filter != "shadow":
+        scoped_accounts = list(
+            (
+                await session.scalars(
+                    select(ExchangeAccount).where(
+                        ExchangeAccount.user_id == ctx.user_id,
+                        ExchangeAccount.env == env_filter,
+                        ExchangeAccount.status == "active",
+                    )
                 )
-                .order_by(EquitySnapshot.snapshot_at.asc())
-                .limit(400)
+            ).all()
+        )
+        scoped_ids = [a.id for a in scoped_accounts]
+        user_snaps = (
+            list(
+                reversed(
+                    (
+                        await session.scalars(
+                            select(EquitySnapshot)
+                            .where(
+                                EquitySnapshot.user_id == ctx.user_id,
+                                EquitySnapshot.scope == "account",
+                                EquitySnapshot.account_id.in_(scoped_ids),
+                                EquitySnapshot.snapshot_at >= cutoff,
+                            )
+                            .order_by(EquitySnapshot.snapshot_at.desc())
+                            .limit(800)
+                        )
+                    ).all()
+                )
             )
-        ).all()
+            if scoped_ids
+            else []
+        )
+    else:
+        user_snaps = list(
+            reversed(
+                (
+                    await session.scalars(
+                        select(EquitySnapshot)
+                        .where(
+                            EquitySnapshot.user_id == ctx.user_id,
+                            EquitySnapshot.scope == "user",
+                            EquitySnapshot.snapshot_at >= cutoff,
+                        )
+                        .order_by(EquitySnapshot.snapshot_at.desc())
+                        .limit(400)
+                    )
+                ).all()
+            )
+        )
+
+        if not user_snaps:
+            user_snaps = list(
+                reversed(
+                    (
+                        await session.scalars(
+                            select(EquitySnapshot)
+                            .where(
+                                EquitySnapshot.user_id == ctx.user_id,
+                                EquitySnapshot.scope == "account",
+                                EquitySnapshot.snapshot_at >= cutoff,
+                            )
+                            .order_by(EquitySnapshot.snapshot_at.desc())
+                            .limit(400)
+                        )
+                    ).all()
+                )
+            )
 
     points: list[dict[str, Any]] = []
     # 当同一分钟存在多个 account 快照时按分钟桶聚合净值
@@ -662,13 +708,17 @@ async def get_user_equity_curve(
     # 若库内快照不足 2 点，补充当前账户真实快照起点+最新点以呈现连续实时基线
     if len(points) < 2:
         accounts = (
-            await session.scalars(
-                select(ExchangeAccount).where(
-                    ExchangeAccount.user_id == ctx.user_id,
-                    ExchangeAccount.status == "active",
+            scoped_accounts
+            if env_filter and env_filter != "shadow"
+            else (
+                await session.scalars(
+                    select(ExchangeAccount).where(
+                        ExchangeAccount.user_id == ctx.user_id,
+                        ExchangeAccount.status == "active",
+                    )
                 )
-            )
-        ).all()
+            ).all()
+        )
         cur_eq = sum(
             float((acc.permissions or {}).get("cached_equity_usdt") or 0.0) for acc in accounts
         )

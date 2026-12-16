@@ -646,6 +646,28 @@ async def get_terminal_workspace(
         )
     ).all()
 
+    from alphalynx_shared.db.models import Bot, BotOrder
+
+    active_bots = (
+        await session.scalars(
+            select(Bot).where(
+                Bot.user_id == ctx.user_id,
+                Bot.status.in_(["running", "paper"]),
+            )
+        )
+    ).all()
+    bot_ids = [b.id for b in active_bots]
+    bot_order_pairs: set[tuple[str, str]] = set()
+    if bot_ids:
+        ord_rows = (
+            await session.execute(
+                select(BotOrder.bot_id, BotOrder.symbol).where(BotOrder.bot_id.in_(bot_ids))
+            )
+        ).all()
+        for b_id, sym in ord_rows:
+            norm_sym = str(sym or "").upper().replace("-", "/").split(":")[0]
+            bot_order_pairs.add((str(b_id), norm_sym))
+
     kv = getattr(request.app.state, "kv_store", None) or getattr(request.app.state, "redis", None)
     exchange_open_orders: list[dict[str, Any]] = []
     exchange_positions: list[dict[str, Any]] = []
@@ -715,7 +737,21 @@ async def get_terminal_workspace(
                         continue
                 except Exception:
                     continue
-                is_manual = bool(p.get("is_manual", not bool(p.get("bot_id"))))
+                matched_bot = None
+                if not p.get("bot_id"):
+                    pos_norm_sym = (
+                        str(p.get("symbol") or "").upper().replace("-", "/").split(":")[0]
+                    )
+                    for ab in active_bots:
+                        if ab.exchange == acc.exchange and ab.environment == acc.env:
+                            if (str(ab.id), pos_norm_sym) in bot_order_pairs:
+                                matched_bot = ab
+                                break
+                is_manual = (
+                    False
+                    if matched_bot is not None
+                    else bool(p.get("is_manual", not bool(p.get("bot_id"))))
+                )
                 exchange_positions.append(
                     {
                         "id": f"{acc.id}:{p.get('symbol')}:{p.get('side')}",
@@ -724,10 +760,14 @@ async def get_terminal_workspace(
                         "env": acc.env,
                         "label": acc.label,
                         **p,
+                        **({"bot_id": str(matched_bot.id)} if matched_bot is not None else {}),
                         "size": str(qty_val),
                         "is_manual": is_manual,
-                        "source": p.get("source")
-                        or ("👤 外部手动" if is_manual else "🤖 机器人执行"),
+                        "source": (
+                            f"🤖 机器人 · {matched_bot.name}"
+                            if matched_bot is not None
+                            else (p.get("source") or ("👤 外部手动" if is_manual else "🤖 机器人执行"))
+                        ),
                         "data_source": p.get("data_source") or f"{acc.exchange}_{acc.env}",
                         "synced_at_ms": p.get("synced_at_ms") or pos_doc.get("updated_at_ms"),
                     }

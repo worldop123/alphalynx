@@ -39,6 +39,7 @@ interface LivePositionRow {
   id: string;
   symbol: string;
   exchange: string;
+  env: string;
   side: "LONG" | "SHORT";
   leverage: number;
   isManualAppOrder: boolean;
@@ -49,9 +50,33 @@ interface LivePositionRow {
   trueBreakevenPrice: number;
   estExitFeeUsdt: number;
   size: number;
+  contractSize: number;
   entryPrice: number;
   markPrice: number;
   liqDistancePct: number;
+}
+
+interface DatahubNewsSummary {
+  updated_at?: string;
+  fear_greed_value?: number;
+  fear_greed_label?: string;
+  turbulence_regime?: string;
+  recommended_risk_multiplier?: number;
+  avg_sentiment_score?: number;
+  max_turbulence_score?: number;
+  ai_context_summary?: string;
+  items?: Array<{
+    title?: string;
+    category?: string;
+    source?: string;
+    published_at?: string;
+    turbulence_score?: number;
+  }>;
+}
+
+function nextFundingEpochMs(): number {
+  const step = 8 * 3600 * 1000;
+  return Math.ceil((Date.now() + 1000) / step) * step;
 }
 
 const RADAR_TYPE_MAP: Record<string, string> = {
@@ -98,12 +123,8 @@ export default function DashboardOverviewPage(): ReactElement {
   const [botsLoaded, setBotsLoaded] = useState(false);
   const [startingDemo, setStartingDemo] = useState(false);
   const [lastSyncMs, setLastSyncMs] = useState<number>(0);
-  const [apiBotsCount, setApiBotsCount] = useState<{ running: number; total: number; shadowEquity: number; shadowPnl: number }>({
-    running: 0,
-    total: 0,
-    shadowEquity: 0,
-    shadowPnl: 0,
-  });
+  const [apiBotsList, setApiBotsList] = useState<Array<Record<string, unknown>>>([]);
+  const [apiAccountsList, setApiAccountsList] = useState<Array<Record<string, unknown>>>([]);
   const [apiRadarOpps, setApiRadarOpps] = useState<
     Array<{
       id: string;
@@ -115,11 +136,11 @@ export default function DashboardOverviewPage(): ReactElement {
   >([]);
   const [apiPositions, setApiPositions] = useState<LivePositionRow[]>([]);
   const [apiBtcPrice, setApiBtcPrice] = useState<number>(0);
+  const [apiBtcFundingPct, setApiBtcFundingPct] = useState<number>(0);
+  const [datahubNews, setDatahubNews] = useState<DatahubNewsSummary | null>(null);
   const [apiRecentTrades, setApiRecentTrades] = useState<
     Array<{ id: string; price: number; size: number; side: "buy" | "sell"; timeLabel: string }>
   >([]);
-  const [exchangeCount, setExchangeCount] = useState<number>(0);
-  const [exchangeSlices, setExchangeSlices] = useState<Array<{ name: string; value: number }>>([]);
   const [apiEquityPoints, setApiEquityPoints] = useState<EquityCurvePoint[]>([]);
   const [liveEquitySeries, setLiveEquitySeries] = useState<EquityCurvePoint[]>([]);
   const mountSecRef = useRef<number>(Math.floor(Date.now() / 1000));
@@ -151,10 +172,11 @@ export default function DashboardOverviewPage(): ReactElement {
   useEffect(() => {
     let cancelled = false;
     const loadPublic = async (): Promise<void> => {
-      const [qRes, tRes, pRes] = await Promise.allSettled([
+      const [qRes, tRes, pRes, nRes] = await Promise.allSettled([
         apiClient.getMarketQuotes(),
         apiClient.getMarketTrades("okx", "BTC/USDT:USDT", 8),
         accessToken ? Promise.resolve(null) : apiClient.getPublicRadarPreview(),
+        apiClient.getDatahubNews(5),
       ]);
       if (cancelled) {
         return;
@@ -164,9 +186,15 @@ export default function DashboardOverviewPage(): ReactElement {
         if (btc?.price) {
           setApiBtcPrice(btc.price);
         }
+        if (typeof btc?.fundingPct === "number") {
+          setApiBtcFundingPct(btc.fundingPct);
+        }
       }
       if (tRes.status === "fulfilled" && Array.isArray(tRes.value.data)) {
         setApiRecentTrades(tRes.value.data);
+      }
+      if (nRes.status === "fulfilled" && nRes.value.data && typeof nRes.value.data === "object") {
+        setDatahubNews(nRes.value.data as unknown as DatahubNewsSummary);
       }
       if (pRes.status === "fulfilled" && pRes.value !== null) {
         const opps = (pRes.value.data as { opportunities?: Array<Record<string, unknown>> })
@@ -197,32 +225,19 @@ export default function DashboardOverviewPage(): ReactElement {
       return;
     }
     let cancelled = false;
+    setLiveEquitySeries([]);
     void Promise.allSettled([
       apiClient.listBots(),
       apiClient.listRadarOpportunities(),
       apiClient.getTerminalWorkspace(),
       apiClient.listExchangeAccounts(),
-      apiClient.getAccountEquityCurve(range === "all" ? "90d" : range),
+      apiClient.getAccountEquityCurve(range === "all" ? "90d" : range, environment),
     ]).then(([botsRes, radRes, wsRes, accRes, eqRes]) => {
       if (cancelled) {
         return;
       }
-      if (botsRes.status === "fulfilled") {
-        const list = botsRes.value.data;
-        const shadowEquity = list.reduce(
-          (acc, b) => acc + (Number(b.current_equity_usdt) || Number(b.allocated_equity_usdt) || 0),
-          0
-        );
-        const shadowPnl = list.reduce(
-          (acc, b) => acc + (Number(b.current_equity_usdt) - Number(b.allocated_equity_usdt)),
-          0
-        );
-        setApiBotsCount({
-          running: list.filter((b) => b.status === "running").length,
-          total: list.length,
-          shadowEquity,
-          shadowPnl,
-        });
+      if (botsRes.status === "fulfilled" && Array.isArray(botsRes.value.data)) {
+        setApiBotsList(botsRes.value.data as unknown as Array<Record<string, unknown>>);
       }
       setBotsLoaded(true);
       if (radRes.status === "fulfilled" && Array.isArray(radRes.value.data)) {
@@ -244,36 +259,45 @@ export default function DashboardOverviewPage(): ReactElement {
           .positions;
         if (Array.isArray(positions)) {
           setApiPositions(
-            positions.map((p, idx) => ({
-              id: asStr(p.id, `pos-${String(idx)}`),
-              symbol: asStr(p.symbol, "BTC/USDT:USDT"),
-              exchange: asStr(p.exchange, "okx"),
-              side: asStr(p.side, "long").toUpperCase() === "SHORT" ? "SHORT" : "LONG",
-              leverage: asNum(p.leverage, 3),
-              isManualAppOrder: Boolean(p.is_manual ?? false),
-              source: asStr(p.source, "AlphaLynx 自动执行"),
-              unrealizedPnl: asNum(p.gross_unrealized_pnl_usdt ?? p.unrealized_pnl_usdt, 0),
-              netPnlUsdt: asNum(p.net_pnl_usdt ?? p.unrealized_pnl_usdt, 0),
-              estCloseNetUsdt: asNum(p.est_close_net_usdt ?? p.net_pnl_usdt ?? p.unrealized_pnl_usdt, 0),
-              trueBreakevenPrice: asNum(p.true_breakeven_price ?? p.entry_price, 0),
-              estExitFeeUsdt: asNum(p.est_exit_fee_usdt, 0),
-              size: asNum(p.size, 0),
-              entryPrice: asNum(p.entry_price, 0),
-              markPrice: asNum(p.mark_price, 0),
-              liqDistancePct: asNum(p.liq_distance_pct, 50),
-            }))
+            positions.map((p, idx) => {
+              const contracts = asNum(p.contracts ?? p.size, 0);
+              const contractSize = Math.max(0.000001, asNum(p.contract_size, 1));
+              const entryPx = asNum(p.entry_price, 0);
+              const markPx = asNum(p.mark_price, 0);
+              const rawUpnl = asNum(p.gross_unrealized_pnl_usdt ?? p.unrealized_pnl, 0);
+              const liqPx = asNum(p.liquidation_price, 0);
+              const estLiqDist =
+                liqPx > 0 && markPx > 0
+                  ? Math.min(999, (Math.abs(markPx - liqPx) / markPx) * 100)
+                  : asNum(p.liq_distance_pct ?? p.liquidation_distance_pct, 0);
+              const notional = contracts * contractSize * (markPx > 0 ? markPx : entryPx);
+              const feeEst = asNum(p.est_exit_fee_usdt, notional * 0.0005);
+              return {
+                id: asStr(p.id, `pos-${String(idx)}`),
+                symbol: asStr(p.symbol, "BTC/USDT:USDT"),
+                exchange: asStr(p.exchange, "okx"),
+                env: asStr(p.env, "demo"),
+                side: asStr(p.side, "long").toUpperCase() === "SHORT" ? "SHORT" : "LONG",
+                leverage: asNum(p.leverage, 1),
+                isManualAppOrder: Boolean(p.is_manual ?? false),
+                source: asStr(p.source, Boolean(p.is_manual ?? false) ? "👤 外部手动" : "🤖 机器人执行"),
+                unrealizedPnl: rawUpnl,
+                netPnlUsdt: asNum(p.net_pnl_usdt ?? rawUpnl, rawUpnl),
+                estCloseNetUsdt: asNum(p.est_close_net_usdt ?? (rawUpnl - feeEst), rawUpnl - feeEst),
+                trueBreakevenPrice: asNum(p.true_breakeven_price ?? entryPx, entryPx),
+                estExitFeeUsdt: Number(feeEst.toFixed(4)),
+                size: contracts,
+                contractSize,
+                entryPrice: entryPx,
+                markPrice: markPx,
+                liqDistancePct: Number(estLiqDist.toFixed(1)),
+              };
+            })
           );
         }
       }
       if (accRes.status === "fulfilled" && Array.isArray(accRes.value.data)) {
-        const accs = accRes.value.data;
-        setExchangeCount(accs.length);
-        setExchangeSlices(
-          accs.map((a) => ({
-            name: asStr(a.label ?? a.exchange, "交易所账户"),
-            value: 100 / Math.max(1, accs.length),
-          }))
-        );
+        setApiAccountsList(accRes.value.data as unknown as Array<Record<string, unknown>>);
       }
       if (eqRes.status === "fulfilled" && Array.isArray(eqRes.value.data.points)) {
         setApiEquityPoints(
@@ -287,7 +311,7 @@ export default function DashboardOverviewPage(): ReactElement {
     return () => {
       cancelled = true;
     };
-  }, [accessToken, apiClient, range]);
+  }, [accessToken, apiClient, environment, range]);
 
   const handleQuickShadowDemo = async (): Promise<void> => {
     setStartingDemo(true);
@@ -301,12 +325,16 @@ export default function DashboardOverviewPage(): ReactElement {
         description: res.message || "10 秒内可在详情页看到实时模拟挂单与状态诊断",
         variant: "success",
       });
-      setApiBotsCount((prev) => ({
-        running: prev.running + 1,
-        total: prev.total + 1,
-        shadowEquity: prev.shadowEquity + 500,
-        shadowPnl: prev.shadowPnl,
-      }));
+      setApiBotsList((prev) => [
+        ...prev,
+        {
+          id: res.data.id,
+          environment: "shadow",
+          status: "running",
+          allocated_equity_usdt: "500",
+          current_equity_usdt: "500",
+        },
+      ]);
       router.push(`/bots/${res.data.id}`);
     } catch (err) {
       toast({
@@ -332,79 +360,220 @@ export default function DashboardOverviewPage(): ReactElement {
     return map;
   }, [apiBtcPrice, quotesStream.data?.quotes, tickerStream.data?.last]);
 
-  const displayedPositions = useMemo(() => {
-    const streamPositionsRaw = (userStream.data?.accounts ?? []).flatMap((acc) =>
-      (acc.positions ?? []).map((p, idx) => ({ p, acc, idx }))
-    );
-    const baseList: LivePositionRow[] =
-      streamPositionsRaw.length > 0
-        ? streamPositionsRaw.map(({ p, acc, idx }) => {
-            const sym = asStr(p.symbol, "BTC/USDT:USDT");
-            const sideStr = asStr(p.side, "LONG").toUpperCase();
-            return {
-              id: asStr(p.id, `${acc.account_id}-${sym}-${String(idx)}`),
-              symbol: sym,
-              exchange: asStr(p.exchange ?? acc.exchange, "okx"),
-              side: sideStr === "SHORT" || sideStr === "SELL" ? "SHORT" : "LONG",
-              leverage: asNum(p.leverage, 1),
-              isManualAppOrder: Boolean(p.is_manual ?? false),
-              source: asStr(p.source, p.is_manual ? "交易所 App 手动仓" : "AlphaLynx 自动执行"),
-              unrealizedPnl: asNum(p.gross_unrealized_pnl_usdt ?? p.unrealized_pnl_usdt, 0),
-              netPnlUsdt: asNum(p.net_pnl_usdt ?? p.unrealized_pnl_usdt, 0),
-              estCloseNetUsdt: asNum(p.est_close_net_usdt ?? p.net_pnl_usdt ?? p.unrealized_pnl_usdt, 0),
-              trueBreakevenPrice: asNum(p.true_breakeven_price ?? p.entry_price, 0),
-              estExitFeeUsdt: asNum(p.est_exit_fee_usdt, 0),
-              size: asNum(p.size ?? p.contracts, 0),
-              entryPrice: asNum(p.entry_price, 0),
-              markPrice: asNum(p.mark_price, 0),
-              liqDistancePct: asNum(p.liq_distance_pct ?? p.liquidation_distance_pct, 50),
-            };
-          })
-        : apiPositions;
+  const scopedBots = useMemo(() => {
+    if (environment === "live") return apiBotsList.filter((b) => asStr(b.environment) === "live");
+    if (environment === "demo") return apiBotsList.filter((b) => asStr(b.environment) === "demo");
+    if (environment === "testnet") return apiBotsList.filter((b) => asStr(b.environment) === "testnet");
+    return apiBotsList.filter((b) => asStr(b.environment) === "shadow");
+  }, [apiBotsList, environment]);
 
-    return baseList.map((pos) => {
+  const scopedAccounts = useMemo(() => {
+    if (environment === "shadow") return [];
+    const matched = apiAccountsList.filter((a) => asStr(a.env) === environment);
+    return matched.length > 0 ? matched : apiAccountsList.filter((a) => asStr(a.env) === "demo");
+  }, [apiAccountsList, environment]);
+
+  const exchangeCount = scopedAccounts.length;
+
+  const displayedPositions = useMemo(() => {
+    const scopedApi = apiPositions.filter((p) =>
+      environment === "shadow" ? p.exchange === "shadow" : p.env === environment
+    );
+    const streamScoped = (userStream.data?.accounts ?? []).filter((acc) => acc.env === environment);
+    const posMap = new Map<string, LivePositionRow>();
+    for (const rp of scopedApi) {
+      posMap.set(`${rp.symbol.toUpperCase()}:${rp.side}`, rp);
+    }
+    for (const acc of streamScoped) {
+      for (const p of acc.positions ?? []) {
+        const sym = asStr(p.symbol, "");
+        if (!sym) continue;
+        const sideStr = asStr(p.side, "LONG").toUpperCase();
+        const sideNorm: "LONG" | "SHORT" = sideStr === "SHORT" || sideStr === "SELL" ? "SHORT" : "LONG";
+        const key = `${sym.toUpperCase()}:${sideNorm}`;
+        const prev = posMap.get(key);
+        const contracts = asNum(p.contracts ?? p.size, prev?.size ?? 0);
+        const contractSize = Math.max(
+          0.000001,
+          asNum(p.contract_size, prev?.contractSize ?? 1)
+        );
+        const rawLiq = p.liquidation_distance_pct ?? p.liq_distance_pct;
+        const liqNum =
+          rawLiq !== undefined && rawLiq !== null
+            ? Math.min(999, Number(asNum(rawLiq, prev?.liqDistancePct ?? 0).toFixed(1)))
+            : (prev?.liqDistancePct ?? 0);
+        if (prev) {
+          posMap.set(key, {
+            ...prev,
+            size: contracts > 0 ? contracts : prev.size,
+            contractSize,
+            markPrice: asNum(p.mark_price, prev.markPrice) || prev.markPrice,
+            unrealizedPnl: asNum(p.unrealized_pnl_usdt ?? p.gross_unrealized_pnl_usdt, prev.unrealizedPnl),
+            liqDistancePct: liqNum,
+          });
+        } else if (contracts > 0) {
+          const entryPx = asNum(p.entry_price, 0);
+          const markPx = asNum(p.mark_price, entryPx);
+          const notional = contracts * contractSize * (markPx > 0 ? markPx : entryPx);
+          const feeEst = asNum(p.est_exit_fee_usdt, notional * 0.0005);
+          const rawUpnl = asNum(p.unrealized_pnl_usdt ?? p.gross_unrealized_pnl_usdt, 0);
+          posMap.set(key, {
+            id: asStr(p.id, `${acc.account_id}-${sym}-${sideNorm}`),
+            symbol: sym,
+            exchange: asStr(p.exchange ?? acc.exchange, "okx"),
+            env: acc.env,
+            side: sideNorm,
+            leverage: asNum(p.leverage, 1),
+            isManualAppOrder: Boolean(p.is_manual ?? false),
+            source: asStr(p.source, Boolean(p.is_manual) ? "👤 外部手动" : "🤖 机器人执行"),
+            unrealizedPnl: rawUpnl,
+            netPnlUsdt: asNum(p.net_pnl_usdt ?? rawUpnl, rawUpnl),
+            estCloseNetUsdt: asNum(p.est_close_net_usdt ?? (rawUpnl - feeEst), rawUpnl - feeEst),
+            trueBreakevenPrice: asNum(p.true_breakeven_price ?? entryPx, entryPx),
+            estExitFeeUsdt: Number(feeEst.toFixed(4)),
+            size: contracts,
+            contractSize,
+            entryPrice: entryPx,
+            markPrice: markPx,
+            liqDistancePct: liqNum,
+          });
+        }
+      }
+    }
+
+    return Array.from(posMap.values()).map((pos) => {
       const baseCoin = (pos.symbol.split("/")[0]?.split("-")[0] ?? "").toUpperCase();
       const liveMark = livePriceByBase.get(baseCoin);
       if (!liveMark || liveMark <= 0 || pos.entryPrice <= 0 || pos.size <= 0) {
         return pos;
       }
       const signedDiff = pos.side === "LONG" ? liveMark - pos.entryPrice : pos.entryPrice - liveMark;
-      const newUpnl = signedDiff * pos.size;
+      const newUpnl = signedDiff * pos.size * pos.contractSize;
+      const feeEst = pos.estExitFeeUsdt > 0 ? pos.estExitFeeUsdt : pos.size * pos.contractSize * liveMark * 0.0005;
       const pnlDelta = newUpnl - pos.unrealizedPnl;
       return {
         ...pos,
         markPrice: liveMark,
+        estExitFeeUsdt: Number(feeEst.toFixed(4)),
         unrealizedPnl: Number(newUpnl.toFixed(4)),
         netPnlUsdt: Number((pos.netPnlUsdt + pnlDelta).toFixed(4)),
         estCloseNetUsdt: Number((pos.estCloseNetUsdt + pnlDelta).toFixed(4)),
       };
     });
-  }, [apiPositions, livePriceByBase, userStream.data?.accounts]);
+  }, [apiPositions, environment, livePriceByBase, userStream.data?.accounts]);
 
-  const userSummary = userStream.data?.user_summary;
-  const firstPnl = userStream.data?.accounts?.[0]?.pnl;
-  const accountsSumEquity = (userStream.data?.accounts ?? []).reduce((sum, acc) => {
-    const eq = Number(acc.pnl?.equity_usdt ?? 0);
-    return sum + (Number.isFinite(eq) ? eq : 0);
-  }, 0);
-  const accountsSumDaily = (userStream.data?.accounts ?? []).reduce((sum, acc) => {
-    const dp = Number(acc.pnl?.daily_pnl_usdt ?? acc.pnl?.today_pnl_usdt ?? 0);
-    return sum + (Number.isFinite(dp) ? dp : 0);
-  }, 0);
-  const streamEquity = Number(userSummary?.equity_usdt ?? firstPnl?.equity_usdt ?? accountsSumEquity);
-  const liveEquity = streamEquity > 0 ? streamEquity : apiBotsCount.shadowEquity;
-  const todayPnl = Number(
-    userSummary?.daily_pnl_usdt ??
-      firstPnl?.daily_pnl_usdt ??
-      firstPnl?.today_pnl_usdt ??
-      (accountsSumDaily || apiBotsCount.shadowPnl)
+  const restScopedEquity = useMemo(
+    () =>
+      scopedAccounts.reduce((sum, acc) => {
+        const eq = Number(acc.cached_equity_usdt ?? 0);
+        return sum + (Number.isFinite(eq) && eq > 0 ? eq : 0);
+      }, 0),
+    [scopedAccounts]
   );
-  const cumulativePnl = Number(
-    firstPnl?.cumulative_pnl_usdt ?? userSummary?.daily_pnl_usdt ?? todayPnl
+  const streamScopedAccounts = useMemo(
+    () => (userStream.data?.accounts ?? []).filter((acc) => acc.env === environment),
+    [environment, userStream.data?.accounts]
   );
-  const runningBotsCount = apiBotsCount.running;
-  const totalBotsCount = apiBotsCount.total;
+  const streamScopedEquity = useMemo(
+    () =>
+      streamScopedAccounts.reduce((sum, acc) => {
+        const eq = Number(acc.pnl?.equity_usdt ?? 0);
+        return sum + (Number.isFinite(eq) && eq > 0 ? eq : 0);
+      }, 0),
+    [streamScopedAccounts]
+  );
+  const scopedBotsAllocated = useMemo(
+    () =>
+      scopedBots.reduce((sum, b) => sum + (Number(b.allocated_equity_usdt) || 0), 0),
+    [scopedBots]
+  );
+  const scopedBotsEquity = useMemo(
+    () =>
+      scopedBots.reduce(
+        (sum, b) => sum + (Number(b.current_equity_usdt) || Number(b.allocated_equity_usdt) || 0),
+        0
+      ),
+    [scopedBots]
+  );
+  const liveEquity =
+    streamScopedEquity > 0
+      ? streamScopedEquity
+      : restScopedEquity > 0
+        ? restScopedEquity
+        : scopedBotsEquity;
+
+  const streamScopedDaily = useMemo(
+    () =>
+      streamScopedAccounts.reduce((sum, acc) => {
+        const dp = Number(acc.pnl?.daily_pnl_usdt ?? acc.pnl?.today_pnl_usdt ?? 0);
+        return sum + (Number.isFinite(dp) ? dp : 0);
+      }, 0),
+    [streamScopedAccounts]
+  );
+  const scopedBotsDailyPnl = useMemo(
+    () => scopedBots.reduce((sum, b) => sum + (Number(b.daily_pnl_usdt) || 0), 0),
+    [scopedBots]
+  );
+  const todayPnl = streamScopedAccounts.some((acc) => acc.pnl?.daily_pnl_usdt !== undefined)
+    ? streamScopedDaily
+    : scopedBotsDailyPnl;
+
+  const cumulativePnl = useMemo(
+    () =>
+      scopedBots.reduce((sum, b) => {
+        const realized = Number(b.realized_pnl_usdt ?? 0);
+        const unrealized = Number(b.unrealized_pnl_usdt ?? 0);
+        const fees = Math.abs(Number(b.total_fees_usdt ?? 0));
+        const funding = Number(b.total_funding_usdt ?? 0);
+        return sum + (realized + unrealized - fees + funding);
+      }, 0),
+    [scopedBots]
+  );
+  const maxBotDrawdownPct = useMemo(
+    () =>
+      scopedBots.reduce((mx, b) => Math.max(mx, Number(b.max_drawdown_pct ?? 0)), 0),
+    [scopedBots]
+  );
+  const todayReturnPct = liveEquity > 0 ? (todayPnl / liveEquity) * 100 : 0;
+  const runningBotsCount = scopedBots.filter((b) => asStr(b.status) === "running").length;
+  const totalBotsCount = scopedBots.length;
   const btcPrice = livePriceByBase.get("BTC") ?? apiBtcPrice;
+  const btcFundingPct = useMemo(() => {
+    const qBtc = (quotesStream.data?.quotes ?? []).find(
+      (q) => (q.base ?? q.symbol?.split("/")[0] ?? "").toUpperCase() === "BTC"
+    );
+    return typeof qBtc?.fundingPct === "number" ? qBtc.fundingPct : apiBtcFundingPct;
+  }, [apiBtcFundingPct, quotesStream.data?.quotes]);
+  const [fundingAnchorMs] = useState<number>(() => nextFundingEpochMs());
+
+  const exchangeSlices = useMemo(() => {
+    const nonZeroAccs = scopedAccounts
+      .map((a) => ({
+        name: asStr(a.label ?? a.exchange, "交易所账户"),
+        value: Number(a.cached_equity_usdt ?? 0),
+      }))
+      .filter((a) => a.value > 0);
+    if (nonZeroAccs.length >= 2) {
+      return nonZeroAccs;
+    }
+    if (scopedBots.length > 0) {
+      const byCoin = new Map<string, number>();
+      for (const b of scopedBots) {
+        const coin = asStr(b.symbol, "USDT").split("/")[0]?.split("-")[0] ?? "OTHER";
+        const alloc = Number(b.allocated_equity_usdt ?? 0);
+        if (alloc > 0) byCoin.set(coin, (byCoin.get(coin) ?? 0) + alloc);
+      }
+      const coinSlices = Array.from(byCoin.entries())
+        .map(([coin, val]) => ({ name: `${coin} 策略配置 (${val.toFixed(0)}U)`, value: val }))
+        .sort((a, b) => b.value - a.value);
+      if (liveEquity > scopedBotsAllocated + 10) {
+        const freeU = Number((liveEquity - scopedBotsAllocated).toFixed(2));
+        coinSlices.push({ name: `未占用余额 (${freeU.toFixed(0)}U)`, value: freeU });
+      }
+      if (coinSlices.length > 0) return coinSlices;
+    }
+    return nonZeroAccs;
+  }, [liveEquity, scopedAccounts, scopedBots, scopedBotsAllocated]);
 
   // 随着实时行情 / 账户推送动态追加权益走势最新点，确保无需刷新即可看到曲线波动与延续
   useEffect(() => {
@@ -523,7 +692,21 @@ export default function DashboardOverviewPage(): ReactElement {
             <TermTooltip term="最大回撤">
               <span>资金安全盾：</span>
             </TermTooltip>
-            <Badge variant="profit">健康 · 今日亏损 0.4%（上限 3%）</Badge>
+            <Badge
+              variant={
+                todayReturnPct <= -3
+                  ? "loss"
+                  : todayReturnPct <= -1.5
+                    ? "warning"
+                    : "profit"
+              }
+            >
+              {todayReturnPct <= -3
+                ? `已触发日熔断 · 今日 ${todayReturnPct.toFixed(2)}%（上限 -3%）`
+                : todayReturnPct < 0
+                  ? `健康 · 今日回撤 ${Math.abs(todayReturnPct).toFixed(2)}%（上限 3%）`
+                  : `健康 · 今日盈亏 +${todayReturnPct.toFixed(2)}%（日熔断 3%）`}
+            </Badge>
           </div>
           <Link
             href="/bots/create"
@@ -583,8 +766,8 @@ export default function DashboardOverviewPage(): ReactElement {
           valuePrefix="$"
           subtitle={
             exchangeCount > 0
-              ? `当前模式: ${environment === "live" ? "实盘" : "模拟"} · 已连 ${String(exchangeCount)} 个交易所`
-              : "暂未绑定交易所，可使用 10,000 模拟 U 体验"
+              ? `当前环境: ${environment === "live" ? "实盘" : environment === "demo" ? "官方模拟盘" : "测试网"} · 已连 ${String(exchangeCount)} 个对应账户`
+              : "暂未绑定对应环境账户，可使用 10,000 模拟 U 体验"
           }
           tone="profit"
           simulatedEnv={simEnv}
@@ -612,7 +795,9 @@ export default function DashboardOverviewPage(): ReactElement {
               <PnLText value={cumulativePnl} suffix="USDT" />
             </FlashCell>
           </div>
-          <div className="mt-2 text-[11px] text-[#16C784]">高水位回撤保护 1.2% · 熔断 12%</div>
+          <div className="mt-2 text-[11px] text-[#16C784]">
+            机器人实测最高回撤 {maxBotDrawdownPct.toFixed(2)}% · 熔断上限 12%
+          </div>
         </div>
         <div className="lynx-glass rounded-2xl p-4">
           <div className="text-xs text-[var(--lynx-text-muted)]">运行中机器人</div>
@@ -755,8 +940,12 @@ export default function DashboardOverviewPage(): ReactElement {
 
                   <div className="mt-3 grid gap-3 sm:grid-cols-3">
                     <div className="text-[11px] text-[var(--lynx-text-muted)]">
-                      持仓量：<span className="lynx-mono-num text-[var(--lynx-text)]">{pos.size}</span> · 开仓价{" "}
-                      <PriceText value={pos.entryPrice} />
+                      持仓量：
+                      <span className="lynx-mono-num text-[var(--lynx-text)]">
+                        {Number((pos.size * pos.contractSize).toFixed(6))}
+                        {pos.contractSize !== 1 ? ` (${pos.size}张)` : ""}
+                      </span>{" "}
+                      · 开仓价 <PriceText value={pos.entryPrice} />
                       {pos.trueBreakevenPrice > 0 ? (
                         <span className="ml-1.5 text-amber-400">
                           · 真保本 <PriceText value={pos.trueBreakevenPrice} />
@@ -852,21 +1041,29 @@ export default function DashboardOverviewPage(): ReactElement {
                 <Compass className="h-4 w-4" />
                 <span>AI 今日市场白话简报</span>
               </span>
-              <Badge variant="purple">多专家会诊</Badge>
+              <Badge variant={datahubNews?.turbulence_regime === "elevated" || (datahubNews?.fear_greed_value ?? 50) <= 25 ? "warning" : "purple"}>
+                {datahubNews?.fear_greed_value !== undefined
+                  ? `FNG ${String(datahubNews.fear_greed_value)} (${datahubNews.fear_greed_label ?? ""})`
+                  : "实时新闻聚合"}
+              </Badge>
             </div>
             <p className="text-xs leading-relaxed text-[var(--lynx-text)]">
-              当前大盘情绪偏温和乐观，主流币资金费率处于正常区间。对于新手更适合用低倍（1–3 倍）或网格/定投慢慢跑，不建议在大事件公布前后重仓追涨杀跌；所有策略均建议带上 3% 止损。
+              {datahubNews?.ai_context_summary
+                ? datahubNews.ai_context_summary
+                : "正在从 CoinDesk / Cointelegraph / MarketWatch / Finnhub 拉取最新加密与宏观市场情绪，计算机器人仓位风控系数..."}
             </p>
             <p className="mt-2 text-[11px] text-[var(--lynx-text-muted)]">
-              提示：AI 分析仅作参考辅助，任何交易均存在市场波动风险。
+              {datahubNews?.recommended_risk_multiplier !== undefined
+                ? `当前仓位风控系数：${String(datahubNews.recommended_risk_multiplier)}x · 更新于 ${datahubNews.updated_at ? formatFriendlyTime(new Date(datahubNews.updated_at).getTime()).relative : "刚刚"}`
+                : "提示：AI 分析仅作参考辅助，任何交易均存在市场波动风险。"}
             </p>
           </div>
           <div className="mt-4 flex items-center justify-between border-t border-[var(--lynx-glass-border)] pt-3 text-xs">
             <Link href="/council" className="text-[#00E5FF] hover:underline">
               查看专家详细讨论 →
             </Link>
-            <Link href="/reports" className="text-[var(--lynx-text-muted)] hover:text-[var(--lynx-text)]">
-              每日复盘报告
+            <Link href="/datahub" className="text-[var(--lynx-text-muted)] hover:text-[var(--lynx-text)]">
+              完整舆情数据源
             </Link>
           </div>
         </div>
@@ -875,28 +1072,36 @@ export default function DashboardOverviewPage(): ReactElement {
           <div className="lynx-glass rounded-xl p-3.5">
             <div className="mb-1.5 flex items-center justify-between text-xs text-[var(--lynx-text-muted)]">
               <TermTooltip term="资金费率">
-                <span>合约资金费率结算倒计时</span>
+                <span>BTC 永续资金费率结算倒计时</span>
               </TermTooltip>
             </div>
-            <FundingCountdown fundingRatePct={0.0112} nextFundingAtMs={Date.now() + 5_400_000} />
+            <FundingCountdown fundingRatePct={btcFundingPct} nextFundingAtMs={fundingAnchorMs} />
           </div>
           <div className="lynx-glass rounded-xl p-4 text-xs">
             <div className="flex items-center justify-between">
               <span className="inline-flex items-center gap-1.5 font-semibold text-amber-500">
                 <AlertTriangle className="h-3.5 w-3.5" />
-                <span>大事件波动提醒</span>
+                <span>实时动荡要闻提醒</span>
               </span>
-              <Badge variant="warning">注意控仓</Badge>
+              <Badge variant={datahubNews?.turbulence_regime === "elevated" ? "warning" : "cyan"}>
+                {datahubNews?.turbulence_regime ? `动荡度: ${datahubNews.turbulence_regime}` : "实时采集"}
+              </Badge>
             </div>
             <ul className="mt-2.5 space-y-1.5 text-[11px] text-[var(--lynx-text-muted)]">
-              <li className="flex justify-between">
-                <span>Deribit 期权周五交割</span>
-                <span className="lynx-mono-num text-[var(--lynx-text)]">13 小时 42 分后</span>
-              </li>
-              <li className="flex justify-between">
-                <span>美联储利率决议窗口</span>
-                <span className="lynx-mono-num text-[var(--lynx-text)]">3 天 6 小时后</span>
-              </li>
+              {(datahubNews?.items ?? []).slice(0, 2).length > 0 ? (
+                (datahubNews?.items ?? []).slice(0, 2).map((item, idx) => (
+                  <li key={`${item.title ?? "news"}-${String(idx)}`} className="flex items-start justify-between gap-2">
+                    <span className="line-clamp-1 text-[var(--lynx-text)]" title={item.title ?? ""}>
+                      {item.title ?? "实时快讯"}
+                    </span>
+                    <span className="lynx-mono-num shrink-0 text-[10px] text-[var(--lynx-text-muted)]">
+                      {item.source ?? item.category ?? "快讯"}
+                    </span>
+                  </li>
+                ))
+              ) : (
+                <li className="text-[var(--lynx-text-muted)]">正在同步全球加密与宏观日历事件...</li>
+              )}
             </ul>
           </div>
         </div>
