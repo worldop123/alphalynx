@@ -29,6 +29,7 @@ from alphalynx_shared.enums import (
     MarketType,
     OrderSide,
     RiskDecision,
+    RiskEventSeverity,
 )
 from alphalynx_shared.logging import bind_log_context, get_logger
 from alphalynx_shared.types import HUNDRED, ONE, ZERO, to_decimal, to_utc_ms, utc_now
@@ -69,7 +70,12 @@ from alphalynx_engine.exchanges.credentials import EngineAccountDecryptor
 from alphalynx_engine.exchanges.factory import ExchangeAdapterFactory
 from alphalynx_engine.realtime.events import channel_for_bot, channel_for_user
 from alphalynx_engine.realtime.normalizer import EventNormalizer
-from alphalynx_engine.risk.models import AccountRiskSnapshot, OrderIntent, RiskPolicy
+from alphalynx_engine.risk.models import (
+    AccountRiskSnapshot,
+    OrderIntent,
+    RiskEvaluationResult,
+    RiskPolicy,
+)
 from alphalynx_engine.risk.shield import LynxShield
 from alphalynx_engine.streams.pool_manager import ConsistentHashRing, RedisDistributedLock
 
@@ -167,6 +173,50 @@ class BotInstanceRuntime:
 
     async def handle_submitted_intent(self, intent: OrderIntent) -> GatewayDispatchOutcome:
         """策略提交下单意图的唯一回调：强制过 Lynx Shield、执行并持久化订单/成交。"""
+        # 预算硬上限保护：禁止单个机器人（尤其现货定投/网格或小资金实盘）超配占用共享钱包资金
+        if not intent.reduce_only and intent.reference_price > ZERO and intent.quantity > ZERO:
+            is_spot_mkt = str(self.bot.market_type or "").strip().lower() == "spot"
+            max_cap = max(self.pnl_tracker.allocated_capital, self.pnl_tracker.equity_usdt)
+            cur_sym_qty = self.ctx.get_position(intent.symbol)
+            is_increasing_pos = (
+                cur_sym_qty == ZERO
+                or (cur_sym_qty > ZERO and intent.side == OrderSide.BUY)
+                or (cur_sym_qty < ZERO and intent.side == OrderSide.SELL)
+            )
+            if is_increasing_pos and max_cap > ZERO:
+                open_notional = ZERO
+                for sym_k, bk in self.pnl_tracker.positions.items():
+                    if bk.signed_qty == ZERO:
+                        continue
+                    px_ref = bk.mark_price if bk.mark_price > ZERO else bk.avg_entry_price
+                    if px_ref > ZERO:
+                        open_notional += abs(bk.signed_qty) * px_ref
+                if is_spot_mkt and intent.side == OrderSide.BUY:
+                    budget_limit = max_cap
+                else:
+                    eff_lev = max(ONE, self.ctx.leverage)
+                    budget_limit = max_cap * eff_lev
+                new_notional = intent.quantity * intent.reference_price
+                if open_notional + new_notional > budget_limit * Decimal("1.02"):
+                    reason = (
+                        f"超出机器人预算敞口上限（已占用 ${open_notional:.2f} + 本单 ${new_notional:.2f} > "
+                        f"上限 ${budget_limit:.2f}），已拦截加仓"
+                    )
+                    await self._write_log("WARNING", f"{intent.symbol} {reason}")
+                    out = GatewayDispatchOutcome(
+                        approved=False,
+                        risk_result=RiskEvaluationResult(
+                            decision=RiskDecision.REJECTED,
+                            rule_code="BOT_BUDGET_CAP_EXCEEDED",
+                            severity=RiskEventSeverity.WARNING,
+                            reason=reason,
+                            adjusted_intent=intent,
+                        ),
+                        order_event=None,
+                        fill_event=None,
+                    )
+                    self._pending_outcomes.append(out)
+                    return out
         # 若策略未显式给出止损价，但策略参数已配置 stop_loss_pct，则自动补全止损价以精确核算单笔风险
         if (
             not intent.reduce_only

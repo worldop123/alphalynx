@@ -92,6 +92,7 @@ export default function BotDetailPage(): ReactElement {
     trading_mode?: string;
     allocated_equity_usdt?: string;
     current_equity_usdt?: string;
+    realized_pnl_usdt?: string;
     unrealized_pnl_usdt?: string;
     total_return_pct?: string;
     total_funding_usdt?: string;
@@ -340,16 +341,19 @@ export default function BotDetailPage(): ReactElement {
   const liveEquity = botStreamPayload?.equity_usdt
     ? Number(botStreamPayload.equity_usdt)
     : Number(liveBot?.current_equity_usdt ?? allocatedUsdt);
-  const pnlUsdt = botStreamPayload?.unrealized_pnl_usdt
+  const realizedUsdt = Number(liveBot?.realized_pnl_usdt ?? 0);
+  const unrealizedUsdt = botStreamPayload?.unrealized_pnl_usdt
     ? Number(botStreamPayload.unrealized_pnl_usdt)
-    : Number(liveBot?.unrealized_pnl_usdt ?? liveEquity - allocatedUsdt);
+    : Number(liveBot?.unrealized_pnl_usdt ?? 0);
+  const totalNetPnlUsdt = liveEquity - allocatedUsdt;
+  const pnlUsdt = unrealizedUsdt;
   const netPnlSummary = liveBot?.net_pnl_summary;
   const estCloseNetUsdt = netPnlSummary
     ? Number(netPnlSummary.est_close_net_usdt)
-    : pnlUsdt - Number(liveBot?.total_fees_usdt ?? 0) + Number(liveBot?.total_funding_usdt ?? 0);
+    : totalNetPnlUsdt;
   const breakevenPctHint = netPnlSummary?.breakeven_threshold_pct ?? "0.18";
   const roiPct =
-    botStreamPayload?.equity_usdt && allocatedUsdt > 0
+    allocatedUsdt > 0
       ? ((liveEquity - allocatedUsdt) / allocatedUsdt) * 100
       : Number(liveBot?.total_return_pct ?? 0);
   const lastPrice = latestKlineBar?.close ?? klineHistory[klineHistory.length - 1]?.close ?? 0;
@@ -665,15 +669,15 @@ export default function BotDetailPage(): ReactElement {
           tone="profit"
         />
         <div className="lynx-glass rounded-2xl p-4">
-          <div className="text-xs text-[var(--lynx-text-muted)]">表面浮盈 vs 扣费净落袋</div>
+          <div className="text-xs text-[var(--lynx-text-muted)]">扣费净收益 / 当前浮盈</div>
           <div className="mt-1.5 flex items-baseline gap-2 text-lg font-bold">
+            <PnLText value={totalNetPnlUsdt} suffix="U" />
+            <span className="text-xs text-[var(--lynx-text-muted)]">/ 浮盈</span>
             <PnLText value={pnlUsdt} suffix="U" />
-            <span className="text-xs text-[var(--lynx-text-muted)]">/ 净</span>
-            <PnLText value={estCloseNetUsdt} suffix="U" />
           </div>
           <div className="mt-1 text-[10px] text-[var(--lynx-text-muted)]">
-            真实保本线 +{breakevenPctHint}%（平仓预计净赚 {estCloseNetUsdt >= 0 ? "+" : ""}
-            {estCloseNetUsdt.toFixed(2)} U）
+            已实现 {realizedUsdt >= 0 ? "+" : ""}{realizedUsdt.toFixed(2)} U · 预计全平净赚 {estCloseNetUsdt >= 0 ? "+" : ""}
+            {estCloseNetUsdt.toFixed(2)} U · 保本线 +{breakevenPctHint}%
           </div>
         </div>
         <div className="lynx-glass rounded-2xl p-4">

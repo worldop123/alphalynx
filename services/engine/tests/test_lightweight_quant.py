@@ -330,3 +330,67 @@ async def test_teacher_distillation_and_fair_same_split_gate(tmp_path: Path) -> 
     assert rep.distilled_playbook.get("source") == "deepseek_teacher"
     assert "26bps" in rep.candidate_metrics.get("deepseek_quant_audit", "")
 
+
+@pytest.mark.asyncio
+async def test_ai_autopilot_micro_capital_and_self_reflection() -> None:
+    from decimal import Decimal
+    from alphalynx_shared.enums import OrderSide
+    from alphalynx_engine.core.events import FillEvent
+    from alphalynx_engine.strategies.ai_autopilot import AiAutopilotTraderStrategy
+
+    strat = AiAutopilotTraderStrategy({"base_position_pct": "45.0", "qty_step": "0.01"})
+    assert strat.metadata.min_capital_usdt <= Decimal("10")
+
+    # 模拟 1 笔净亏损平仓 -> 触发自我反思并自动收紧门槛/仓位
+    await strat.on_fill(
+        FillEvent(
+            trade_id="t1",
+            order_id="o1",
+            client_order_id=None,
+            symbol="SOL/USDT:USDT",
+            side=OrderSide.SELL,
+            price=Decimal("57.0"),
+            amount=Decimal("0.2"),
+            fee=Decimal("0.015"),
+            fee_currency="USDT",
+            realized_pnl=Decimal("-0.12"),
+            ts_ms=1700000000000,
+        )
+    )
+    saved = strat.save_state()
+    refl = saved["self_reflection"]
+    assert refl["closed_trades"] == 1
+    assert refl["loss_streak"] == 1
+    assert refl["prob_boost"] > 0.0
+    assert refl["edge_boost_bps"] > 0.0
+    assert refl["size_scale"] < 1.0
+
+    # 状态恢复
+    strat2 = AiAutopilotTraderStrategy()
+    strat2.load_state(saved)
+    assert strat2._reflection["loss_streak"] == 1
+    assert "自动提高" in strat2._reflection["last_thought_zh"]
+
+
+def test_bot_net_pnl_summary_includes_realized_and_funding() -> None:
+    from decimal import Decimal
+    from types import SimpleNamespace
+    from alphalynx_api.routes.trading import _compute_bot_net_pnl_summary
+
+    fake_bot = SimpleNamespace(
+        status="paused",
+        allocated_equity_usdt=Decimal("70"),
+        current_equity_usdt=Decimal("89.0076"),
+        realized_pnl_usdt=Decimal("19.3413"),
+        unrealized_pnl_usdt=Decimal("0"),
+        total_fees_usdt=Decimal("0.3377"),
+        total_funding_usdt=Decimal("0.0040"),
+        dynamic_position_config_json={},
+    )
+    summary = _compute_bot_net_pnl_summary(fake_bot)  # type: ignore[arg-type]
+    # total_net = 19.3413 + 0 - 0.3377 - 0.0040 = 18.9996
+    assert summary["realized_pnl_usdt"] == "19.3413"
+    assert summary["total_net_pnl_usdt"] == "18.9996"
+    assert summary["est_close_net_usdt"] == "18.9996"
+
+

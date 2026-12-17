@@ -105,8 +105,54 @@ function buildBaselineEquityPoints(
   }));
 }
 
+function normalizeMarketBucket(raw?: unknown): "spot" | "perp" | "options" {
+  const s = asStr(raw, "linear_perp").toLowerCase();
+  if (s === "spot") return "spot";
+  if (s.includes("option")) return "options";
+  return "perp";
+}
+
+function marketBucketLabel(bucket: "spot" | "perp" | "options"): string {
+  if (bucket === "spot") return "现货 Spot";
+  if (bucket === "options") return "期权 Options";
+  return "合约 Perp";
+}
+
+function botNetPnl(b: Record<string, unknown>): {
+  allocated: number;
+  current: number;
+  realized: number;
+  unrealized: number;
+  fees: number;
+  funding: number;
+  net: number;
+  roiPct: number;
+  market: "spot" | "perp" | "options";
+} {
+  const allocated = asNum(b.allocated_equity_usdt, 0);
+  const realized = asNum(b.realized_pnl_usdt, 0);
+  const unrealized = asNum(b.unrealized_pnl_usdt, 0);
+  const fees = Math.abs(asNum(b.total_fees_usdt, 0));
+  const funding = asNum(b.total_funding_usdt, 0);
+  // BotPnlTracker: equity = allocated + realized + unrealized - fees - funding
+  const net = realized + unrealized - fees - funding;
+  const current = asNum(b.current_equity_usdt, allocated + net);
+  const roiPct = allocated > 0 ? (net / allocated) * 100 : asNum(b.total_return_pct, 0);
+  return {
+    allocated,
+    current,
+    realized,
+    unrealized,
+    fees,
+    funding,
+    net,
+    roiPct,
+    market: normalizeMarketBucket(b.market_type),
+  };
+}
+
 /**
- * 2. 用户控制台总览页（面向新手与手机端优化：零门槛 10,000 模拟 U 一键试跑 + 实时数据 + 术语气泡 + 友好空状态）。
+ * 2. 用户控制台总览页（面向新手与手机端优化：支持单机器人透视 + 现货/合约/期权分市场精准对账）。
  */
 export default function DashboardOverviewPage(): ReactElement {
   const router = useRouter();
@@ -120,6 +166,8 @@ export default function DashboardOverviewPage(): ReactElement {
   const [syncingDashboard, setSyncingDashboard] = useState(false);
 
   const [range, setRange] = useState<"7d" | "30d" | "all">("7d");
+  const [marketFilter, setMarketFilter] = useState<"all" | "spot" | "perp" | "options">("all");
+  const [selectedBotId, setSelectedBotId] = useState<string>("all");
   const [botsLoaded, setBotsLoaded] = useState(false);
   const [startingDemo, setStartingDemo] = useState(false);
   const [lastSyncMs, setLastSyncMs] = useState<number>(0);
@@ -367,6 +415,48 @@ export default function DashboardOverviewPage(): ReactElement {
     return apiBotsList.filter((b) => asStr(b.environment) === "shadow");
   }, [apiBotsList, environment]);
 
+  const marketFilteredBots = useMemo(() => {
+    if (marketFilter === "all") return scopedBots;
+    return scopedBots.filter((b) => normalizeMarketBucket(b.market_type) === marketFilter);
+  }, [marketFilter, scopedBots]);
+
+  const selectedSingleBot = useMemo(() => {
+    if (selectedBotId === "all") return null;
+    return scopedBots.find((b) => asStr(b.id) === selectedBotId) ?? null;
+  }, [scopedBots, selectedBotId]);
+
+  const activeScopeBots = useMemo(() => {
+    if (selectedSingleBot) return [selectedSingleBot];
+    return marketFilteredBots;
+  }, [marketFilteredBots, selectedSingleBot]);
+
+  const marketBreakdown = useMemo(() => {
+    const init = () => ({
+      count: 0,
+      running: 0,
+      allocated: 0,
+      realized: 0,
+      unrealized: 0,
+      fees: 0,
+      funding: 0,
+      net: 0,
+    });
+    const buckets = { spot: init(), perp: init(), options: init() };
+    for (const b of scopedBots) {
+      const m = botNetPnl(b);
+      const t = buckets[m.market];
+      t.count += 1;
+      if (asStr(b.status) === "running") t.running += 1;
+      t.allocated += m.allocated;
+      t.realized += m.realized;
+      t.unrealized += m.unrealized;
+      t.fees += m.fees;
+      t.funding += m.funding;
+      t.net += m.net;
+    }
+    return buckets;
+  }, [scopedBots]);
+
   const scopedAccounts = useMemo(() => {
     if (environment === "shadow") return [];
     const matched = apiAccountsList.filter((a) => asStr(a.env) === environment);
@@ -484,19 +574,21 @@ export default function DashboardOverviewPage(): ReactElement {
   );
   const scopedBotsAllocated = useMemo(
     () =>
-      scopedBots.reduce((sum, b) => sum + (Number(b.allocated_equity_usdt) || 0), 0),
-    [scopedBots]
+      activeScopeBots.reduce((sum, b) => sum + (Number(b.allocated_equity_usdt) || 0), 0),
+    [activeScopeBots]
   );
   const scopedBotsEquity = useMemo(
     () =>
-      scopedBots.reduce(
+      activeScopeBots.reduce(
         (sum, b) => sum + (Number(b.current_equity_usdt) || Number(b.allocated_equity_usdt) || 0),
         0
       ),
-    [scopedBots]
+    [activeScopeBots]
   );
-  const liveEquity =
-    streamScopedEquity > 0
+  const isFilteredScope = marketFilter !== "all" || selectedSingleBot !== null;
+  const liveEquity = isFilteredScope
+    ? scopedBotsEquity
+    : streamScopedEquity > 0
       ? streamScopedEquity
       : restScopedEquity > 0
         ? restScopedEquity
@@ -511,32 +603,45 @@ export default function DashboardOverviewPage(): ReactElement {
     [streamScopedAccounts]
   );
   const scopedBotsDailyPnl = useMemo(
-    () => scopedBots.reduce((sum, b) => sum + (Number(b.daily_pnl_usdt) || 0), 0),
-    [scopedBots]
+    () => activeScopeBots.reduce((sum, b) => sum + (Number(b.daily_pnl_usdt) || 0), 0),
+    [activeScopeBots]
   );
-  const todayPnl = streamScopedAccounts.some((acc) => acc.pnl?.daily_pnl_usdt !== undefined)
-    ? streamScopedDaily
-    : scopedBotsDailyPnl;
+  const todayPnl =
+    !isFilteredScope && streamScopedAccounts.some((acc) => acc.pnl?.daily_pnl_usdt !== undefined)
+      ? streamScopedDaily
+      : scopedBotsDailyPnl;
 
-  const cumulativePnl = useMemo(
+  const pnlTotals = useMemo(
     () =>
-      scopedBots.reduce((sum, b) => {
-        const realized = Number(b.realized_pnl_usdt ?? 0);
-        const unrealized = Number(b.unrealized_pnl_usdt ?? 0);
-        const fees = Math.abs(Number(b.total_fees_usdt ?? 0));
-        const funding = Number(b.total_funding_usdt ?? 0);
-        return sum + (realized + unrealized - fees + funding);
-      }, 0),
-    [scopedBots]
+      activeScopeBots.reduce<{
+        realized: number;
+        unrealized: number;
+        fees: number;
+        funding: number;
+        net: number;
+      }>(
+        (acc, b) => {
+          const m = botNetPnl(b);
+          acc.realized += m.realized;
+          acc.unrealized += m.unrealized;
+          acc.fees += m.fees;
+          acc.funding += m.funding;
+          acc.net += m.net;
+          return acc;
+        },
+        { realized: 0, unrealized: 0, fees: 0, funding: 0, net: 0 }
+      ),
+    [activeScopeBots]
   );
+  const cumulativePnl = pnlTotals.net;
   const maxBotDrawdownPct = useMemo(
     () =>
-      scopedBots.reduce((mx, b) => Math.max(mx, Number(b.max_drawdown_pct ?? 0)), 0),
-    [scopedBots]
+      activeScopeBots.reduce((mx, b) => Math.max(mx, Number(b.max_drawdown_pct ?? 0)), 0),
+    [activeScopeBots]
   );
   const todayReturnPct = liveEquity > 0 ? (todayPnl / liveEquity) * 100 : 0;
-  const runningBotsCount = scopedBots.filter((b) => asStr(b.status) === "running").length;
-  const totalBotsCount = scopedBots.length;
+  const runningBotsCount = activeScopeBots.filter((b) => asStr(b.status) === "running").length;
+  const totalBotsCount = activeScopeBots.length;
   const btcPrice = livePriceByBase.get("BTC") ?? apiBtcPrice;
   const btcFundingPct = useMemo(() => {
     const qBtc = (quotesStream.data?.quotes ?? []).find(
@@ -757,37 +862,141 @@ export default function DashboardOverviewPage(): ReactElement {
         </div>
       ) : null}
 
+      {/* 分市场维度（现货 / 合约 / 期权） + 单个机器人视角切换 */}
+      {scopedBots.length > 0 ? (
+        <div className="space-y-3">
+          <div className="lynx-glass flex flex-wrap items-center justify-between gap-3 rounded-2xl p-3.5 text-xs">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  ["all", `全部市场 (${String(scopedBots.length)})`],
+                  ["spot", `现货 Spot (${String(marketBreakdown.spot.count)})`],
+                  ["perp", `合约 Perp (${String(marketBreakdown.perp.count)})`],
+                  ["options", `期权 Options (${String(marketBreakdown.options.count)})`],
+                ] as const
+              ).map(([mk, label]) => (
+                <button
+                  key={mk}
+                  type="button"
+                  onClick={() => {
+                    setMarketFilter(mk);
+                    setSelectedBotId("all");
+                  }}
+                  className={`rounded-xl px-3 py-1.5 text-xs font-medium transition ${
+                    marketFilter === mk && selectedBotId === "all"
+                      ? "bg-[#00E5FF] text-[#0A0B0F]"
+                      : "border border-[var(--lynx-glass-border)] text-[var(--lynx-text-muted)] hover:border-[#00E5FF]/50"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] text-[var(--lynx-text-muted)]">单机器人对账视角：</span>
+              <select
+                aria-label="选择单个机器人"
+                value={selectedBotId}
+                onChange={(e) => {
+                  setSelectedBotId(e.target.value);
+                }}
+                className="rounded-xl border border-[var(--lynx-glass-border)] bg-[var(--lynx-surface)] px-2.5 py-1.5 text-xs text-[var(--lynx-text)]"
+              >
+                <option value="all">全部机器人汇总（{marketFilteredBots.length} 台）</option>
+                {marketFilteredBots.map((b) => {
+                  const m = botNetPnl(b);
+                  return (
+                    <option key={asStr(b.id)} value={asStr(b.id)}>
+                      [{marketBucketLabel(m.market).split(" ")[0]}] {asStr(b.name)} (净 {m.net >= 0 ? "+" : ""}
+                      {m.net.toFixed(2)} U)
+                    </option>
+                  );
+                })}
+              </select>
+            </div>
+          </div>
+
+          <div className="grid gap-3 md:grid-cols-3">
+            {(["spot", "perp", "options"] as const).map((mk) => {
+              const info = marketBreakdown[mk];
+              const isSelectedMarket = marketFilter === mk && selectedBotId === "all";
+              return (
+                <button
+                  key={mk}
+                  type="button"
+                  onClick={() => {
+                    setMarketFilter((prev) => (prev === mk ? "all" : mk));
+                    setSelectedBotId("all");
+                  }}
+                  className={`lynx-glass rounded-2xl border p-3.5 text-left transition ${
+                    isSelectedMarket
+                      ? "border-[#00E5FF] bg-[#00E5FF]/5"
+                      : "border-[var(--lynx-glass-border)] hover:border-[#00E5FF]/40"
+                  }`}
+                >
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-bold text-[var(--lynx-text)]">{marketBucketLabel(mk)}</span>
+                    <Badge variant={info.running > 0 ? "profit" : "default"}>
+                      运行 {info.running}/{info.count} 台
+                    </Badge>
+                  </div>
+                  <div className="mt-2 flex items-baseline justify-between">
+                    <span className="text-[11px] text-[var(--lynx-text-muted)]">
+                      配置 {info.allocated.toFixed(2)} U
+                    </span>
+                    <span className="text-sm font-bold">
+                      <PnLText value={info.net} suffix="U" />
+                    </span>
+                  </div>
+                  <div className="mt-1 text-[10px] text-[var(--lynx-text-muted)]">
+                    已实现 {info.realized >= 0 ? "+" : ""}
+                    {info.realized.toFixed(2)} · 浮盈 {info.unrealized >= 0 ? "+" : ""}
+                    {info.unrealized.toFixed(2)} · 费 {(info.fees + info.funding).toFixed(2)}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
+
       {/* 核心 KPI：滚动数字 + 闪烁盈亏 */}
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <StatCard
-          title="总权益估算 (USDT)"
+          title={selectedSingleBot ? `单机器人净值 · ${asStr(selectedSingleBot.name)}` : isFilteredScope ? "筛选范围配置净值 (USDT)" : "总权益估算 (USDT)"}
           value={`$${liveEquity.toFixed(2)}`}
           numericValue={liveEquity}
           valuePrefix="$"
           subtitle={
-            exchangeCount > 0
-              ? `当前环境: ${environment === "live" ? "实盘" : environment === "demo" ? "官方模拟盘" : "测试网"} · 已连 ${String(exchangeCount)} 个对应账户`
-              : "暂未绑定对应环境账户，可使用 10,000 模拟 U 体验"
+            selectedSingleBot
+              ? `本金 ${scopedBotsAllocated.toFixed(2)} U · ${marketBucketLabel(normalizeMarketBucket(selectedSingleBot.market_type))}`
+              : exchangeCount > 0
+                ? `当前环境: ${environment === "live" ? "实盘" : environment === "demo" ? "官方模拟盘" : "测试网"} · 已连 ${String(exchangeCount)} 个对应账户`
+                : "暂未绑定对应环境账户，可使用 10,000 模拟 U 体验"
           }
           tone="profit"
           simulatedEnv={simEnv}
           sparkline={equityHistory.slice(-16).map((p) => p.value)}
         />
         <div className="lynx-glass rounded-2xl p-4">
-          <div className="text-xs text-[var(--lynx-text-muted)]">今日实时盈亏</div>
+          <div className="text-xs text-[var(--lynx-text-muted)]">
+            {isFilteredScope ? "范围已实现 / 持仓浮盈" : "今日实时盈亏"}
+          </div>
           <div className="mt-2 text-2xl font-bold">
-            <FlashCell value={todayPnl}>
-              <PnLText value={todayPnl} suffix="USDT" />
+            <FlashCell value={isFilteredScope ? pnlTotals.realized : todayPnl}>
+              <PnLText value={isFilteredScope ? pnlTotals.realized : todayPnl} suffix="USDT" />
             </FlashCell>
           </div>
           <div className="mt-2 text-[11px] text-[var(--lynx-text-muted)]">
-            BTC 实时参考价：<PriceText value={btcPrice} />
+            {isFilteredScope
+              ? `持仓浮盈 ${pnlTotals.unrealized >= 0 ? "+" : ""}${pnlTotals.unrealized.toFixed(2)} U · 手续费+资金费 ${(pnlTotals.fees + pnlTotals.funding).toFixed(2)} U`
+              : <>BTC 实时参考价：<PriceText value={btcPrice} /></>}
           </div>
         </div>
         <div className="lynx-glass rounded-2xl p-4">
           <div className="flex items-center justify-between text-xs text-[var(--lynx-text-muted)]">
             <TermTooltip term="高水位线">
-              <span>累计净收益</span>
+              <span>{selectedSingleBot ? "单机器人扣费净收益" : "累计净收益（已扣手续费与资金费）"}</span>
             </TermTooltip>
           </div>
           <div className="mt-2 text-2xl font-bold">
@@ -796,7 +1005,7 @@ export default function DashboardOverviewPage(): ReactElement {
             </FlashCell>
           </div>
           <div className="mt-2 text-[11px] text-[#16C784]">
-            机器人实测最高回撤 {maxBotDrawdownPct.toFixed(2)}% · 熔断上限 12%
+            已实现 {pnlTotals.realized >= 0 ? "+" : ""}{pnlTotals.realized.toFixed(2)} · 浮盈 {pnlTotals.unrealized >= 0 ? "+" : ""}{pnlTotals.unrealized.toFixed(2)} · 回撤 {maxBotDrawdownPct.toFixed(2)}%
           </div>
         </div>
         <div className="lynx-glass rounded-2xl p-4">
@@ -813,6 +1022,104 @@ export default function DashboardOverviewPage(): ReactElement {
           </Link>
         </div>
       </div>
+
+      {/* 单机器人精准账本对照表（点击即可在总览中独立检视该机器人） */}
+      {marketFilteredBots.length > 0 ? (
+        <div className="lynx-glass rounded-2xl p-4 sm:p-5">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-bold">单机器人盈亏精准对账明细（已实现 + 浮盈 - 手续费 - 资金费）</h2>
+              <p className="text-[11px] text-[var(--lynx-text-muted)]">
+                点击任意机器人行可直接在总览顶部锁定单机器人视角，或点击名称进入控制台
+              </p>
+            </div>
+            {selectedSingleBot ? (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  setSelectedBotId("all");
+                }}
+              >
+                返回汇总视角
+              </Button>
+            ) : null}
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-[var(--lynx-glass-border)] text-[11px] text-[var(--lynx-text-muted)]">
+                  <th className="py-2 pr-3">机器人</th>
+                  <th className="py-2 pr-3">市场</th>
+                  <th className="py-2 pr-3">状态</th>
+                  <th className="py-2 pr-3 text-right">投入本金</th>
+                  <th className="py-2 pr-3 text-right">已实现</th>
+                  <th className="py-2 pr-3 text-right">当前浮盈</th>
+                  <th className="py-2 pr-3 text-right">手续费+资金费</th>
+                  <th className="py-2 pr-3 text-right">扣费净收益</th>
+                  <th className="py-2 text-right">收益率</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--lynx-glass-border)]">
+                {marketFilteredBots.map((b) => {
+                  const bid = asStr(b.id);
+                  const m = botNetPnl(b);
+                  const isActiveRow = selectedBotId === bid;
+                  return (
+                    <tr
+                      key={bid}
+                      onClick={() => {
+                        setSelectedBotId((prev) => (prev === bid ? "all" : bid));
+                      }}
+                      className={`cursor-pointer transition hover:bg-[#00E5FF]/5 ${
+                        isActiveRow ? "bg-[#00E5FF]/10" : ""
+                      }`}
+                    >
+                      <td className="py-2 pr-3 font-medium">
+                        <Link
+                          href={`/bots/${bid}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                          }}
+                          className="text-[var(--lynx-text)] hover:text-[#00E5FF] hover:underline"
+                        >
+                          {asStr(b.name, "机器人")}
+                        </Link>
+                      </td>
+                      <td className="py-2 pr-3">
+                        <Badge variant={m.market === "spot" ? "cyan" : m.market === "options" ? "purple" : "default"}>
+                          {marketBucketLabel(m.market).split(" ")[0]}
+                        </Badge>
+                      </td>
+                      <td className="py-2 pr-3">
+                        <Badge variant={asStr(b.status) === "running" ? "profit" : "warning"}>
+                          {asStr(b.status) === "running" ? "运行中" : asStr(b.status) === "paused" ? "已暂停" : asStr(b.status)}
+                        </Badge>
+                      </td>
+                      <td className="lynx-mono-num py-2 pr-3 text-right">${m.allocated.toFixed(2)}</td>
+                      <td className="lynx-mono-num py-2 pr-3 text-right">
+                        <PnLText value={m.realized} suffix="U" />
+                      </td>
+                      <td className="lynx-mono-num py-2 pr-3 text-right">
+                        <PnLText value={m.unrealized} suffix="U" />
+                      </td>
+                      <td className="lynx-mono-num py-2 pr-3 text-right text-[var(--lynx-text-muted)]">
+                        {(m.fees + m.funding).toFixed(2)} U
+                      </td>
+                      <td className="lynx-mono-num py-2 pr-3 text-right font-bold">
+                        <PnLText value={m.net} suffix="U" />
+                      </td>
+                      <td className="lynx-mono-num py-2 text-right">
+                        <PnLText value={m.roiPct} suffix="%" />
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ) : null}
 
       {/* 权益曲线（7天/30天/全部） + 多交易所资产分布 */}
       <div className="grid gap-5 lg:grid-cols-12">

@@ -48,11 +48,16 @@ interface BotItem {
   name: string;
   exchange: string;
   env: "shadow" | "demo" | "live";
+  marketType: "spot" | "perp" | "options";
   symbol: string;
   strategyCode: string;
   mode: string;
   status: BotStatusType;
   allocatedUsdt: number;
+  realizedUsdt: number;
+  unrealizedUsdt: number;
+  feesUsdt: number;
+  fundingUsdt: number;
   pnlUsdt: number;
   roiPct: number;
   runtimeHours: number;
@@ -146,16 +151,17 @@ export default function BotsListPage(): ReactElement {
     const nextUpnl = Number(payload.unrealized_pnl_usdt ?? 0);
     if (!bid || !(nextEq > 0)) return;
     setBots((prev) =>
-      prev.map((b) =>
-        b.id !== bid
-          ? b
-          : {
-              ...b,
-              pnlUsdt: nextUpnl,
-              roiPct: b.allocatedUsdt > 0 ? ((nextEq - b.allocatedUsdt) / b.allocatedUsdt) * 100 : b.roiPct,
-              sparkline: [...b.sparkline.slice(-11), nextEq],
-            }
-      )
+      prev.map((b) => {
+        if (b.id !== bid) return b;
+        const netPnl = nextEq - b.allocatedUsdt;
+        return {
+          ...b,
+          unrealizedUsdt: nextUpnl,
+          pnlUsdt: netPnl,
+          roiPct: b.allocatedUsdt > 0 ? (netPnl / b.allocatedUsdt) * 100 : b.roiPct,
+          sparkline: [...b.sparkline.slice(-11), nextEq],
+        };
+      })
     );
   }, [botStream.data]);
 
@@ -177,11 +183,13 @@ export default function BotsListPage(): ReactElement {
       prev.map((b) => {
         const upnl = posByBot.get(b.id);
         if (upnl === undefined) return b;
-        const eq = b.allocatedUsdt + upnl;
+        const netPnl = b.realizedUsdt + upnl - b.feesUsdt - b.fundingUsdt;
+        const eq = b.allocatedUsdt + netPnl;
         return {
           ...b,
-          pnlUsdt: upnl,
-          roiPct: b.allocatedUsdt > 0 ? (upnl / b.allocatedUsdt) * 100 : b.roiPct,
+          unrealizedUsdt: upnl,
+          pnlUsdt: netPnl,
+          roiPct: b.allocatedUsdt > 0 ? (netPnl / b.allocatedUsdt) * 100 : b.roiPct,
           sparkline: [...b.sparkline.slice(-11), eq],
         };
       })
@@ -209,9 +217,17 @@ export default function BotsListPage(): ReactElement {
           res.data.map((b) => {
             const raw = b as unknown as Record<string, unknown>;
             const allocated = asNum(raw.allocated_equity_usdt, 500);
-            const current = asNum(raw.current_equity_usdt, allocated);
-            const pnl = asNum(raw.unrealized_pnl_usdt ?? raw.daily_pnl_usdt, current - allocated);
-            const roi = asNum(raw.total_return_pct, 0);
+            const realized = asNum(raw.realized_pnl_usdt, 0);
+            const unrealized = asNum(raw.unrealized_pnl_usdt, 0);
+            const fees = Math.abs(asNum(raw.total_fees_usdt, 0));
+            const funding = asNum(raw.total_funding_usdt, 0);
+            const netPnl = realized + unrealized - fees - funding;
+            const current = asNum(raw.current_equity_usdt, allocated + netPnl);
+            const pnl = Number.isFinite(netPnl) ? netPnl : current - allocated;
+            const roi = allocated > 0 ? (pnl / allocated) * 100 : asNum(raw.total_return_pct, 0);
+            const mktRaw = asStr(raw.market_type, "linear_perp").toLowerCase();
+            const marketType: "spot" | "perp" | "options" =
+              mktRaw === "spot" ? "spot" : mktRaw.includes("option") ? "options" : "perp";
             const envRaw = asStr(raw.environment, "demo");
             const envNorm: "shadow" | "demo" | "live" =
               envRaw === "live" ? "live" : envRaw === "shadow" ? "shadow" : "demo";
@@ -220,11 +236,16 @@ export default function BotsListPage(): ReactElement {
               name: asStr(raw.name, "量化机器人"),
               exchange: asStr(raw.exchange, "okx"),
               env: envNorm,
+              marketType,
               symbol: asStr(raw.symbol, "BTC/USDT:USDT"),
               strategyCode: asStr(raw.strategy_code, "trend_following"),
               mode: asStr(raw.trading_mode, "steady"),
               status: asStr(raw.status, "paused") as BotStatusType,
               allocatedUsdt: allocated,
+              realizedUsdt: realized,
+              unrealizedUsdt: unrealized,
+              feesUsdt: fees,
+              fundingUsdt: funding,
               pnlUsdt: pnl,
               roiPct: roi,
               runtimeHours: 1,
@@ -710,6 +731,9 @@ export default function BotsListPage(): ReactElement {
                   </div>
                   <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
                     <Badge variant="cyan">{bot.exchange.toUpperCase()}</Badge>
+                    <Badge variant={bot.marketType === "spot" ? "default" : bot.marketType === "options" ? "purple" : "cyan"}>
+                      {bot.marketType === "spot" ? "现货" : bot.marketType === "options" ? "期权" : "合约"}
+                    </Badge>
                     <span className="lynx-mono-num text-[var(--lynx-text-muted)]">{bot.symbol}</span>
                     {bot.env !== "live" ? <SimulationBadge environment={bot.env} /> : null}
                     {bot.tags.map((t) => (
@@ -728,7 +752,9 @@ export default function BotsListPage(): ReactElement {
 
                   <div className="mt-4 flex items-center justify-between">
                     <div>
-                      <div className="text-[10px] text-[var(--lynx-text-muted)]">投入 {bot.allocatedUsdt}U · 当前浮动盈亏</div>
+                      <div className="text-[10px] text-[var(--lynx-text-muted)]">
+                        投入 {bot.allocatedUsdt}U · 扣费后总净盈亏（已实现 {bot.realizedUsdt >= 0 ? "+" : ""}{bot.realizedUsdt.toFixed(2)} / 浮盈 {bot.unrealizedUsdt >= 0 ? "+" : ""}{bot.unrealizedUsdt.toFixed(2)}）
+                      </div>
                       <FlashCell value={livePnl}>
                         <PnLText value={livePnl} suffix="U" />
                       </FlashCell>

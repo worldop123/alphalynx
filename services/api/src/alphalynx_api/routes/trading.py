@@ -491,17 +491,26 @@ def _compute_bot_net_pnl_summary(b: Bot) -> dict[str, Any]:
     has_exposure = (b.status == BotStatus.RUNNING.value) or (b.unrealized_pnl_usdt != ZERO)
     est_exit_fee = (basis * exit_bps / Decimal("10000")) if has_exposure else ZERO
     est_slip = (basis * slip_bps / Decimal("10000")) if has_exposure else ZERO
+    realized_u = b.realized_pnl_usdt
     gross_u = b.unrealized_pnl_usdt
-    net_u = gross_u - abs(b.total_fees_usdt) - est_exit_fee - est_slip + b.total_funding_usdt
+    actual_fees_u = abs(b.total_fees_usdt)
+    # BotPnlTracker 中 total_funding_usdt 正数为支付资金费成本，负数为收取资金费收益
+    funding_cost_u = b.total_funding_usdt
+    total_net_u = realized_u + gross_u - actual_fees_u - funding_cost_u
+    open_close_net_u = gross_u - est_exit_fee - est_slip
+    est_close_net_u = total_net_u - est_exit_fee - est_slip
     roundtrip_drag_pct = ((entry_bps + exit_bps + slip_bps) / Decimal("100")) + buf_pct
     return {
+        "realized_pnl_usdt": format(realized_u.quantize(Decimal("0.0001")), "f"),
         "gross_unrealized_pnl_usdt": format(gross_u, "f"),
-        "actual_fees_usdt": format(abs(b.total_fees_usdt), "f"),
+        "actual_fees_usdt": format(actual_fees_u, "f"),
         "est_exit_fee_usdt": format(est_exit_fee.quantize(Decimal("0.0001")), "f"),
         "est_slippage_usdt": format(est_slip.quantize(Decimal("0.0001")), "f"),
-        "total_funding_usdt": format(b.total_funding_usdt, "f"),
-        "net_pnl_usdt": format(net_u.quantize(Decimal("0.0001")), "f"),
-        "est_close_net_usdt": format(net_u.quantize(Decimal("0.0001")), "f"),
+        "total_funding_usdt": format(funding_cost_u, "f"),
+        "total_net_pnl_usdt": format(total_net_u.quantize(Decimal("0.0001")), "f"),
+        "open_close_net_usdt": format(open_close_net_u.quantize(Decimal("0.0001")), "f"),
+        "net_pnl_usdt": format(total_net_u.quantize(Decimal("0.0001")), "f"),
+        "est_close_net_usdt": format(est_close_net_u.quantize(Decimal("0.0001")), "f"),
         "breakeven_threshold_pct": format(roundtrip_drag_pct.quantize(Decimal("0.01")), "f"),
     }
 

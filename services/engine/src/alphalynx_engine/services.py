@@ -356,10 +356,79 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                                 raw_tf = (runtime.bot.strategy_params or {}).get("timeframe")
                                 raw_env = str(runtime.bot.environment or "live").strip().lower()
                                 kline_env = raw_env if raw_env in {"demo", "testnet"} else "live"
-                                bot_syms = list(
+                                base_syms = list(
                                     runtime.bot.symbols_json
                                     or ([runtime.bot.symbol] if runtime.bot.symbol else ["BTC/USDT:USDT"])
-                                )[:4]
+                                )
+                                is_auto_rotate = (
+                                    str(runtime.bot.trading_mode or "").lower() == "ai_managed"
+                                    or bool((runtime.bot.strategy_params or {}).get("auto_rotate_universe", False))
+                                    or str(runtime.bot.symbol or "").upper() in {"AUTO", "SMART", ""}
+                                )
+                                open_pos_syms = [
+                                    s for s, q in runtime.ctx.get_all_positions().items() if q != ZERO
+                                ]
+                                bot_syms: list[str] = []
+                                for s in open_pos_syms:
+                                    if s not in bot_syms:
+                                        bot_syms.append(s)
+                                if is_auto_rotate:
+                                    is_perp_bot = str(runtime.bot.market_type or "").lower() != "spot"
+                                    is_micro_cap = (runtime.bot.allocated_equity_usdt or ZERO) <= Decimal("25")
+                                    radar_candidates: list[str] = []
+                                    with contextlib.suppress(Exception):
+                                        raw_radar = await redis_client.get("radar:latest:live_opportunities")
+                                        if raw_radar:
+                                            rad_items = json.loads(
+                                                raw_radar.decode() if isinstance(raw_radar, bytes) else str(raw_radar)
+                                            )
+                                            if isinstance(rad_items, list):
+                                                for item in sorted(
+                                                    rad_items,
+                                                    key=lambda x: float(x.get("score") or 0),
+                                                    reverse=True,
+                                                ):
+                                                    rsym = str(item.get("symbol") or "").strip()
+                                                    if not rsym:
+                                                        continue
+                                                    norm_s = (
+                                                        rsym
+                                                        if (not is_perp_bot and ":" not in rsym)
+                                                        else (
+                                                            f"{rsym.split('/')[0]}/USDT:USDT"
+                                                            if is_perp_bot
+                                                            else rsym.split(":")[0]
+                                                        )
+                                                    )
+                                                    if is_micro_cap and is_perp_bot and norm_s.startswith(("BTC/", "BNB/", "LTC/")):
+                                                        continue
+                                                    if norm_s not in radar_candidates:
+                                                        radar_candidates.append(norm_s)
+                                    fallback_pool = (
+                                        ["DOGE/USDT:USDT", "SOL/USDT:USDT", "XRP/USDT:USDT", "SUI/USDT:USDT", "ETH/USDT:USDT", "AVAX/USDT:USDT"]
+                                        if (is_perp_bot and is_micro_cap)
+                                        else (
+                                            ["BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT", "DOGE/USDT:USDT", "XRP/USDT:USDT"]
+                                            if is_perp_bot
+                                            else ["BTC/USDT", "ETH/USDT", "SOL/USDT", "XRP/USDT", "DOGE/USDT"]
+                                        )
+                                    )
+                                    for s in [*radar_candidates, *base_syms, *fallback_pool]:
+                                        if str(s).upper() in {"AUTO", "SMART", ""}:
+                                            continue
+                                        if s not in bot_syms:
+                                            bot_syms.append(s)
+                                        if len(bot_syms) >= 4:
+                                            break
+                                else:
+                                    for s in base_syms:
+                                        if s not in bot_syms:
+                                            bot_syms.append(s)
+                                        if len(bot_syms) >= 4:
+                                            break
+                                if not bot_syms:
+                                    bot_syms = ["SOL/USDT:USDT"]
+                                runtime.ctx.symbols = list(bot_syms)
                                 bid_str = str(runtime.bot.id)
                                 bars_1h: list[Any] | None = None
                                 tf_norm = str(raw_tf or "smart").strip().lower()
@@ -556,11 +625,11 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                             with contextlib.suppress(Exception):
                                 await _refresh_demo_arena_leaderboard()
 
-                        # 每 2 小时后台非阻塞运行一轮全策略/多周期模拟盘基准 + 防亏损 MoE 训练（7 天连续 84 轮进化）
+                        # 每 45 分钟后台非阻塞运行一轮自研 MoE 强化训练 + 防亏损门控验证（DeepSeek 蒸馏受 12h 冷却节流保护）
                         now_mono = time.monotonic()
                         if (
                             (last_train_ts == 0.0 and loop_tick >= 15)
-                            or (now_mono - last_train_ts >= 2 * 3600)
+                            or (now_mono - last_train_ts >= 45 * 60)
                         ) and (trainer_task is None or trainer_task.done()):
                             last_train_ts = now_mono
                             trainer_task = asyncio.create_task(_run_trainer_job())
