@@ -97,8 +97,7 @@ async def admin_exchanges_health(
     ws_rows = (
         await session.execute(
             select(ExchangeAccount.exchange, func.count(ExchangeAccount.id))
-            .where(ExchangeAccount.is_active.is_(True))
-            .where(ExchangeAccount.status == "connected")
+            .where(ExchangeAccount.status == "active")
             .group_by(ExchangeAccount.exchange)
         )
     ).all()
