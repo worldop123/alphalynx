@@ -434,11 +434,20 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                                     runtime.bot.symbols_json
                                     or ([runtime.bot.symbol] if runtime.bot.symbol else ["BTC/USDT:USDT"])
                                 )
-                                is_auto_rotate = (
-                                    runtime.bot.strategy_code in {"ai_autopilot_trader", "lightweight_quant_alpha"}
-                                    or bool((runtime.bot.strategy_params or {}).get("auto_rotate_universe", False))
-                                    or str(runtime.bot.symbol or "").upper() in {"AUTO", "SMART", ""}
+                                sp_cfg = (
+                                    runtime.bot.strategy_params
+                                    if isinstance(runtime.bot.strategy_params, dict)
+                                    else {}
                                 )
+                                if "auto_rotate_universe" in sp_cfg:
+                                    is_auto_rotate = bool(sp_cfg.get("auto_rotate_universe"))
+                                else:
+                                    is_auto_rotate = (
+                                        runtime.bot.strategy_code
+                                        in {"ai_autopilot_trader", "lightweight_quant_alpha"}
+                                        or str(runtime.bot.symbol or "").upper()
+                                        in {"AUTO", "SMART", ""}
+                                    )
                                 open_pos_syms = [
                                     s for s, q in runtime.ctx.get_all_positions().items() if q != Decimal("0")
                                 ]

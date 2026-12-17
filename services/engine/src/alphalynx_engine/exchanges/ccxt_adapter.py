@@ -336,6 +336,7 @@ class CcxtAdapter(ExchangeAdapter):
                 op=op_name,
                 error_type=type(mapped).__name__,
                 raw_code=mapped.raw_code,
+                error_msg=str(mapped)[:300],
                 trace_id=self.trace_id,
                 user_id=self.user_id,
                 bot_id=self.bot_id,

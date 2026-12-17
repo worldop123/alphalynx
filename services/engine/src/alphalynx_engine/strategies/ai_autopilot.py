@@ -218,6 +218,7 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
         self._lwm_by_symbol: dict[str, Decimal] = {}
         self._last_pred_by_symbol: dict[str, tuple[float, float, float, str, float]] = {}
         self._last_deepseek_call_ts_by_symbol: dict[str, float] = {}
+        self._pending_entry_until: dict[str, float] = {}
         self._reflection: dict[str, Any] = {
             "closed_trades": 0,
             "win_trades": 0,
@@ -627,6 +628,14 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
 
         if cur_pos != ZERO:
             return
+        if (
+            self.ctx.has_open_order(event.symbol)
+            or time.monotonic() < self._pending_entry_until.get(event.symbol, 0.0)
+        ):
+            self._reflection["last_thought_zh"] = (
+                f"{event.symbol} 已有开仓挂单等待成交中，避免重复下单占用保证金。"
+            )
+            return
         if sig_abs < pre_sig or abs(pred.expected_return_bps) < pre_edge:
             self._reflection["last_thought_zh"] = (
                 f"{event.symbol} 当前信号强度 {pred.signal_score:+.1f}（预估边际 {pred.expected_return_bps:+.1f}bps），"
@@ -716,12 +725,17 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
                 draw_scale = max(Decimal("0.70"), ONE + growth_ratio)
                 eff_pct = max(Decimal("15.0"), eff_pct * draw_scale)
 
+        occupied_slots = (
+            set(open_positions.keys())
+            | set(self.ctx.get_open_order_symbols())
+            | {s for s, ts in self._pending_entry_until.items() if ts > time.monotonic()}
+        )
         max_pos_limit = (
             min(max(2, self.params.max_concurrent_positions), 3)
             if eff_equity <= Decimal("30")
             else self.params.max_concurrent_positions
         )
-        if len(open_positions) >= max_pos_limit and event.symbol not in open_positions:
+        if len(occupied_slots) >= max_pos_limit and event.symbol not in open_positions:
             return
 
         if self.ctx.market_type == MarketType.SPOT:
@@ -741,6 +755,14 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
                 )
         else:
             lev_scale = min(max(ONE, self.ctx.leverage), Decimal("15"))
+        policy_max_lev = self.ctx.get_auxiliary_data("max_policy_leverage")
+        if policy_max_lev is not None:
+            try:
+                cap_lev = Decimal(str(policy_max_lev))
+                if cap_lev >= ONE:
+                    lev_scale = min(lev_scale, cap_lev)
+            except Exception:
+                pass
         # 核算已持仓占用的名义敞口与保证金，只要还有剩余资金与优质机会即可自动开新仓而不死盯单仓
         used_notional = ZERO
         for pos_sym, pos_qty in open_positions.items():
@@ -808,6 +830,7 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
             self._hold_bars_by_symbol[event.symbol] = 0
             self._entry_ts_ms_by_symbol[event.symbol] = int(event.open_time_ms)
             self._entry_features_by_symbol[event.symbol] = (engine_tag, x_cur, 1)
+            self._pending_entry_until[event.symbol] = time.monotonic() + 75.0
             await self.ctx.submit_order(
                 symbol=event.symbol,
                 side=OrderSide.BUY,
@@ -826,6 +849,7 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
             self._hold_bars_by_symbol[event.symbol] = 0
             self._entry_ts_ms_by_symbol[event.symbol] = int(event.open_time_ms)
             self._entry_features_by_symbol[event.symbol] = (engine_tag, x_cur, -1)
+            self._pending_entry_until[event.symbol] = time.monotonic() + 75.0
             await self.ctx.submit_order(
                 symbol=event.symbol,
                 side=OrderSide.SELL,
@@ -894,6 +918,7 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
         return Decimal(str(max(1, int(round(clamped)))))
 
     async def on_fill(self, event: FillEvent) -> None:
+        self._pending_entry_until.pop(event.symbol, None)
         if not self.params.self_reflection_enabled:
             return
         is_live_env = (

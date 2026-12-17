@@ -390,3 +390,87 @@ def test_dynamic_leverage_adapts_to_volatility_and_conviction() -> None:
     )
     assert low_lev <= Decimal("4")
     assert low_lev >= Decimal("3")
+
+
+@pytest.mark.asyncio
+async def test_open_order_guard_blocks_duplicate_entry_and_clamps_policy_leverage() -> None:
+    """未成交挂单必须阻止同币对重复下单，且动态杠杆不得越过 max_policy_leverage。"""
+    submitted_leverages: list[Decimal] = []
+
+    async def _submit(intent: object) -> object:
+        submitted_leverages.append(Decimal(str(getattr(intent, "leverage"))))
+        return None
+
+    ctx = CoreStrategyContext(
+        bot_id=str(uuid.uuid4()),
+        tenant_id=str(uuid.uuid4()),
+        user_id=str(uuid.uuid4()),
+        credential_id=str(uuid.uuid4()),
+        exchange=ExchangeId.OKX,
+        environment=AccountEnvironment.DEMO,
+        market_type=MarketType.LINEAR_PERP,
+        symbols=["DOGE/USDT:USDT"],
+        strategy_key="ai_autopilot_trader",
+        allocated_capital=Decimal("100"),
+        leverage=Decimal("5"),
+        submit_order_fn=_submit,
+    )
+    ctx.set_auxiliary_data("max_policy_leverage", 5)
+
+    from alphalynx_engine.quant.lightweight_model import LightQuantModel
+
+    strat = AiAutopilotTraderStrategy(
+        {
+            "entry_prob_threshold": "0.51",
+            "min_signal_score": "4.0",
+            "min_expected_edge_bps": "5.0",
+            "dynamic_leverage_enabled": True,
+            "max_dynamic_leverage": "15",
+            "use_maker_entry": True,
+        }
+    )
+    strat._moe_runtime = None  # noqa: SLF001
+    strat._v1_model = LightQuantModel()  # noqa: SLF001
+    strat.bind_context(ctx)
+
+    for i in range(40):
+        base = 0.040 if i < 24 else 0.040 * (1.015 ** (i - 23))
+        px = Decimal(f"{base:.6f}")
+        bar = BarEvent(
+            exchange="okx",
+            symbol="DOGE/USDT:USDT",
+            timeframe="15m",
+            open_time_ms=1700000000000 + i * 900_000,
+            open=px * Decimal("0.996"),
+            high=px * Decimal("1.003"),
+            low=px * Decimal("0.995"),
+            close=px,
+            volume=Decimal(str(2000 + max(0, i - 23) * 1500)),
+            is_closed=True,
+        )
+        ctx.ingest_bar(bar)
+
+    last_bar = ctx.get_klines("DOGE/USDT:USDT", limit=1)[-1]
+    await strat.on_bar(last_bar)
+    assert len(submitted_leverages) == 1
+    assert submitted_leverages[0] <= Decimal("5")
+
+    # 下一根K线仍然空仓但前单尚未成交（内存挂单锁 + 快照）-> 严禁重复下单
+    next_px = last_bar.close * Decimal("1.008")
+    next_bar = BarEvent(
+        exchange="okx",
+        symbol="DOGE/USDT:USDT",
+        timeframe="15m",
+        open_time_ms=last_bar.open_time_ms + 900_000,
+        open=last_bar.close,
+        high=next_px * Decimal("1.002"),
+        low=last_bar.close,
+        close=next_px,
+        volume=Decimal("45000"),
+        is_closed=True,
+    )
+    ctx.ingest_bar(next_bar)
+    ctx.set_open_orders_snapshot([{"order_id": "ord-1", "symbol": "DOGE/USDT:USDT", "side": "buy"}])
+    await strat.on_bar(next_bar)
+    assert len(submitted_leverages) == 1
+

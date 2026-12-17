@@ -1290,6 +1290,7 @@ class BotWorkerManager:
                             bot_id=bot_id,
                         )
                 runtime._sync_ctx_positions()
+                runtime.ctx.set_open_orders_snapshot(bot_open_exchange_orders)
 
         if bot_open_exchange_orders and not paused_for_conflict:
             await self._chase_stale_bot_orders(runtime, bot_open_exchange_orders)
@@ -1663,6 +1664,7 @@ class BotWorkerManager:
                 submit_order_fn=_submit,
                 cancel_all_fn=gateway.cancel_all,
             )
+            ctx.set_auxiliary_data("max_policy_leverage", int(policy.max_leverage))
             strategy.bind_context(ctx)
             await strategy.on_init()
 

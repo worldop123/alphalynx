@@ -145,6 +145,7 @@ class CoreStrategyContext:
         self._latest_indicators: dict[str, dict[str, Any]] = {}
         self._latest_indicators_by_tf: dict[tuple[str, str], dict[str, Any]] = {}
         self._submitted_intents: list[OrderIntent] = []
+        self._open_orders_by_symbol: dict[str, list[dict[str, Any]]] = {}
         self._aux_state: dict[str, Any] = {}
 
     # ------------------------------------------------------------------
@@ -268,6 +269,43 @@ class CoreStrategyContext:
 
     def get_balance(self, currency: str = "USDT") -> Decimal:
         return self._balances.get(currency.upper(), ZERO)
+
+    def set_open_orders_snapshot(self, orders: list[Any]) -> None:
+        """同步交易所当前真实未成交挂单快照，供策略防止重复挂单。"""
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for item in orders:
+            sym = getattr(item, "symbol", None) or (
+                item.get("symbol") if isinstance(item, dict) else None
+            )
+            if not sym:
+                continue
+            side_val = getattr(item, "side", None)
+            if hasattr(side_val, "value"):
+                side_val = side_val.value
+            grouped.setdefault(str(sym), []).append(
+                {
+                    "order_id": getattr(item, "order_id", None)
+                    or (item.get("order_id") if isinstance(item, dict) else None),
+                    "symbol": str(sym),
+                    "side": str(side_val or ""),
+                    "reduce_only": bool(
+                        getattr(item, "reduce_only", False)
+                        if not isinstance(item, dict)
+                        else item.get("reduce_only", False)
+                    ),
+                }
+            )
+        self._open_orders_by_symbol = grouped
+
+    def has_open_order(self, symbol: str | None = None) -> bool:
+        """返回指定标的（或任意标的）当前是否存在未成交挂单。"""
+        if symbol is None:
+            return any(bool(v) for v in self._open_orders_by_symbol.values())
+        return bool(self._open_orders_by_symbol.get(symbol))
+
+    def get_open_order_symbols(self) -> set[str]:
+        """返回当前存在未成交挂单的标的集合。"""
+        return {k for k, v in self._open_orders_by_symbol.items() if v}
 
     def set_auxiliary_data(self, key: str, value: Any) -> None:
         """由运行时或回测注入跨交易所报价、期权链 Greeks、绑定交易所列表等只读视图。"""
