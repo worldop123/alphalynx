@@ -697,12 +697,13 @@ function CreateBotWizardInner(): ReactElement {
               ? "testnet"
               : "demo",
         }));
-        setAccountsList([...bound, shadowOption]);
         const preferred =
           bound.find((a) => a.exchange === "okx" && a.env === "demo") ??
-          bound.find((a) => a.env === "demo" || a.env === "testnet");
+          bound.find((a) => a.env === "demo" || a.env === "testnet") ??
+          bound[0];
+        setAccountsList(bound.length > 0 ? bound : [shadowOption]);
         if (preferred) {
-          setAccountId((prev) => (prev === SHADOW_ACCOUNT_ID ? preferred.id : prev));
+          setAccountId((prev) => (prev === SHADOW_ACCOUNT_ID || !bound.some((b) => b.id === prev) ? preferred.id : prev));
         }
       })
       .catch(() => {

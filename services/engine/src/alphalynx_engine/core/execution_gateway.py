@@ -19,7 +19,13 @@ from alphalynx_shared.enums import (
 from alphalynx_shared.types import ONE, ZERO, to_utc_ms, utc_now
 
 from alphalynx_engine.core.events import FillEvent, OrderBookEvent, OrderUpdateEvent
-from alphalynx_engine.ssot import BOT_CID_PREFIX, TERMINAL_CID_PREFIX, build_bot_client_order_id
+from alphalynx_engine.ssot import (
+    BOT_CID_PREFIX,
+    TERMINAL_CID_PREFIX,
+    build_bot_client_order_id,
+    classify_order_source,
+    fetch_all_open_orders_compat,
+)
 from alphalynx_engine.exchanges.base import ExchangeAdapter
 from alphalynx_engine.exchanges.types import OrderBookSnapshot, OrderRequest, OrderTriggerType
 from alphalynx_engine.execution.shadow import ShadowMatchingEngine
@@ -211,12 +217,14 @@ class BotExecutionGateway:
         environment: AccountEnvironment,
         adapter: ExchangeAdapter | None = None,
         shadow_broker: ShadowPaperBroker | None = None,
+        bot_id: str | None = None,
     ) -> None:
         self._shield = shield
         self._policy = policy
         self._env = environment
         self._adapter = adapter
         self._shadow = shadow_broker
+        self._bot_id = bot_id
 
     @staticmethod
     def _to_trigger_type(order_type: OrderType) -> OrderTriggerType:
@@ -406,5 +414,21 @@ class BotExecutionGateway:
                 if symbol is not None and o.intent.symbol != symbol
             ]
             return
-        if self._adapter is not None:
-            await self._adapter.cancel_all(symbol)
+        if self._adapter is None:
+            return
+        # 严格隔离用户手工委托：绑定 bot_id 时仅撤销本机器人带有 ALX_<bot> 前缀的挂单，绝不误删用户手工单
+        if self._bot_id:
+            bot_prefix = "".join(ch for ch in str(self._bot_id) if ch.isalnum())[:10]
+            prefix_map = {bot_prefix: str(self._bot_id)}
+            open_orders = await fetch_all_open_orders_compat(self._adapter, symbol)
+            for ord_info in open_orders:
+                attr = classify_order_source(ord_info.client_order_id, bot_id_by_prefix=prefix_map)
+                if attr.source_kind == "bot" and attr.bot_id == str(self._bot_id):
+                    with contextlib.suppress(Exception):
+                        await self._adapter.cancel_order(
+                            ord_info.order_id,
+                            ord_info.symbol,
+                            client_order_id=ord_info.client_order_id,
+                        )
+            return
+        await self._adapter.cancel_all(symbol)

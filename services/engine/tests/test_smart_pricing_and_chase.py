@@ -268,3 +268,139 @@ async def test_stale_resting_order_is_cancelled_and_repriced() -> None:
     assert len(created_requests) == 1
     # Chase #1 places aggressive limit at best_ask - tick (100.01) or best_ask (100.02), never stale 98.00
     assert created_requests[0].price >= Decimal("100.00")
+
+
+@pytest.mark.asyncio
+async def test_cancel_all_only_cancels_bot_orders_preserving_manual_orders() -> None:
+    cancelled: list[str] = []
+    bot_id = str(uuid.uuid4())
+    bot_prefix = "".join(ch for ch in bot_id if ch.isalnum())[:10]
+    now = datetime.now(UTC)
+
+    class _MockBookAdapter:
+        async def fetch_open_orders(self, symbol=None):  # noqa: ANN001, ANN202
+            return [
+                OrderInfo(
+                    order_id="bot-ord-1",
+                    client_order_id=f"ALX{bot_prefix}abc",
+                    symbol="BTC/USDT:USDT",
+                    side=OrderSide.BUY,
+                    order_type="limit",
+                    status="open",
+                    amount=Decimal("0.1"),
+                    filled=Decimal("0"),
+                    remaining=Decimal("0.1"),
+                    price=Decimal("45000"),
+                    average_price=None,
+                    stop_price=None,
+                    created_at=now,
+                    updated_at=now,
+                    raw={},
+                ),
+                OrderInfo(
+                    order_id="user-manual-ord-99",
+                    client_order_id="okx_app_manual_1",
+                    symbol="BTC/USDT:USDT",
+                    side=OrderSide.BUY,
+                    order_type="limit",
+                    status="open",
+                    amount=Decimal("0.5"),
+                    filled=Decimal("0"),
+                    remaining=Decimal("0.5"),
+                    price=Decimal("44000"),
+                    average_price=None,
+                    stop_price=None,
+                    created_at=now,
+                    updated_at=now,
+                    raw={},
+                ),
+            ]
+
+        async def cancel_order(self, order_id: str, symbol: str, *, client_order_id=None):  # noqa: ANN001, ANN202
+            cancelled.append(order_id)
+            return None
+
+        async def cancel_all(self, symbol=None):  # noqa: ANN001, ANN202
+            raise AssertionError("cancel_all must NOT be called blindly when bot_id is set")
+
+    pol = RiskPolicy.from_mode(TradingMode.STEADY, allowed_strategies=("ai_autopilot_trader",))
+    gw = BotExecutionGateway(
+        shield=LynxShield(signing_secret="test-isolate-secret-32bytes-valid"),
+        policy=pol,
+        environment=AccountEnvironment.LIVE,
+        adapter=_MockBookAdapter(),  # type: ignore[arg-type]
+        bot_id=bot_id,
+    )
+    await gw.cancel_all("BTC/USDT:USDT")
+    assert cancelled == ["bot-ord-1"]
+
+
+@pytest.mark.asyncio
+async def test_reduce_only_never_closes_beyond_bot_own_position() -> None:
+    bot_id = uuid.uuid4()
+    tenant_id = uuid.uuid4()
+    user_id = uuid.uuid4()
+    acc_id = uuid.uuid4()
+    bot = SimpleNamespace(
+        id=bot_id,
+        tenant_id=tenant_id,
+        user_id=user_id,
+        exchange_account_id=acc_id,
+        exchange="okx",
+        environment="live",
+        market_type="linear_perp",
+        symbol="BTC/USDT:USDT",
+        strategy_code="ai_autopilot_trader",
+        strategy_params={},
+        allocated_equity_usdt=Decimal("100"),
+        status="running",
+    )
+    pol = RiskPolicy.from_mode(TradingMode.STEADY, allowed_strategies=("ai_autopilot_trader",))
+    gw = BotExecutionGateway(
+        shield=LynxShield(signing_secret="test-reduce-guard-32bytes-valid!"),
+        policy=pol,
+        environment=AccountEnvironment.LIVE,
+        bot_id=str(bot_id),
+    )
+    ctx = CoreStrategyContext(
+        bot_id=str(bot_id),
+        tenant_id=str(tenant_id),
+        user_id=str(user_id),
+        credential_id=str(acc_id),
+        exchange=ExchangeId.OKX,
+        environment=AccountEnvironment.LIVE,
+        market_type=MarketType.LINEAR_PERP,
+        symbols=["BTC/USDT:USDT"],
+        strategy_key="ai_autopilot_trader",
+        allocated_capital=Decimal("100"),
+        leverage=Decimal("3"),
+    )
+    rt = BotInstanceRuntime(
+        bot=bot,  # type: ignore[arg-type]
+        strategy=AiAutopilotTraderStrategy(),
+        ctx=ctx,
+        gateway=gw,
+        pnl_tracker=BotPnlTracker(
+            bot_id=bot_id,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            exchange="okx",
+            env="live",
+            allocated_capital=Decimal("100"),
+        ),
+        policy=pol,
+        environment=AccountEnvironment.LIVE,
+    )
+    # Bot owns 0 BTC (user might have manual BTC position on exchange) -> must reject cleanly
+    intent = _make_intent(
+        market_type=MarketType.LINEAR_PERP,
+        side=OrderSide.SELL,
+        order_type=OrderType.MARKET,
+        qty=Decimal("0.2"),
+        price=Decimal("45000"),
+        ref_px=Decimal("45000"),
+        reduce_only=True,
+    )
+    out = await rt.handle_submitted_intent(intent)
+    assert out.approved is False
+    assert out.risk_result.rule_code == "BOT_ALREADY_FLAT"

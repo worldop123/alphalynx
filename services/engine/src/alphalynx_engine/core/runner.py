@@ -178,6 +178,26 @@ class BotInstanceRuntime:
 
     async def handle_submitted_intent(self, intent: OrderIntent) -> GatewayDispatchOutcome:
         """策略提交下单意图的唯一回调：强制过 Lynx Shield、执行并持久化订单/成交。"""
+        # 严禁平仓越界影响到用户手工持仓：reduce_only 严格钳位在本机器人自有持仓数量内
+        if intent.reduce_only and intent.quantity > ZERO:
+            own_pos_abs = abs(self.ctx.get_position(intent.symbol))
+            if own_pos_abs <= ZERO:
+                out = GatewayDispatchOutcome(
+                    approved=False,
+                    risk_result=RiskEvaluationResult(
+                        decision=RiskDecision.REJECTED,
+                        rule_code="BOT_ALREADY_FLAT",
+                        severity=RiskEventSeverity.INFO,
+                        reason="本机器人自有持仓已归零，已跳过平仓指令以隔离保护外部手工仓位",
+                        adjusted_intent=intent,
+                    ),
+                    order_event=None,
+                    fill_event=None,
+                )
+                self._pending_outcomes.append(out)
+                return out
+            if intent.quantity > own_pos_abs:
+                intent = replace(intent, quantity=own_pos_abs)
         # 预算硬上限保护：禁止单个机器人（尤其现货定投/网格或小资金实盘）超配占用共享钱包资金
         if not intent.reduce_only and intent.reference_price > ZERO and intent.quantity > ZERO:
             is_spot_mkt = str(self.bot.market_type or "").strip().lower() == "spot"
@@ -717,7 +737,20 @@ class BotWorkerManager:
         self._ring = ConsistentHashRing([worker_id])
         self._runtimes: dict[str, BotInstanceRuntime] = {}
         self._locks: dict[str, RedisDistributedLock] = {}
+        self._shared_adapters: dict[str, ExchangeAdapter] = {}
         self._cmd_cursor = "0-0"
+
+    async def _release_adapter_if_unused(self, adapter: ExchangeAdapter | None) -> None:
+        if adapter is None or self._adapter_override is not None:
+            return
+        for rt in self._runtimes.values():
+            if rt.adapter is adapter:
+                return
+        for k, cached in list(self._shared_adapters.items()):
+            if cached is adapter:
+                self._shared_adapters.pop(k, None)
+        with contextlib.suppress(Exception):
+            await adapter.close()
 
     @staticmethod
     def _account_scope_key(bot: Bot) -> str:
@@ -782,25 +815,39 @@ class BotWorkerManager:
         runtime: BotInstanceRuntime,
         *,
         pause_on_conflict: bool = True,
+        account_snapshot_cache: dict[str, tuple[list[Any], list[Any], list[Any], list[Any], dict[str, Any]]] | None = None,
     ) -> ReconcileReport:
-        """基于交易所唯一数据源执行双层账本对账：归因成交/账单 + 外部手动冲突拦截。"""
+        """基于交易所唯一数据源执行双层账本对账：归因成交/账单 + 外部手动冲突拦截（共享同账户单轮快照缓存降载）。"""
         bot_id = str(runtime.bot.id)
         if runtime.environment == AccountEnvironment.SHADOW or runtime.adapter is None:
             return ReconcileReport(bot_id=bot_id, order_diffs=0, missing_fills_recovered=0)
 
-        ex_orders, ex_positions, ex_trades, ex_bills = await asyncio.gather(
-            fetch_all_open_orders_compat(runtime.adapter),
-            runtime.adapter.fetch_positions(),
-            runtime.adapter.fetch_my_trades(limit=100),
-            fetch_account_bills_compat(runtime.adapter, limit=100),
-        )
+        scope_key = self._account_scope_key(runtime.bot)
+        cached_snap = account_snapshot_cache.get(scope_key) if account_snapshot_cache is not None else None
         is_spot_bot = str(runtime.bot.market_type or "").strip().lower() == "spot"
-        markets_map: dict[str, Any] = {}
-        if not is_spot_bot and hasattr(runtime.adapter, "load_markets"):
-            with contextlib.suppress(Exception):
-                loaded = await runtime.adapter.load_markets()
-                if isinstance(loaded, dict):
-                    markets_map = loaded
+        if cached_snap is not None:
+            ex_orders, ex_positions, ex_trades, ex_bills, markets_map = cached_snap
+        else:
+            ex_orders, ex_positions, ex_trades, ex_bills = await asyncio.gather(
+                fetch_all_open_orders_compat(runtime.adapter),
+                runtime.adapter.fetch_positions(),
+                runtime.adapter.fetch_my_trades(limit=100),
+                fetch_account_bills_compat(runtime.adapter, limit=100),
+            )
+            markets_map = {}
+            if hasattr(runtime.adapter, "load_markets"):
+                with contextlib.suppress(Exception):
+                    loaded = await runtime.adapter.load_markets()
+                    if isinstance(loaded, dict):
+                        markets_map = loaded
+            if account_snapshot_cache is not None:
+                account_snapshot_cache[scope_key] = (
+                    ex_orders,
+                    ex_positions,
+                    ex_trades,
+                    ex_bills,
+                    markets_map,
+                )
 
         def _ct_mult(sym: str) -> Decimal:
             if is_spot_bot or not markets_map:
@@ -1135,7 +1182,8 @@ class BotWorkerManager:
                             runtime.bot.status = target_bot.status
                             paused_for_conflict = True
 
-                # 5. 启动/接管幽灵仓位修复：仅当同账户下没有任何兄弟机器人认领该仓位且本机器人空仓时才补齐
+                # 5. 崩溃孤儿仓位精准恢复：严格要求本机器人历史上曾对该标的发过单 (pk in own_order_keys)，
+                # 绝不把用户在交易所 App 手动下的仓位当作“幽灵仓位”接管！
                 if not is_spot_bot and not paused_for_conflict:
                     ex_pos_map: dict[str, Decimal] = {}
                     ex_entry_map: dict[str, Decimal] = {}
@@ -1148,7 +1196,6 @@ class BotWorkerManager:
                         )
                         ex_pos_map[pos.symbol] = ex_pos_map.get(pos.symbol, ZERO) + signed
                         ex_entry_map[pos.symbol] = pos.entry_price
-                    primary_key = symbol_match_key(runtime.bot.symbol or "")
                     own_order_keys = {symbol_match_key(o.symbol) for o in all_bot_orders}
                     shared_primary_sib_keys = {
                         symbol_match_key(sb.symbol or "")
@@ -1157,7 +1204,7 @@ class BotWorkerManager:
                     }
                     for sym, ex_qty in ex_pos_map.items():
                         pk = symbol_match_key(sym)
-                        if pk != primary_key and pk not in own_order_keys:
+                        if pk not in own_order_keys:
                             continue
                         if pk in shared_primary_sib_keys and pk not in own_order_keys:
                             continue
@@ -1369,8 +1416,9 @@ class BotWorkerManager:
         )
 
     async def reconcile_all_active_bots(self) -> list[ReconcileReport]:
-        """运行期周期性全量对账全部托管中的实盘与官方模拟盘机器人。"""
+        """运行期周期性全量对账全部托管中的实盘与官方模拟盘机器人（同账户共用单轮快照缓存）。"""
         reports: list[ReconcileReport] = []
+        snap_cache: dict[str, tuple[list[Any], list[Any], list[Any], list[Any], dict[str, Any]]] = {}
         for runtime in list(self._runtimes.values()):
             if runtime.environment == AccountEnvironment.SHADOW or runtime.adapter is None:
                 continue
@@ -1379,6 +1427,7 @@ class BotWorkerManager:
             rep = await self._reconcile_single_bot_truth(
                 runtime,
                 pause_on_conflict=(runtime.environment == AccountEnvironment.LIVE),
+                account_snapshot_cache=snap_cache,
             )
             reports.append(rep)
             if rep.paused_for_conflict:
@@ -1466,9 +1515,13 @@ class BotWorkerManager:
                             if db_bot is not None:
                                 db_bot.exchange_account_id = acc.id
                             bot.exchange_account_id = acc.id
-                        adapter = await ExchangeAdapterFactory.from_encrypted_account(
-                            acc, decryptor=self._decryptor, bot_id=bot_id
-                        )
+                        acct_pool_key = f"acct:{acc.id}"
+                        adapter = self._shared_adapters.get(acct_pool_key)
+                        if adapter is None:
+                            adapter = await ExchangeAdapterFactory.from_encrypted_account(
+                                acc, decryptor=self._decryptor, bot_id=bot_id
+                            )
+                            self._shared_adapters[acct_pool_key] = adapter
 
             gateway = BotExecutionGateway(
                 shield=self._shield,
@@ -1476,6 +1529,7 @@ class BotWorkerManager:
                 environment=env,
                 adapter=adapter,
                 shadow_broker=shadow_broker,
+                bot_id=bot_id,
             )
             pnl_tracker = BotPnlTracker(
                 bot_id=bot_id,
@@ -1603,9 +1657,7 @@ class BotWorkerManager:
 
             rep = await self.reconcile_bot_on_start(runtime)
             if rep.paused_for_conflict:
-                if adapter is not None and self._adapter_override is None:
-                    with contextlib.suppress(Exception):
-                        await adapter.close()
+                await self._release_adapter_if_unused(adapter)
                 await lock.release()
                 return None
 
@@ -1627,9 +1679,7 @@ class BotWorkerManager:
             self._locks[bot_id] = lock
             return runtime
         except Exception:
-            if adapter is not None and self._adapter_override is None:
-                with contextlib.suppress(Exception):
-                    await adapter.close()
+            await self._release_adapter_if_unused(adapter)
             await lock.release()
             raise
 
@@ -1655,8 +1705,7 @@ class BotWorkerManager:
                         runtime.bot.status = db_bot.status
             elif BotStateMachine.can_transition(runtime.bot.status, BotStatus.STOPPED):
                 await BotStateMachine.transition(runtime.bot, BotStatus.STOPPED, reason=reason)
-            if runtime.adapter is not None and self._adapter_override is None:
-                await runtime.adapter.close()
+            await self._release_adapter_if_unused(runtime.adapter)
         finally:
             if lock is not None:
                 await lock.release()

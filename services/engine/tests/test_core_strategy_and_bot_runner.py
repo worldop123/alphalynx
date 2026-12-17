@@ -496,7 +496,26 @@ async def test_multi_worker_crash_failover_ghost_position_and_commands(tmp_path:
     )
     policy = RiskPolicy.from_mode(TradingMode.STEADY)
 
-    # 交易所存在一笔本地未记录的“幽灵仓位”与未记录挂单
+    # 交易所存在一笔崩溃前本机器人已委托、但成交尚未落库的恢复仓位（必须有本机器人下单记录才会恢复，不接管用户手工单）
+    async with sf() as session, session.begin():
+        session.add(
+            BotOrder(
+                tenant_id=bot.tenant_id,
+                user_id=bot.user_id,
+                bot_id=bot.id,
+                exchange="okx",
+                env="demo",
+                exchange_order_id="pre-crash-ord-1",
+                client_order_id=f"ALX{str(bot.id).replace('-', '')[:8]}precrash1",
+                symbol="BTC/USDT:USDT",
+                side="buy",
+                order_type="market",
+                price=Decimal("70000"),
+                amount=Decimal("0.3"),
+                filled=Decimal("0"),
+                status="open",
+            )
+        )
     mock_adapter = AsyncMock()
     mock_adapter.fetch_open_orders.return_value = []
     mock_adapter.fetch_my_trades.return_value = []

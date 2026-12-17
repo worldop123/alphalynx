@@ -23,6 +23,7 @@ from alphalynx_engine.ai.client import (
     OpenAICompatibleLLMClient,
 )
 from alphalynx_engine.ai.context_builder import StructuredMarketSummary
+from alphalynx_engine.ai.master_playbook import CORE_MASTERS_WISDOM
 from alphalynx_engine.core.events import AISignalEvent
 from alphalynx_engine.risk.models import AccountRiskSnapshot, OrderIntent, RiskPolicy
 from alphalynx_engine.risk.shield import LynxShield
@@ -73,7 +74,9 @@ DEFAULT_PROMPT_TEMPLATES: dict[str, tuple[str, str]] = {
     "chief_decision_officer": (
         "首席决策官（deepseek-reasoner）：汇总四位专家意见输出最终 JSON 建议",
         (
-            "你是 AlphaLynx 首席决策官。综合四位专家观点，严格只输出合法 JSON："
+            "你是 AlphaLynx 首席决策官。"
+            f"{CORE_MASTERS_WISDOM}"
+            "综合四位专家观点并按现货/合约/期权市场属性严格决策，只输出合法 JSON："
             '{"action":"open_long|open_short|close|hold|adjust",'
             '"symbol":"交易对","confidence":0.0-1.0,"size_pct":0-100,'
             '"stop_loss":数值或null,"take_profit":数值或null,'

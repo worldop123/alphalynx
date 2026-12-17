@@ -18,6 +18,7 @@ from alphalynx_shared.enums import AccountEnvironment, MarketType, OrderSide, Or
 from alphalynx_shared.types import HUNDRED, ONE, ZERO
 from pydantic import BaseModel, Field
 
+from alphalynx_engine.ai.master_playbook import get_playbook_for_market
 from alphalynx_engine.core.events import BarEvent, FillEvent, TickEvent
 from alphalynx_engine.core.strategy import BaseStrategy, StrategyMetadata
 from alphalynx_engine.quant.lightweight_model import (
@@ -362,8 +363,10 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
         dir_edge_bps = expected_bps * dir_sign
         dir_bias = "偏多" if signal_score >= 0 else "偏空"
         atr_bps = max(vol_cur * 10000.0, abs(ret_4) * 25.0)
+        mkt_name = self.ctx.market_type.value
+        playbook_tip = get_playbook_for_market(mkt_name)
         prompt = (
-            f"实盘标的={symbol} 现价={close_px} 当前可用净值={self.ctx.equity_usdt:.2f}U 杠杆={self.ctx.leverage}x "
+            f"市场={mkt_name} 实盘标的={symbol} 现价={close_px} 当前可用净值={self.ctx.equity_usdt:.2f}U 杠杆={self.ctx.leverage}x "
             f"允许做空={can_short}\n"
             f"当前持仓={cur_pos} 持仓K线={held_bars} 当前浮盈率={float(cur_roi)*100:+.2f}%\n"
             f"近4根涨跌={ret_4:+.2f}% 近24根涨跌={ret_24:+.2f}% 单K波动(ATR)={atr_bps:.1f}bps ({vol_cur*100:.2f}%)\n"
@@ -378,11 +381,12 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
                     {
                         "role": "system",
                         "content": (
-                            "你是实盘合约交易主决策官，负责为小资金复利增长把关，避免无序磨损。"
-                            "注意：自研信号正在练级中，其中signal_score与顺向预期边际(已按做多/做空方向对齐，正值即表示该方向有利可图)。"
-                            "OKX合约Maker双边手续费约4bps、Taker双边约10bps；当近4根/24根结构出现清晰顺势延续或超跌反转机会，"
-                            "且单K波动空间(ATR)>=20bps足以覆盖手续费、可设定紧凑止损时，可果断给出BUY(做多)或SELL(做空)(置信度>=0.60)；"
-                            "仅当横盘无序波动时给HOLD；持仓已有盈利且动能转弱可果断CLOSE收割。只返回JSON。"
+                            "你是 AlphaLynx 实盘全自动交易主决策官，负责为小资金复利增长把关。\n"
+                            f"{playbook_tip}\n"
+                            "决策规则：自研信号正在练级中，其中signal_score与顺向预期边际(已按做多/做空方向对齐，正值即表示该方向有利可图)。"
+                            "OKX合约Maker双边手续费约4bps、Taker双边约10bps；当近4根/24根结构出现清晰顺势延续、关键突破或恐慌超跌企稳机会，"
+                            "且单K波动空间(ATR)>=20bps足以覆盖手续费、可设定紧凑止损时，果断给出BUY(做多)或SELL(做空)(置信度>=0.60)；"
+                            "仅当横盘无序波动时给HOLD；持仓已有盈利且动能转弱或情绪极端时果断CLOSE收割。只返回JSON。"
                         ),
                     },
                     {"role": "user", "content": prompt},
