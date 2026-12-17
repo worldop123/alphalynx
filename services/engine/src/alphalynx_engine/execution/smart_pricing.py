@@ -292,6 +292,16 @@ def compute_smart_order_pricing(
     band_low = _quantize_price(max(tick, mid * Decimal("0.988")), tick)
     band_high = _quantize_price(mid * Decimal("1.012"), tick)
     raw_px = intent.price if intent.price is not None and intent.price > ZERO else (best_bid if is_buy else best_ask)
+    if intent.reduce_only and is_emergency and chase_attempt >= 1:
+        return SmartPricingDecision(
+            order_type=OrderType.MARKET,
+            price=mid,
+            adjusted=True,
+            reason_zh="平仓/风控单追价升级为市价单确保立即平仓成交",
+            best_bid=best_bid,
+            best_ask=best_ask,
+            spread_bps=spread_bps,
+        )
     if chase_attempt >= 2:
         # 第2次及以上追价仍未成交（>90s）：直接锚定对手盘一档（买对卖一、卖对买一）完成撮合，避免无限挂空
         target = _quantize_price(best_ask if is_buy else best_bid, tick)

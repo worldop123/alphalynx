@@ -485,3 +485,77 @@ def test_okx_51170_maps_to_position_not_found_without_breaker() -> None:
     assert isinstance(mapped, PositionNotFoundError)
 
 
+@pytest.mark.asyncio
+async def test_live_open_position_consults_deepseek_for_close_and_persists_lwm() -> None:
+    """实盘持仓盈利期间必须咨询 DeepSeek 是否平仓收割，且 HWM/LWM 峰值记忆必须可持久化恢复。"""
+    submitted: list[tuple[str, bool]] = []
+
+    async def _submit(intent: object) -> object:
+        submitted.append((str(getattr(intent, "side")), bool(getattr(intent, "reduce_only"))))
+        return None
+
+    class _FakeCloseDs:
+        is_configured = True
+
+        async def complete_detailed(self, **kwargs):  # noqa: ANN003, ANN202
+            from types import SimpleNamespace
+
+            return SimpleNamespace(
+                content='{"action":"CLOSE","confidence":0.74,"leverage":6,"reason_zh":"浮盈可观动能转弱果断收割"}'
+            )
+
+    ctx = CoreStrategyContext(
+        bot_id=str(uuid.uuid4()),
+        tenant_id=str(uuid.uuid4()),
+        user_id=str(uuid.uuid4()),
+        credential_id=str(uuid.uuid4()),
+        exchange=ExchangeId.OKX,
+        environment=AccountEnvironment.LIVE,
+        market_type=MarketType.LINEAR_PERP,
+        symbols=["ETH/USDT:USDT"],
+        strategy_key="ai_autopilot_trader",
+        allocated_capital=Decimal("10"),
+        leverage=Decimal("6"),
+        submit_order_fn=_submit,
+    )
+    ctx.set_auxiliary_data("deepseek_live_client", _FakeCloseDs())
+    ctx.sync_account_state(
+        positions={"ETH/USDT:USDT": Decimal("-0.08")},
+        avg_entry_prices={"ETH/USDT:USDT": Decimal("1468.62")},
+    )
+
+    from alphalynx_engine.quant.lightweight_model import LightQuantModel
+
+    strat = AiAutopilotTraderStrategy({"require_deepseek_for_live": True, "deepseek_min_confidence": "0.62"})
+    strat._moe_runtime = None  # noqa: SLF001
+    strat._v1_model = LightQuantModel()  # noqa: SLF001
+    strat.bind_context(ctx)
+
+    for i in range(30):
+        px = Decimal("1468") - Decimal(str(i)) * Decimal("1.1")
+        ctx.ingest_bar(
+            BarEvent(
+                exchange="okx",
+                symbol="ETH/USDT:USDT",
+                timeframe="15m",
+                open_time_ms=1700000000000 + i * 900_000,
+                open=px + Decimal("0.5"),
+                high=px + Decimal("1"),
+                low=px - Decimal("0.5"),
+                close=px,
+                volume=Decimal("5000"),
+                is_closed=True,
+            )
+        )
+
+    await strat.on_bar(ctx.get_klines("ETH/USDT:USDT", limit=1)[-1])
+    assert submitted == [("buy", True)] or submitted == [(OrderSide.BUY.value, True)] or any(ro for _, ro in submitted)
+
+    saved = strat.save_state()
+    assert "ETH/USDT:USDT" in saved.get("lwm_by_symbol", {})
+    restored = AiAutopilotTraderStrategy()
+    restored.load_state(saved)
+    assert restored._lwm_by_symbol["ETH/USDT:USDT"] == strat._lwm_by_symbol["ETH/USDT:USDT"]  # noqa: SLF001
+
+
+

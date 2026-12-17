@@ -260,10 +260,16 @@ class BotExecutionGateway:
                 with contextlib.suppress(Exception):
                     mkts_pre = await self._adapter.load_markets()
                     if isinstance(mkts_pre, dict) and intent.symbol in mkts_pre:
-                        tick_sz = mkts_pre[intent.symbol].price_tick
-            if ob_now is None and not (intent.metadata or {}).get("disable_smart_pricing"):
+                        mkt_obj = mkts_pre[intent.symbol]
+                        tick_sz = getattr(mkt_obj, "tick_size", None) or getattr(
+                            mkt_obj, "price_tick", None
+                        )
+            ob_fetcher = getattr(self._adapter, "fetch_order_book", None) or getattr(
+                self._adapter, "fetch_orderbook", None
+            )
+            if ob_now is None and callable(ob_fetcher) and not (intent.metadata or {}).get("disable_smart_pricing"):
                 with contextlib.suppress(Exception):
-                    ob_now = await self._adapter.fetch_orderbook(intent.symbol, limit=5)
+                    ob_now = await ob_fetcher(intent.symbol, limit=5)
 
         if ob_now is not None:
             chase_n = int((intent.metadata or {}).get("chase_attempt") or 0)

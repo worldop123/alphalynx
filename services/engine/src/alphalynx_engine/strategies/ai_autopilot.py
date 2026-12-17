@@ -302,7 +302,7 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
                 self._reflection["last_thought_zh"] = (
                     f"{symbol} 多单触发{reason_tag}（净收益率 {float(ret)*100:+.2f}%，峰值 {float(gain_hwm)*100:+.2f}%）"
                 )
-                await self.ctx.close_position(symbol)
+                await self.ctx.close_position(symbol, urgent=True, reason=reason_tag)
                 self._hwm_by_symbol.pop(symbol, None)
                 self._hold_bars_by_symbol[symbol] = 0
                 self._cooldown_until_bar[symbol] = (
@@ -334,7 +334,7 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
                 self._reflection["last_thought_zh"] = (
                     f"{symbol} 空单触发{reason_tag}（净收益率 {float(ret)*100:+.2f}%，峰值 {float(gain_lwm)*100:+.2f}%）"
                 )
-                await self.ctx.close_position(symbol)
+                await self.ctx.close_position(symbol, urgent=True, reason=reason_tag)
                 self._lwm_by_symbol.pop(symbol, None)
                 self._hold_bars_by_symbol[symbol] = 0
                 self._cooldown_until_bar[symbol] = (
@@ -582,13 +582,13 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
                 # 1. 方向反转离场
                 if cur_pos > ZERO and adjusted_prob_up <= 0.44 and pred.signal_score <= -rev_sig:
                     self._reflection["last_thought_zh"] = f"{event.symbol} 多头信号转空 ({pred.signal_score:.1f})，主动平仓"
-                    await self.ctx.close_position(event.symbol)
+                    await self.ctx.close_position(event.symbol, urgent=True, reason="多头信号反转")
                     self._hold_bars_by_symbol[event.symbol] = 0
                     self._cooldown_until_bar[event.symbol] = bar_idx + self.params.cooldown_bars
                     return
                 elif cur_pos < ZERO and adjusted_prob_up >= 0.56 and pred.signal_score >= rev_sig:
                     self._reflection["last_thought_zh"] = f"{event.symbol} 空头信号转多 ({pred.signal_score:.1f})，主动平仓"
-                    await self.ctx.close_position(event.symbol)
+                    await self.ctx.close_position(event.symbol, urgent=True, reason="空头信号反转")
                     self._hold_bars_by_symbol[event.symbol] = 0
                     self._cooldown_until_bar[event.symbol] = bar_idx + self.params.cooldown_bars
                     return
@@ -601,7 +601,7 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
                         self._reflection["last_thought_zh"] = (
                             f"{event.symbol} 已有净利 {float(cur_roi)*100:+.2f}% 且预期边际衰减，AI 决定落袋收割"
                         )
-                        await self.ctx.close_position(event.symbol)
+                        await self.ctx.close_position(event.symbol, reason="动态落袋收割")
                         self._hold_bars_by_symbol[event.symbol] = 0
                         self._cooldown_until_bar[event.symbol] = bar_idx + self.params.cooldown_bars
                         return
@@ -612,10 +612,48 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
                         self._reflection["last_thought_zh"] = (
                             f"{event.symbol} 逆势浮亏 {float(cur_roi)*100:+.2f}% 且动能恶化，AI 提前跑路止损"
                         )
-                        await self.ctx.close_position(event.symbol)
+                        await self.ctx.close_position(event.symbol, urgent=True, reason="逆势止损")
                         self._hold_bars_by_symbol[event.symbol] = 0
                         self._cooldown_until_bar[event.symbol] = bar_idx + self.params.cooldown_bars
                         return
+            # 3. 实盘持仓同步咨询 DeepSeek 是否应该收割落袋（CLOSE）
+            local_live_ready_pos = bool(self.ctx.get_auxiliary_data("local_moe_live_ready", False))
+            if (
+                is_live_env
+                and (self.params.require_deepseek_for_live or not local_live_ready_pos)
+                and event.is_closed
+                and (cur_roi >= Decimal("0.006") or held >= max(2, eff_min_hold))
+            ):
+                ds_client = self.ctx.get_auxiliary_data("deepseek_live_client")
+                ds_hold_dec = await self._ask_deepseek_live_decision(
+                    ds_client=ds_client,
+                    symbol=event.symbol,
+                    close_px=event.close,
+                    closes=closes,
+                    prob_up=adjusted_prob_up,
+                    signal_score=float(pred.signal_score),
+                    expected_bps=float(pred.expected_return_bps),
+                    regime=str(pred.regime),
+                    vol_cur=vol_cur,
+                    cur_pos=cur_pos,
+                    cur_roi=cur_roi,
+                    held_bars=held,
+                    can_short=can_short,
+                )
+                if ds_hold_dec:
+                    h_act = str(ds_hold_dec.get("action") or "HOLD").strip().upper()
+                    h_conf = float(ds_hold_dec.get("confidence") or 0.0)
+                    h_reason = str(ds_hold_dec.get("reason_zh") or "")
+                    rev_act = (cur_pos > ZERO and h_act == "SELL") or (cur_pos < ZERO and h_act == "BUY")
+                    if (h_act == "CLOSE" or rev_act) and h_conf >= float(self.params.deepseek_min_confidence):
+                        if cur_roi >= Decimal("0.003") or rev_act or cur_roi <= Decimal("-0.007"):
+                            self._reflection["last_thought_zh"] = (
+                                f"{event.symbol} DeepSeek 主决策建议平仓({h_act} 置信{h_conf:.2f} 浮盈{float(cur_roi)*100:+.2f}%)：{h_reason}"
+                            )
+                            await self.ctx.close_position(event.symbol, urgent=(cur_roi < ZERO), reason=h_reason or "DeepSeek主动收割")
+                            self._hold_bars_by_symbol[event.symbol] = 0
+                            self._cooldown_until_bar[event.symbol] = bar_idx + self.params.cooldown_bars
+                            return
 
         local_live_ready = bool(self.ctx.get_auxiliary_data("local_moe_live_ready", False))
         use_deepseek_primary = is_live_env and (
@@ -982,6 +1020,8 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
             "halt_new_longs_on_news": self.params.halt_new_longs_on_news,
             "self_reflection": dict(self._reflection),
             "hold_bars_by_symbol": dict(self._hold_bars_by_symbol),
+            "hwm_by_symbol": {k: str(v) for k, v in self._hwm_by_symbol.items()},
+            "lwm_by_symbol": {k: str(v) for k, v in self._lwm_by_symbol.items()},
         }
 
     def load_state(self, state: dict[str, Any]) -> None:
@@ -993,5 +1033,17 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
             for k, v in state["hold_bars_by_symbol"].items():
                 try:
                     self._hold_bars_by_symbol[str(k)] = int(v)
+                except Exception:
+                    pass
+        if isinstance(state.get("hwm_by_symbol"), dict):
+            for k, v in state["hwm_by_symbol"].items():
+                try:
+                    self._hwm_by_symbol[str(k)] = Decimal(str(v))
+                except Exception:
+                    pass
+        if isinstance(state.get("lwm_by_symbol"), dict):
+            for k, v in state["lwm_by_symbol"].items():
+                try:
+                    self._lwm_by_symbol[str(k)] = Decimal(str(v))
                 except Exception:
                     pass

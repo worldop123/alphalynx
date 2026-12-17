@@ -380,18 +380,30 @@ class CoreStrategyContext:
         self._submitted_intents.append(intent)
         return intent
 
-    async def close_position(self, symbol: str) -> Any:
+    async def close_position(
+        self,
+        symbol: str,
+        *,
+        urgent: bool = False,
+        reason: str | None = None,
+    ) -> Any:
         """市价全平指定交易对当前持仓（强制 reduce_only=True 并走风控网关）。"""
         qty = self.get_position(symbol)
         if qty == ZERO:
             return None
         close_side = OrderSide.SELL if qty > ZERO else OrderSide.BUY
+        meta: dict[str, Any] = {}
+        if urgent:
+            meta["urgent"] = True
+        if reason:
+            meta["reason"] = reason
         return await self.submit_order(
             symbol=symbol,
             side=close_side,
             order_type=OrderType.MARKET,
             quantity=abs(qty),
             reduce_only=True,
+            metadata=meta or None,
         )
 
     async def cancel_all(self, symbol: str | None = None) -> Any:

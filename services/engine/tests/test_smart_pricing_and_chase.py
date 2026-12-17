@@ -404,3 +404,141 @@ async def test_reduce_only_never_closes_beyond_bot_own_position() -> None:
     out = await rt.handle_submitted_intent(intent)
     assert out.approved is False
     assert out.risk_result.rule_code == "BOT_ALREADY_FLAT"
+
+
+@pytest.mark.asyncio
+async def test_ccxt_adapter_fetch_order_book_and_max_3_entry_chases() -> None:
+    """真实 CcxtAdapter 只有 fetch_order_book + tick_size：追价必须拿新盘口且入场最多追3次。"""
+    cancelled_ids: list[str] = []
+    created_requests: list[object] = []
+
+    class _RealShapedAdapter:
+        async def cancel_order(self, order_id: str, symbol: str, *, client_order_id=None):  # noqa: ANN001, ANN202
+            cancelled_ids.append(order_id)
+            return None
+
+        async def fetch_order_book(self, symbol: str, *, limit: int = 20):  # noqa: ANN001, ANN202
+            return SimpleNamespace(
+                bids=[SimpleNamespace(price=Decimal("0.7605"), amount=Decimal("1000"))],
+                asks=[SimpleNamespace(price=Decimal("0.7606"), amount=Decimal("1000"))],
+            )
+
+        async def load_markets(self):  # noqa: ANN202
+            return {
+                "XRP/USDT:USDT": SimpleNamespace(
+                    contract_size=Decimal("1"),
+                    tick_size=Decimal("0.0001"),
+                )
+            }
+
+        async def create_order(self, req):  # noqa: ANN001, ANN202
+            created_requests.append(req)
+            now = datetime.now(UTC)
+            return OrderInfo(
+                order_id=f"chase-{len(created_requests)}",
+                client_order_id=req.client_order_id,
+                symbol=req.symbol,
+                side=req.side,
+                order_type="limit",
+                status="open",
+                amount=req.amount,
+                filled=Decimal("0"),
+                remaining=req.amount,
+                price=req.price,
+                average_price=None,
+                stop_price=None,
+                created_at=now,
+                updated_at=now,
+                raw={},
+            )
+
+    bot_id = uuid.uuid4()
+    tenant_id = uuid.uuid4()
+    user_id = uuid.uuid4()
+    acc_id = uuid.uuid4()
+    bot = SimpleNamespace(
+        id=bot_id,
+        tenant_id=tenant_id,
+        user_id=user_id,
+        exchange_account_id=acc_id,
+        exchange="okx",
+        environment="live",
+        market_type="linear_perp",
+        symbol="XRP/USDT:USDT",
+        strategy_code="ai_autopilot_trader",
+        strategy_params={"stop_loss_pct": "1.5"},
+        allocated_equity_usdt=Decimal("10"),
+        status="running",
+    )
+    adapter = _RealShapedAdapter()
+    pol = RiskPolicy.from_mode(TradingMode.AGGRESSIVE, allowed_strategies=("ai_autopilot_trader",), max_leverage=Decimal("15"))
+    gw = BotExecutionGateway(
+        shield=LynxShield(signing_secret="test-real-shaped-chase-32bytes!"),
+        policy=pol,
+        environment=AccountEnvironment.LIVE,
+        adapter=adapter,  # type: ignore[arg-type]
+        bot_id=str(bot_id),
+    )
+    ctx = CoreStrategyContext(
+        bot_id=str(bot_id),
+        tenant_id=str(tenant_id),
+        user_id=str(user_id),
+        credential_id=str(acc_id),
+        exchange=ExchangeId.OKX,
+        environment=AccountEnvironment.LIVE,
+        market_type=MarketType.LINEAR_PERP,
+        symbols=["XRP/USDT:USDT"],
+        strategy_key="ai_autopilot_trader",
+        allocated_capital=Decimal("10"),
+        leverage=Decimal("8"),
+    )
+    rt = BotInstanceRuntime(
+        bot=bot,  # type: ignore[arg-type]
+        strategy=AiAutopilotTraderStrategy(),
+        ctx=ctx,
+        gateway=gw,
+        pnl_tracker=BotPnlTracker(
+            bot_id=bot_id,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            exchange="okx",
+            env="live",
+            allocated_capital=Decimal("10"),
+        ),
+        policy=pol,
+        environment=AccountEnvironment.LIVE,
+        adapter=adapter,  # type: ignore[arg-type]
+    )
+    mgr = BotWorkerManager(
+        worker_id="w-chase-2",
+        redis_client=SimpleNamespace(),  # type: ignore[arg-type]
+        session_factory=None,
+        decryptor=SimpleNamespace(),  # type: ignore[arg-type]
+        shield=LynxShield(signing_secret="test-mgr-chase-32bytes-secret!"),
+    )
+    stale_time = datetime.now(UTC) - timedelta(seconds=60)
+    eo = SimpleNamespace(
+        order_id="old-xrp-1",
+        client_order_id="ALX-xrp-1",
+        symbol="XRP/USDT:USDT",
+        side=OrderSide.SELL,
+        order_type="post_only",
+        amount=Decimal("15"),
+        filled=Decimal("0"),
+        remaining=Decimal("15"),
+        price=Decimal("0.7727"),
+        reduce_only=False,
+        created_at=stale_time,
+    )
+    # Chase 1 -> must reprice down from 0.7727 to 0.7605 (real best_bid) instead of staying stuck at 0.7727
+    chased = await mgr._chase_stale_bot_orders(rt, [eo])  # noqa: SLF001
+    assert chased == 1
+    assert len(created_requests) == 1
+    assert Decimal(str(getattr(created_requests[0], "price"))) == Decimal("0.7605")
+
+    # Chase 4 -> exceeds max 3 entry chases, must cancel and NOT re-hang
+    rt._order_chase_counts["XRP/USDT:USDT"] = 3  # noqa: SLF001
+    chased_4 = await mgr._chase_stale_bot_orders(rt, [eo])  # noqa: SLF001
+    assert chased_4 == 1
+    assert len(created_requests) == 1  # No new order placed!
+

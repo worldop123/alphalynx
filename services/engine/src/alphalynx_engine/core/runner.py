@@ -626,7 +626,7 @@ class BotInstanceRuntime:
                     if hit_reason is not None:
                         self._closing_symbols.add(event.symbol)
                         try:
-                            await self.ctx.close_position(event.symbol)
+                            await self.ctx.close_position(event.symbol, urgent=True, reason=hit_reason)
                             self._active_tp_sl.pop(event.symbol, None)
                             await self._write_log("INFO", f"{event.symbol} {hit_reason}")
                         finally:
@@ -1368,21 +1368,49 @@ class BotWorkerManager:
                             row.status = "canceled"
 
             chase_n = runtime._order_chase_counts.get(eo.symbol, 0) + 1
+            # 开仓限价/Post-Only 最多追价 3 次（~3分钟）；超时仍未成交说明窗口已过，自动撤单释放保证金等下次机会
+            if not eo.reduce_only and chase_n > 3:
+                runtime._order_chase_counts.pop(eo.symbol, None)
+                await runtime._write_log(
+                    "INFO",
+                    f"[{eo.symbol}] 入场委托追价 3 次仍未成交，已自动撤单释放保证金，等待下一轮优质信号",
+                )
+                chased += 1
+                continue
+
             runtime._order_chase_counts[eo.symbol] = chase_n
             ref_px = eo.price or ZERO
-            with contextlib.suppress(Exception):
-                ob = await runtime.adapter.fetch_orderbook(eo.symbol, limit=5)
-                if ob.bids and ob.asks:
-                    runtime.ctx.ingest_orderbook(
-                        OrderBookEvent(
-                            exchange=runtime.bot.exchange,
-                            symbol=eo.symbol,
-                            bids=tuple((b.price, b.amount) for b in ob.bids[:10]),
-                            asks=tuple((a.price, a.amount) for a in ob.asks[:10]),
-                            ts_ms=now_ms,
+            ob_fetcher = getattr(runtime.adapter, "fetch_order_book", None) or getattr(
+                runtime.adapter, "fetch_orderbook", None
+            )
+            if callable(ob_fetcher):
+                with contextlib.suppress(Exception):
+                    ob = await ob_fetcher(eo.symbol, limit=5)
+                    if ob.bids and ob.asks:
+                        b0_px = ob.bids[0].price if hasattr(ob.bids[0], "price") else ob.bids[0][0]
+                        a0_px = ob.asks[0].price if hasattr(ob.asks[0], "price") else ob.asks[0][0]
+                        runtime.ctx.ingest_orderbook(
+                            OrderBookEvent(
+                                exchange=runtime.bot.exchange,
+                                symbol=eo.symbol,
+                                bids=tuple(
+                                    (
+                                        b.price if hasattr(b, "price") else b[0],
+                                        b.amount if hasattr(b, "amount") else b[1],
+                                    )
+                                    for b in ob.bids[:10]
+                                ),
+                                asks=tuple(
+                                    (
+                                        a.price if hasattr(a, "price") else a[0],
+                                        a.amount if hasattr(a, "amount") else a[1],
+                                    )
+                                    for a in ob.asks[:10]
+                                ),
+                                ts_ms=now_ms,
+                            )
                         )
-                    )
-                    ref_px = (ob.bids[0].price + ob.asks[0].price) / Decimal("2")
+                        ref_px = (b0_px + a0_px) / Decimal("2")
             if ref_px <= ZERO:
                 continue
 
