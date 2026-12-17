@@ -609,10 +609,15 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
         if use_deepseek_primary:
             if not event.is_closed:
                 return
+            want_dir_long = pred.signal_score >= pre_sig
+            want_dir_short = can_short and pred.signal_score <= -pre_sig
             trend_ok = (
-                (adjusted_prob_up >= pre_prob and pred.signal_score >= pre_sig and passes_causal_trend_filter(closes, is_long=True))
-                or (can_short and (1.0 - adjusted_prob_up) >= pre_prob and pred.signal_score <= -pre_sig and passes_causal_trend_filter(closes, is_long=False))
+                (want_dir_long and (not local_live_ready or adjusted_prob_up >= pre_prob) and passes_causal_trend_filter(closes, is_long=True))
+                or (want_dir_short and (not local_live_ready or (1.0 - adjusted_prob_up) >= pre_prob) and passes_causal_trend_filter(closes, is_long=False))
             )
+            # 强信号(|signal| >= 10)直接交由 DeepSeek 主决策，避免被本地短均线滞后误杀
+            if not trend_ok and abs(pred.signal_score) >= max(10.0, pre_sig * 1.8):
+                trend_ok = want_dir_long or want_dir_short
             if not trend_ok:
                 self._reflection["last_thought_zh"] = (
                     f"{event.symbol} 短线趋势过滤未放行（看涨概率 {adjusted_prob_up*100:.1f}% · 信号 {pred.signal_score:+.1f}），暂不开仓避免逆势磨损。"
