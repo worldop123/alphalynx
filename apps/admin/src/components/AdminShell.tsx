@@ -109,15 +109,16 @@ export function AdminShell({ children }: { children: ReactNode }): ReactElement 
     );
   }
 
-  // 安全门禁：未登录时显示登录门禁；已登录且正在拉取权限时不闪屏；仅在已绑定 2FA 时才要求二次核验
-  if (!isAuthenticated || !session2faVerified) {
-    if (isAuthenticated && isLoadingData) {
-      return (
-        <div className="flex min-h-screen items-center justify-center bg-[#0A0B0F] px-4 text-xs text-[var(--lynx-text-muted)]">
-          正在核验管理员会话权限...
-        </div>
-      );
-    }
+  // 安全门禁：未登录时显示登录门禁；会话恢复中显示核验中；仅当服务端确认已绑定 2FA 且未解锁时要求二次验证
+  if (isAuthenticated && !adminEmail && !dataError) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#0A0B0F] px-4 text-xs text-[var(--lynx-text-muted)]">
+        正在核验管理员会话权限...
+      </div>
+    );
+  }
+
+  if (!isAuthenticated || (totpEnabled && !session2faVerified)) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-[#0A0B0F] px-4 text-[var(--lynx-text)]">
         <div className="lynx-glass w-full max-w-md space-y-5 rounded-2xl border border-[#00E5FF]/30 p-6 shadow-2xl">
