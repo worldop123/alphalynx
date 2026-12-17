@@ -341,3 +341,52 @@ async def test_closed_trade_reinforcement_updates_online_model() -> None:
     )
     assert strat._v1_model.online_updates > before_updates  # noqa: SLF001
     assert "SOL/USDT:USDT" not in strat._entry_features_by_symbol  # noqa: SLF001
+
+
+def test_dynamic_leverage_adapts_to_volatility_and_conviction() -> None:
+    async def _submit(_intent):  # noqa: ANN001, ANN202
+        return None
+
+    ctx = CoreStrategyContext(
+        bot_id=str(uuid.uuid4()),
+        tenant_id=str(uuid.uuid4()),
+        user_id=str(uuid.uuid4()),
+        credential_id=str(uuid.uuid4()),
+        exchange=ExchangeId.OKX,
+        environment=AccountEnvironment.LIVE,
+        market_type=MarketType.LINEAR_PERP,
+        symbols=["SOL/USDT:USDT"],
+        strategy_key="ai_autopilot_trader",
+        allocated_capital=Decimal("10"),
+        leverage=Decimal("8"),
+        submit_order_fn=_submit,
+    )
+    strat = AiAutopilotTraderStrategy(
+        {"dynamic_leverage_enabled": True, "min_dynamic_leverage": "3", "max_dynamic_leverage": "15"}
+    )
+    strat.bind_context(ctx)
+
+    # 1. 低波趋势高置信顺风局 -> 应动态拉高至 11x~15x
+    high_lev = strat._compute_dynamic_leverage(  # noqa: SLF001
+        vol_cur=0.006,
+        regime="trending_up",
+        signal_score=40.0,
+        ds_conf=0.75,
+        ds_lev=14,
+        growth_ratio=Decimal("0.20"),
+    )
+    assert high_lev >= Decimal("12")
+    assert high_lev <= Decimal("15")
+
+    # 2. 高波动或连续亏损后 -> 必须自动大幅收紧杠杆至 3x~5x 保本
+    strat._reflection["loss_streak"] = 2  # noqa: SLF001
+    low_lev = strat._compute_dynamic_leverage(  # noqa: SLF001
+        vol_cur=0.032,
+        regime="high_volatility",
+        signal_score=15.0,
+        ds_conf=0.60,
+        ds_lev=10,
+        growth_ratio=Decimal("-0.08"),
+    )
+    assert low_lev <= Decimal("4")
+    assert low_lev >= Decimal("3")

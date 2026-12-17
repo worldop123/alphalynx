@@ -222,7 +222,7 @@ class BotInstanceRuntime:
                 if is_spot_mkt and intent.side == OrderSide.BUY:
                     budget_limit = max_cap
                 else:
-                    eff_lev = max(ONE, self.ctx.leverage)
+                    eff_lev = max(ONE, self.ctx.leverage, intent.leverage)
                     budget_limit = max_cap * eff_lev
                 new_notional = intent.quantity * intent.reference_price
                 if open_notional + new_notional > budget_limit * Decimal("1.02"):

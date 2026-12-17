@@ -297,6 +297,7 @@ class CoreStrategyContext:
         stop_loss_price: Decimal | None = None,
         reduce_only: bool = False,
         ai_assisted: bool = False,
+        leverage: Decimal | None = None,
         exchange_override: ExchangeId | None = None,
         market_type_override: MarketType | None = None,
         metadata: dict[str, Any] | None = None,
@@ -311,6 +312,7 @@ class CoreStrategyContext:
             else:
                 ref = ZERO
 
+        eff_lev = leverage if (leverage is not None and leverage >= ONE) else self.leverage
         intent = OrderIntent(
             intent_id=uuid.uuid4().hex,
             tenant_id=self.tenant_id,
@@ -326,7 +328,7 @@ class CoreStrategyContext:
             quantity=quantity,
             price=price,
             reference_price=ref,
-            leverage=self.leverage,
+            leverage=eff_lev,
             stop_loss_price=stop_loss_price,
             reduce_only=reduce_only,
             strategy_code=self.strategy_key,

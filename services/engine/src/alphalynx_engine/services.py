@@ -327,8 +327,13 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                                         mode_val = TradingMode(abot.trading_mode or "steady")
                                         if mode_val == TradingMode.AI_MANAGED:
                                             raw_lev = (abot.strategy_params or {}).get("leverage") if isinstance(abot.strategy_params, dict) else None
-                                            bot_lev = Decimal("5")
-                                            if raw_lev is not None:
+                                            dyn_enabled = bool((abot.strategy_params or {}).get("dynamic_leverage_enabled", True)) if isinstance(abot.strategy_params, dict) else True
+                                            raw_max_dyn = (abot.strategy_params or {}).get("max_dynamic_leverage") if isinstance(abot.strategy_params, dict) else None
+                                            bot_lev = Decimal("15") if dyn_enabled else Decimal("5")
+                                            if raw_max_dyn is not None:
+                                                with contextlib.suppress(Exception):
+                                                    bot_lev = min(Decimal("20"), max(Decimal("5"), _to_dec(raw_max_dyn)))
+                                            elif raw_lev is not None and not dyn_enabled:
                                                 with contextlib.suppress(Exception):
                                                     bot_lev = min(Decimal("15"), max(Decimal("5"), _to_dec(raw_lev)))
                                             is_micro = (abot.allocated_equity_usdt or Decimal("0")) <= Decimal("30")

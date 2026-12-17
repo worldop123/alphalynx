@@ -128,6 +128,15 @@ class AiAutopilotParams(BaseModel):
     auto_compound_enabled: bool = Field(
         default=True, description="是否启用利润智能复利：账户净值增长时自动放大开仓金额（利滚利），回撤时自动收缩"
     )
+    dynamic_leverage_enabled: bool = Field(
+        default=True, description="是否根据行情波动率、信号强度、连胜连亏与AI置信度实时动态调整每单杠杆倍数"
+    )
+    min_dynamic_leverage: Decimal = Field(
+        default=Decimal("3"), ge=ONE, le=Decimal("10"), description="AI动态杠杆安全下限"
+    )
+    max_dynamic_leverage: Decimal = Field(
+        default=Decimal("15"), ge=Decimal("2"), le=Decimal("20"), description="AI动态杠杆安全上限"
+    )
     max_concurrent_positions: int = Field(
         default=3, ge=1, le=6, description="动态轮动时最多同时持有的币种数（按剩余可用保证金自动拓展新机会）"
     )
@@ -374,7 +383,7 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
             f"【自研MoE辅助信号(非主决策)】regime={regime} prob_up={prob_up:.3f} "
             f"signal_score={signal_score:+.2f}({dir_bias}) 顺向预期边际={dir_edge_bps:+.1f}bps (原始={expected_bps:+.1f}bps)\n"
             f"新闻情绪={self.params.news_sentiment_score} 仓位风控系数={self.params.news_risk_multiplier}\n"
-            '请严格只输出一行JSON: {"action":"BUY|SELL|CLOSE|HOLD","confidence":0.0-1.0,"reason_zh":"不超过25字中文理由"}'
+            '请严格只输出一行JSON: {"action":"BUY|SELL|CLOSE|HOLD","confidence":0.0-1.0,"leverage":3-15,"reason_zh":"不超过25字中文理由"}'
         )
         try:
             res = await ds_client.complete_detailed(
@@ -382,11 +391,12 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
                     {
                         "role": "system",
                         "content": (
-                            "你是 AlphaLynx 实盘全自动交易主决策官，负责为小资金复利增长把关。\n"
+                            "你是 AlphaLynx 实盘全自动交易主决策官，负责为小资金复利增长把关，并实时动态评估建议杠杆(leverage)。\n"
                             f"{playbook_tip}\n"
                             "决策规则：自研信号正在练级中，其中signal_score与顺向预期边际(已按做多/做空方向对齐，正值即表示该方向有利可图)。"
                             "OKX合约Maker双边手续费约4bps、Taker双边约10bps；当近4根/24根结构出现清晰顺势延续、关键突破或恐慌超跌企稳机会，"
                             "且单K波动空间(ATR)>=20bps足以覆盖手续费、可设定紧凑止损时，果断给出BUY(做多)或SELL(做空)(置信度>=0.60)；"
+                            "动态杠杆(leverage 3-15)：波动温和且趋势共振极强给10-15倍放大收益，普通顺势给6-9倍，震荡或高波动收紧至3-5倍。"
                             "仅当横盘无序波动时给HOLD；持仓已有盈利且动能转弱或情绪极端时果断CLOSE收割。只返回JSON。"
                         ),
                     },
@@ -406,6 +416,7 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
                         "symbol": symbol,
                         "action": str(parsed.get("action") or "HOLD").strip().lower(),
                         "confidence": str(parsed.get("confidence") or 0),
+                        "leverage": parsed.get("leverage"),
                         "reason_zh": str(parsed.get("reason_zh") or ""),
                         "signal_score": round(signal_score, 3),
                         "expected_bps": round(expected_bps, 2),
@@ -622,6 +633,8 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
             return
 
         ds_action_override: str | None = None
+        ds_conf_val: float | None = None
+        ds_lev_val: int | None = None
         if use_deepseek_primary:
             if not event.is_closed:
                 return
@@ -662,6 +675,13 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
                 return
             act = str(ds_decision.get("action") or "HOLD").strip().upper()
             conf = float(ds_decision.get("confidence") or 0.0)
+            raw_ds_lev = ds_decision.get("leverage")
+            if raw_ds_lev is not None:
+                try:
+                    ds_lev_val = int(round(float(raw_ds_lev)))
+                except Exception:
+                    ds_lev_val = None
+            ds_conf_val = conf
             reason_zh = str(ds_decision.get("reason_zh") or "")
             if act not in {"BUY", "SELL"} or conf < float(self.params.deepseek_min_confidence):
                 self._reflection["last_thought_zh"] = (
@@ -680,6 +700,7 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
         init_cap = getattr(self.ctx, "allocated_capital", ZERO)
         if not isinstance(init_cap, Decimal) or init_cap <= ZERO:
             init_cap = ZERO
+        growth_ratio = ZERO
         if self.params.auto_compound_enabled and init_cap > ZERO and eff_equity > ZERO:
             growth_ratio = (eff_equity - init_cap) / init_cap
             if growth_ratio > ZERO:
@@ -699,11 +720,23 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
         if len(open_positions) >= max_pos_limit and event.symbol not in open_positions:
             return
 
-        lev_scale = (
-            min(max(ONE, self.ctx.leverage), Decimal("15"))
-            if self.ctx.market_type != MarketType.SPOT
-            else ONE
-        )
+        if self.ctx.market_type == MarketType.SPOT:
+            lev_scale = ONE
+        elif self.params.dynamic_leverage_enabled:
+            lev_scale = self._compute_dynamic_leverage(
+                vol_cur=vol_cur,
+                regime=str(pred.regime),
+                signal_score=float(pred.signal_score),
+                ds_conf=ds_conf_val,
+                ds_lev=ds_lev_val,
+                growth_ratio=growth_ratio,
+            )
+            if ds_action_override is not None:
+                self._reflection["last_thought_zh"] = (
+                    f"{self._reflection.get('last_thought_zh', '')} · 动态杠杆={lev_scale}x"
+                )
+        else:
+            lev_scale = min(max(ONE, self.ctx.leverage), Decimal("15"))
         # 核算已持仓占用的名义敞口与保证金，只要还有剩余资金与优质机会即可自动开新仓而不死盯单仓
         used_notional = ZERO
         for pos_sym, pos_qty in open_positions.items():
@@ -773,7 +806,8 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
                 reference_price=event.close,
                 stop_loss_price=event.close * (ONE - sl_ratio),
                 ai_assisted=True,
-                metadata={"take_profit_price": str(tp_px)},
+                leverage=lev_scale,
+                metadata={"take_profit_price": str(tp_px), "dynamic_leverage": str(lev_scale)},
             )
         elif want_short:
             tp_px = (event.close * (ONE - tp_ratio)).quantize(Decimal("0.0001"))
@@ -789,8 +823,63 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
                 reference_price=event.close,
                 stop_loss_price=event.close * (ONE + sl_ratio),
                 ai_assisted=True,
-                metadata={"take_profit_price": str(tp_px)},
+                leverage=lev_scale,
+                metadata={"take_profit_price": str(tp_px), "dynamic_leverage": str(lev_scale)},
             )
+
+    def _compute_dynamic_leverage(
+        self,
+        *,
+        vol_cur: float,
+        regime: str,
+        signal_score: float,
+        ds_conf: float | None,
+        ds_lev: int | None,
+        growth_ratio: Decimal,
+    ) -> Decimal:
+        """按波动率、市场体制、信号置信度、连胜/连亏与新闻情绪实时计算动态杠杆倍数。"""
+        base = float(max(Decimal("5"), self.ctx.leverage))
+        # 1. 波动率与行情体制自适应
+        if regime == "high_volatility" or vol_cur >= 0.025:
+            lev = min(base, 4.0)
+        elif regime in {"trending_up", "trending_down"} and vol_cur <= 0.015:
+            lev = base + 3.0
+        elif vol_cur <= 0.007:
+            lev = base + 2.0
+        else:
+            lev = base
+
+        # 2. 信号共振与置信度加减杠杆
+        sig_abs = abs(signal_score)
+        conf_val = ds_conf if ds_conf is not None else 0.60
+        if sig_abs >= 35.0 or conf_val >= 0.72:
+            lev += 3.0
+        elif sig_abs >= 20.0 or conf_val >= 0.65:
+            lev += 1.0
+        elif sig_abs < 10.0 and conf_val < 0.62:
+            lev -= 2.0
+
+        # 3. 自我复盘与净值复利修正（连亏降杠杆防暴走，顺风复利适度加杠杆）
+        loss_streak = int(self._reflection.get("loss_streak", 0) or 0)
+        if loss_streak >= 1:
+            lev -= 2.0 * float(loss_streak)
+        elif growth_ratio > Decimal("0.05"):
+            lev += min(3.0, float(growth_ratio) * 4.0)
+
+        if float(self.params.news_risk_multiplier) < 0.80:
+            lev -= 2.0
+
+        # 4. 融合 DeepSeek 动态建议杠杆（极端高波动下禁止盲目拉高）
+        if ds_lev is not None and 2 <= ds_lev <= 20:
+            if regime == "high_volatility" or vol_cur >= 0.025:
+                lev = min(lev, float(ds_lev))
+            else:
+                lev = 0.5 * lev + 0.5 * float(ds_lev)
+
+        min_l = float(self.params.min_dynamic_leverage)
+        max_l = float(max(self.params.min_dynamic_leverage, self.params.max_dynamic_leverage))
+        clamped = max(min_l, min(max_l, lev))
+        return Decimal(str(max(1, int(round(clamped)))))
 
     async def on_fill(self, event: FillEvent) -> None:
         if not self.params.self_reflection_enabled:
