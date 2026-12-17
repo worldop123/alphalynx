@@ -366,7 +366,7 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                                     or str(runtime.bot.symbol or "").upper() in {"AUTO", "SMART", ""}
                                 )
                                 open_pos_syms = [
-                                    s for s, q in runtime.ctx.get_all_positions().items() if q != ZERO
+                                    s for s, q in runtime.ctx.get_all_positions().items() if q != Decimal("0")
                                 ]
                                 bot_syms: list[str] = []
                                 for s in open_pos_syms:
@@ -374,7 +374,7 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                                         bot_syms.append(s)
                                 if is_auto_rotate:
                                     is_perp_bot = str(runtime.bot.market_type or "").lower() != "spot"
-                                    is_micro_cap = (runtime.bot.allocated_equity_usdt or ZERO) <= Decimal("25")
+                                    is_micro_cap = (runtime.bot.allocated_equity_usdt or Decimal("0")) <= Decimal("25")
                                     radar_candidates: list[str] = []
                                     with contextlib.suppress(Exception):
                                         raw_radar = await redis_client.get("radar:latest:live_opportunities")
