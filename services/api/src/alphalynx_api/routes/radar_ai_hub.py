@@ -1008,6 +1008,7 @@ async def chat_with_xiaoling(
         }
 
     async def _local_quant_snapshot(q_text: str) -> dict[str, Any]:
+        import json
         import time
 
         from alphalynx_engine.market_data.live_feed import fetch_live_klines
@@ -1026,6 +1027,16 @@ async def chat_with_xiaoling(
                 target_coin = coin
                 break
         sym = f"{target_coin}/USDT:USDT"
+        redis_cli = getattr(request.app.state, "redis_client", None)
+        cache_key = f"ai:quant_snap:1h:{target_coin}"
+        if redis_cli is not None:
+            try:
+                cached = await redis_cli.get(cache_key)
+                if cached:
+                    return dict(json.loads(cached.decode() if isinstance(cached, bytes) else str(cached)))
+            except Exception:
+                pass
+
         candles = await fetch_live_klines(exchange="okx", symbol=sym, timeframe="1h", limit=90)
         if len(candles) < 65:
             return {"ready": False}
@@ -1040,15 +1051,22 @@ async def chat_with_xiaoling(
         pred = moe.predict(feats[-1], vol_est=float(vols[-1]))
         inf_ms = round((time.perf_counter() - t_inf) * 1000.0, 2)
         rep = moe.report if isinstance(moe.report, dict) else {}
-        return {
+        dir_zh = "看涨做多" if pred.signal_score >= 10.0 else ("看跌做空" if pred.signal_score <= -10.0 else "中性观望")
+        out = {
             "ready": True,
             "symbol": sym,
-            "direction_zh": pred.direction_zh,
+            "direction_zh": dir_zh,
             "signal_score": round(float(pred.signal_score), 2),
             "prob_up": round(float(pred.prob_up), 4),
             "inference_ms": inf_ms,
             "live_ready": bool(rep.get("live_ready", False)),
         }
+        if redis_cli is not None:
+            try:
+                await redis_cli.set(cache_key, json.dumps(out, ensure_ascii=False), ex=60)
+            except Exception:
+                pass
+        return out
 
     news_summary = await _load_live_news_context(request, settings)
     llm_configs = _resolve_llm_configs(request, settings)
