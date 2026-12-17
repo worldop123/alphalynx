@@ -172,7 +172,74 @@ export interface CouncilDecisionDto {
 export interface XiaoLingReplyDto {
   answer: string;
   model: string;
+  provider?: string;
+  llm_tokens_used?: number;
+  latency_ms?: number;
+  tokens_per_sec?: number;
   disclaimer: string;
+}
+
+export interface OverviewPeriodBucketDto {
+  bots_count: number;
+  running_count: number;
+  allocated_usdt: number;
+  current_equity_usdt: number;
+  period_fills: number;
+  period_buy_fills: number;
+  period_sell_fills: number;
+  period_closed_fills: number;
+  period_win_fills: number;
+  period_win_rate_pct: number;
+  period_turnover_usdt: number;
+  period_realized_pnl_usdt: number;
+  period_gross_profit_usdt: number;
+  period_gross_loss_usdt: number;
+  period_fees_usdt: number;
+  period_net_pnl_usdt: number;
+  cumulative_realized_usdt: number;
+  cumulative_unrealized_usdt: number;
+  cumulative_fees_usdt: number;
+  cumulative_funding_usdt: number;
+  cumulative_net_pnl_usdt: number;
+}
+
+export interface OverviewBotAnalyticsRowDto {
+  bot_id: string;
+  name: string;
+  exchange: string;
+  environment: string;
+  market_type: string;
+  market_bucket: "spot" | "perp" | "options";
+  symbol: string;
+  strategy_code: string;
+  trading_mode: string;
+  status: string;
+  allocated_equity_usdt: number;
+  current_equity_usdt: number;
+  period_fills: number;
+  period_win_rate_pct: number;
+  period_turnover_usdt: number;
+  period_realized_pnl_usdt: number;
+  period_fees_usdt: number;
+  period_net_pnl_usdt: number;
+  cumulative_realized_usdt: number;
+  cumulative_unrealized_usdt: number;
+  cumulative_fees_usdt: number;
+  cumulative_funding_usdt: number;
+  cumulative_net_pnl_usdt: number;
+  roi_pct: number;
+}
+
+export interface OverviewAnalyticsDto {
+  preset: string;
+  start_date: string;
+  end_date: string;
+  start_utc: string;
+  end_utc: string;
+  summary: OverviewPeriodBucketDto;
+  by_market: Record<"spot" | "perp" | "options", OverviewPeriodBucketDto>;
+  per_bot: OverviewBotAnalyticsRowDto[];
+  equity_points: Array<{ time: number; value: number }>;
 }
 
 export interface HubStrategyDto {

@@ -837,6 +837,7 @@ class AssistantChatRequest(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
     trading_mode: str = "steady"
     locale: str = "zh-CN"
+    use_cloud_llm: bool = False
 
 
 async def _load_live_news_context(request: Request, settings: Any) -> str:
@@ -1006,6 +1007,49 @@ async def chat_with_xiaoling(
             "bots_count": len(bots),
         }
 
+    async def _local_quant_snapshot(q_text: str) -> dict[str, Any]:
+        import time
+
+        from alphalynx_engine.market_data.live_feed import fetch_live_klines
+        from alphalynx_engine.quant.moe_model import (
+            extract_global_moe_features,
+            load_moe_runtime_if_exists,
+        )
+
+        moe = load_moe_runtime_if_exists()
+        if moe is None:
+            return {"ready": False}
+        q_up = q_text.upper()
+        target_coin = "BTC"
+        for coin in ("DOGE", "SOL", "XRP", "SUI", "ETH", "BNB", "LTC", "AVAX", "BTC"):
+            if coin in q_up:
+                target_coin = coin
+                break
+        sym = f"{target_coin}/USDT:USDT"
+        candles = await fetch_live_klines(exchange="okx", symbol=sym, timeframe="1h", limit=90)
+        if len(candles) < 65:
+            return {"ready": False}
+        t_inf = time.perf_counter()
+        feats, vols = extract_global_moe_features(
+            opens=[float(c.open) for c in candles],
+            highs=[float(c.high) for c in candles],
+            lows=[float(c.low) for c in candles],
+            closes=[float(c.close) for c in candles],
+            volumes=[float(c.volume) for c in candles],
+        )
+        pred = moe.predict(feats[-1], vol_est=float(vols[-1]))
+        inf_ms = round((time.perf_counter() - t_inf) * 1000.0, 2)
+        rep = moe.report if isinstance(moe.report, dict) else {}
+        return {
+            "ready": True,
+            "symbol": sym,
+            "direction_zh": pred.direction_zh,
+            "signal_score": round(float(pred.signal_score), 2),
+            "prob_up": round(float(pred.prob_up), 4),
+            "inference_ms": inf_ms,
+            "live_ready": bool(rep.get("live_ready", False)),
+        }
+
     news_summary = await _load_live_news_context(request, settings)
     llm_configs = _resolve_llm_configs(request, settings)
     primary_llm = OpenAICompatibleLLMClient(llm_configs[0])
@@ -1018,6 +1062,7 @@ async def chat_with_xiaoling(
             "get_open_positions": _get_open_positions,
             "get_pnl_summary": _get_pnl_summary,
         },
+        local_quant_fn=_local_quant_snapshot,
     )
     reply = await assistant.chat(
         question=body.question,
@@ -1025,6 +1070,7 @@ async def chat_with_xiaoling(
         active_bots_count=len(active_bots),
         locale=body.locale,
         market_news_summary=news_summary,
+        use_cloud_llm=body.use_cloud_llm,
     )
     session.add(
         AiCallRecord(
@@ -1044,6 +1090,9 @@ async def chat_with_xiaoling(
             "answer": reply.answer,
             "model": reply.model,
             "provider": reply.provider,
+            "llm_tokens_used": reply.llm_tokens_used,
+            "latency_ms": reply.latency_ms,
+            "tokens_per_sec": reply.tokens_per_sec,
             "disclaimer": reply.disclaimer,
             "tool_calls_executed": list(reply.tool_calls_executed),
         }

@@ -394,3 +394,128 @@ def test_bot_net_pnl_summary_includes_realized_and_funding() -> None:
     assert summary["est_close_net_usdt"] == "18.9996"
 
 
+@pytest.mark.asyncio
+async def test_xiaoling_defaults_to_local_model_with_zero_cloud_tokens() -> None:
+    from alphalynx_engine.ai.assistant import XiaoLingAssistant
+
+    cloud_calls = {"n": 0}
+
+    class _FakeCloudLLM:
+        is_configured = True
+
+        async def complete(self, **kwargs):  # type: ignore[no-untyped-def]
+            _ = kwargs
+            cloud_calls["n"] += 1
+            return "cloud"
+
+    async def _tools_bots(_args):
+        return {"bots": [{"name": "OKX实盘-10U全自动智能合约管家", "status": "running"}]}
+
+    async def _tools_pnl(_args):
+        return {"realized_pnl_usdt": "1.25", "unrealized_pnl_usdt": "0.40"}
+
+    async def _quant_fn(_q):
+        return {
+            "ready": True,
+            "symbol": "SOL/USDT:USDT",
+            "direction_zh": "看涨做多",
+            "signal_score": 21.5,
+            "prob_up": 0.64,
+            "inference_ms": 3.8,
+            "live_ready": False,
+        }
+
+    assistant = XiaoLingAssistant(
+        llm_client=_FakeCloudLLM(),  # type: ignore[arg-type]
+        readonly_tools={"get_user_bots": _tools_bots, "get_pnl_summary": _tools_pnl},
+        local_quant_fn=_quant_fn,
+    )
+    reply = await assistant.chat(question="看看SOL和当前盈利", trading_mode="ai_managed", active_bots_count=1)
+    assert cloud_calls["n"] == 0
+    assert reply.provider == "alphalynx_local"
+    assert reply.llm_tokens_used == 0
+    assert reply.latency_ms >= 0.0
+    assert reply.tokens_per_sec > 0.0
+    assert "SOL/USDT:USDT" in reply.answer
+
+
+@pytest.mark.asyncio
+async def test_live_bot_blocks_uncertified_local_moe_and_requires_deepseek() -> None:
+    from decimal import Decimal
+    from types import SimpleNamespace
+    from alphalynx_shared.enums import AccountEnvironment, ExchangeId, MarketType
+    from alphalynx_engine.core.events import BarEvent
+    from alphalynx_engine.core.strategy import CoreStrategyContext
+    from alphalynx_engine.strategies.ai_autopilot import AiAutopilotTraderStrategy
+
+    submitted: list[Any] = []
+
+    async def _submit_stub(intent):
+        submitted.append(intent)
+        return SimpleNamespace(approved=True, order_event=None, fill_event=None)
+
+    ctx = CoreStrategyContext(
+        tenant_id="t1",
+        user_id="u1",
+        bot_id="b1",
+        credential_id="c1",
+        exchange=ExchangeId.OKX,
+        environment=AccountEnvironment.LIVE,
+        market_type=MarketType.LINEAR_PERP,
+        symbols=["SOL/USDT:USDT"],
+        strategy_key="ai_autopilot_trader",
+        allocated_capital=Decimal("10"),
+        leverage=Decimal("2"),
+        submit_order_fn=_submit_stub,
+        cancel_all_fn=lambda _s=None: None,  # type: ignore[arg-type]
+    )
+    ctx.sync_account_state(equity_usdt=Decimal("10"), balances={"USDT": Decimal("10")}, positions={})
+    ctx.set_auxiliary_data("local_moe_live_ready", False)
+
+    strat = AiAutopilotTraderStrategy(
+        {
+            "base_position_pct": "35.0",
+            "entry_prob_threshold": "0.52",
+            "min_signal_score": "3.0",
+            "min_expected_edge_bps": "2.0",
+            "require_deepseek_for_live": True,
+        }
+    )
+    strat.bind_context(ctx)
+
+    # 注入一段明显上涨趋势的 K 线，确保 MoE 辅助评分可过预过滤
+    closes = [100.0 + i * 0.45 for i in range(75)]
+    last_bar = None
+    for i, cpx in enumerate(closes):
+        bar = BarEvent(
+            exchange="okx",
+            symbol="SOL/USDT:USDT",
+            timeframe="1h",
+            open_time_ms=1700000000000 + i * 3600000,
+            open=Decimal(str(round(cpx - 0.15, 2))),
+            high=Decimal(str(round(cpx + 0.25, 2))),
+            low=Decimal(str(round(cpx - 0.25, 2))),
+            close=Decimal(str(round(cpx, 2))),
+            volume=Decimal("1200"),
+            is_closed=True,
+        )
+        ctx.ingest_bar(bar)
+        last_bar = bar
+
+    assert last_bar is not None
+    # 1. 无 DeepSeek 客户端时，实盘绝不允许未认证本地模型独自开单
+    await strat.on_bar(last_bar)
+    assert len(submitted) == 0
+
+
+def test_overview_date_window_resolution() -> None:
+    from alphalynx_api.routes.trading import _resolve_date_window
+
+    s_utc, e_utc, p, sd, ed = _resolve_date_window("custom", "2026-12-16", "2026-12-17", 480)
+    assert p == "custom"
+    assert sd == "2026-12-16"
+    assert ed == "2026-12-17"
+    assert e_utc > s_utc
+
+
+

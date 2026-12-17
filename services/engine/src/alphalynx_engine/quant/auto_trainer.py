@@ -90,6 +90,8 @@ class ClosedLoopTrainReport:
     best_demo_combo: dict[str, Any] = field(default_factory=dict)
     model_path: str = ""
     distilled_playbook: dict[str, Any] = field(default_factory=dict)
+    live_ready: bool = False
+    live_certification_reason: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -104,6 +106,8 @@ class ClosedLoopTrainReport:
             "best_demo_combo": dict(self.best_demo_combo),
             "model_path": self.model_path,
             "distilled_playbook": dict(self.distilled_playbook),
+            "live_ready": self.live_ready,
+            "live_certification_reason": self.live_certification_reason,
         }
 
 
@@ -175,9 +179,11 @@ async def fetch_recent_training_datasets(
         ("XRP/USDT:USDT", "XRPUSDT"),
         ("DOGE/USDT:USDT", "DOGEUSDT"),
         ("AVAX/USDT:USDT", "AVAXUSDT"),
+        ("SUI/USDT:USDT", "SUIUSDT"),
+        ("LINK/USDT:USDT", "LINKUSDT"),
     ),
     timeframes: tuple[str, ...] = ("15m", "30m", "1h", "4h"),
-    limit: int = 360,
+    limit: int = 450,
 ) -> dict[str, dict[str, Any]]:
     """拉取多币种、多周期（15m/30m/1h/4h）真实 K 线 + 资金费率（OKX 全局直连优先，Binance 备用）。"""
     datasets: dict[str, dict[str, Any]] = {}
@@ -627,6 +633,36 @@ async def run_closed_loop_demo_training_and_benchmark(
             )
 
     promoted = len(rejections) == 0
+    # 实盘准入严苛认证：样本量、样本外准确率/夏普与模拟盘AI实盘净盈利均达标才允许独立实盘
+    demo_ai_rows = [
+        r
+        for r in ((demo_arena or {}).get("rankings") or [])
+        if str(r.get("strategy_code", "")) in ("ai_autopilot_trader", "lightweight_quant_alpha")
+    ]
+    demo_ai_net = sum(float(r.get("net_pnl_usdt", 0.0) or 0.0) for r in demo_ai_rows)
+    live_ready = (
+        promoted
+        and train_rep.total_samples >= 8000
+        and train_rep.test_samples >= 1000
+        and train_rep.test_confident_accuracy >= 0.65
+        and train_rep.test_long_short_sharpe >= 2.5
+        and len(demo_ai_rows) > 0
+        and demo_ai_net > 0.0
+    )
+    if live_ready:
+        live_cert_reason = "已通过大样本与模拟盘正向收益双重认证，可独立用于实盘"
+    else:
+        live_cert_reason = (
+            f"自研模型尚在模拟盘训练验证期（总样本 {train_rep.total_samples}/8000、"
+            f"测试样本 {train_rep.test_samples}/1000、模拟盘AI净收益 {demo_ai_net:+.2f}U），"
+            "实盘阶段仅作特征辅助，主决策由 DeepSeek 守护"
+        )
+    cand["live_ready"] = live_ready
+    cand["live_certification_reason"] = live_cert_reason
+    if isinstance(runtime.report, dict):
+        runtime.report["live_ready"] = live_ready
+        runtime.report["live_certification_reason"] = live_cert_reason
+
     if promoted:
         try:
             runtime.save(target_model)
@@ -660,6 +696,8 @@ async def run_closed_loop_demo_training_and_benchmark(
         best_demo_combo=best_combo,
         model_path=str(target_model),
         distilled_playbook=playbook.to_dict(),
+        live_ready=live_ready,
+        live_certification_reason=live_cert_reason,
     )
 
     try:

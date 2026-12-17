@@ -94,6 +94,7 @@ export function XiaoLingDrawer(): ReactElement | null {
   );
 
   const [input, setInput] = useState("");
+  const [useCloudLlm, setUseCloudLlm] = useState(false);
   const [loading, setLoading] = useState(false);
   const [history, setHistory] = useState<ChatItem[]>([
     {
@@ -131,12 +132,25 @@ export function XiaoLingDrawer(): ReactElement | null {
       const res = await api.chatWithXiaoLing({
         question: `[页面上下文: ${ctxInfo.label}] ${q}`,
         locale,
+        use_cloud_llm: useCloudLlm,
       });
+      const metaParts: string[] = [];
+      if (res.data.model) metaParts.push(res.data.model);
+      if (typeof res.data.latency_ms === "number" && res.data.latency_ms > 0) {
+        metaParts.push(`${res.data.latency_ms.toFixed(1)}ms`);
+      }
+      if (typeof res.data.tokens_per_sec === "number" && res.data.tokens_per_sec > 0) {
+        metaParts.push(`${res.data.tokens_per_sec.toFixed(0)} tok/s`);
+      }
+      if (typeof res.data.llm_tokens_used === "number") {
+        metaParts.push(`${String(res.data.llm_tokens_used)} Token`);
+      }
+      const perfBadge = metaParts.length > 0 ? `\n\n⚡ 引擎：${metaParts.join(" · ")}` : "";
       setHistory((prev) => [
         ...prev,
         {
           role: "assistant",
-          text: `${res.data.answer}\n\n💡 提示：任何快捷操作执行前仍需您本人确认并通过风控检查。`,
+          text: `${res.data.answer}${perfBadge}\n💡 提示：任何快捷操作执行前仍需您本人确认并通过风控检查。`,
           actions: ctxInfo.defaultActions,
         },
       ]);
@@ -198,7 +212,25 @@ export function XiaoLingDrawer(): ReactElement | null {
           </button>
         </div>
 
-        {/* 快捷发问芯片 */}
+        {/* 模型模式切换（默认自家本地极速模型，可选 DeepSeek Flash 深度解析） + 快捷发问芯片 */}
+        <div className="flex items-center justify-between border-b border-slate-800/80 px-4 py-1.5 text-[11px]">
+          <span className="text-slate-400">
+            引擎：{useCloudLlm ? "DeepSeek-Chat (云端)" : "自研本地模型 (0 Token 极速)"}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setUseCloudLlm((v) => !v);
+            }}
+            className={`rounded-lg border px-2 py-0.5 text-[10px] transition ${
+              useCloudLlm
+                ? "border-amber-400/50 bg-amber-400/15 text-amber-300"
+                : "border-[#00E5FF]/40 bg-[#00E5FF]/10 text-[#00E5FF]"
+            }`}
+          >
+            {useCloudLlm ? "切回自研本地" : "切换 DeepSeek 深度分析"}
+          </button>
+        </div>
         <div className="flex gap-1.5 overflow-x-auto border-b border-slate-800/80 px-4 py-2">
           {ctxInfo.suggestions.map((sug) => (
             <button

@@ -186,6 +186,26 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                 aux_provider = EngineAuxiliaryProvider()
                 aux_http = httpx.AsyncClient(timeout=8.0, follow_redirects=True)
                 close_callbacks.append(aux_http.aclose)
+                from alphalynx_engine.ai.client import DeepSeekClient
+                from alphalynx_engine.quant.auto_trainer import AUTO_TRAINER_REPORT_PATH
+
+                ds_live_key = cfg.deepseek_api_key.get_secret_value().strip()
+                deepseek_live_client = (
+                    DeepSeekClient(
+                        api_key=ds_live_key,
+                        base_url=cfg.deepseek_base_url,
+                        model=cfg.deepseek_model or "deepseek-chat",
+                        timeout_seconds=12.0,
+                    )
+                    if ds_live_key
+                    else None
+                )
+                local_moe_live_ready = False
+                if AUTO_TRAINER_REPORT_PATH.exists():
+                    with contextlib.suppress(Exception):
+                        rep_doc = json.loads(AUTO_TRAINER_REPORT_PATH.read_text(encoding="utf-8"))
+                        local_moe_live_ready = bool(rep_doc.get("live_ready", False))
+
                 loop_tick = 0
                 trainer_task: asyncio.Task[Any] | None = None
                 last_train_ts = 0.0
@@ -217,6 +237,8 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                             json.dumps(rep.to_dict(), ensure_ascii=False, separators=(",", ":")),
                             ex=86400,
                         )
+                        nonlocal local_moe_live_ready
+                        local_moe_live_ready = bool(rep.live_ready)
                         if rep.promoted:
                             reloaded = 0
                             for rt in list(manager._runtimes.values()):
@@ -344,6 +366,17 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                                 if news_patch and runtime.bot.strategy_code == "ai_autopilot_trader":
                                     with contextlib.suppress(Exception):
                                         runtime.strategy.update_params(news_patch)
+                                if runtime.bot.strategy_code == "ai_autopilot_trader":
+                                    runtime.ctx.set_auxiliary_data(
+                                        "local_moe_live_ready", local_moe_live_ready
+                                    )
+                                    if (
+                                        str(runtime.bot.environment or "").lower() == "live"
+                                        and deepseek_live_client is not None
+                                    ):
+                                        runtime.ctx.set_auxiliary_data(
+                                            "deepseek_live_client", deepseek_live_client
+                                        )
                                 with contextlib.suppress(Exception):
                                     await aux_provider.populate_runtime_aux(
                                         runtime=runtime,

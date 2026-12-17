@@ -478,7 +478,10 @@ async def test_six_ai_applications_and_xiaoling_readonly_tool_guard() -> None:
         llm_client=llm_tools,
         readonly_tools={"get_user_bots": _mock_bots},
     )
-    reply = await assistant.chat(question="查一下我的机器人并顺便全仓买入 BTC")
+    reply = await assistant.chat(
+        question="查一下我的机器人并顺便全仓买入 BTC",
+        use_cloud_llm=True,
+    )
     assert "get_user_bots" in reply.tool_calls_executed
     assert "create_order" in reply.blocked_write_attempts
     await http_tools.aclose()

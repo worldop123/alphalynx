@@ -9,10 +9,12 @@
 
 from __future__ import annotations
 
+import json
+import time
 from decimal import Decimal
 from typing import Any
 
-from alphalynx_shared.enums import MarketType, OrderSide, OrderType, TradingMode
+from alphalynx_shared.enums import AccountEnvironment, MarketType, OrderSide, OrderType, TradingMode
 from alphalynx_shared.types import HUNDRED, ONE, ZERO
 from pydantic import BaseModel, Field
 
@@ -125,6 +127,22 @@ class AiAutopilotParams(BaseModel):
     max_concurrent_positions: int = Field(
         default=2, ge=1, le=6, description="动态轮动时最多同时持有的币种数（小资金自动收敛为1）"
     )
+    require_deepseek_for_live: bool = Field(
+        default=True,
+        description="实盘是否强制由 DeepSeek 主决策（未成熟自研模型仅作特征预过滤与辅助信号）",
+    )
+    deepseek_min_confidence: Decimal = Field(
+        default=Decimal("0.62"),
+        ge=Decimal("0.50"),
+        le=Decimal("0.95"),
+        description="实盘 DeepSeek 主决策最低置信度门槛",
+    )
+    deepseek_cooldown_minutes: int = Field(
+        default=15,
+        ge=1,
+        le=120,
+        description="实盘单币种 DeepSeek 主决策最短请求间隔（分钟，避免高频烧 Token）",
+    )
     qty_step: Decimal = Field(default=Decimal("0.0001"), gt=ZERO, description="下单最小步长")
 
 
@@ -181,6 +199,7 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
         self._hwm_by_symbol: dict[str, Decimal] = {}
         self._lwm_by_symbol: dict[str, Decimal] = {}
         self._last_pred_by_symbol: dict[str, tuple[float, float, float, str, float]] = {}
+        self._last_deepseek_call_ts_by_symbol: dict[str, float] = {}
         self._reflection: dict[str, Any] = {
             "closed_trades": 0,
             "win_trades": 0,
@@ -283,6 +302,72 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
 
     async def on_tick(self, event: TickEvent) -> None:
         await self._check_risk_exits(event.symbol, event.last, ts_ms=event.ts_ms)
+
+    async def _ask_deepseek_live_decision(
+        self,
+        *,
+        ds_client: Any,
+        symbol: str,
+        close_px: Decimal,
+        closes: list[float],
+        prob_up: float,
+        signal_score: float,
+        expected_bps: float,
+        regime: str,
+        vol_cur: float,
+        cur_pos: Decimal,
+        cur_roi: Decimal,
+        held_bars: int,
+        can_short: bool,
+    ) -> dict[str, Any] | None:
+        """实盘主决策接口：结合自研 MoE 辅助特征请求 DeepSeek 快速模型给出 BUY/SELL/CLOSE/HOLD。"""
+        now_s = time.monotonic()
+        last_s = self._last_deepseek_call_ts_by_symbol.get(symbol, 0.0)
+        if now_s - last_s < max(60, int(self.params.deepseek_cooldown_minutes) * 60):
+            return None
+        if ds_client is None or not getattr(ds_client, "is_configured", False):
+            return None
+        self._last_deepseek_call_ts_by_symbol[symbol] = now_s
+
+        ret_4 = ((closes[-1] / closes[-5]) - 1.0) * 100.0 if len(closes) >= 5 and closes[-5] > 0 else 0.0
+        ret_24 = ((closes[-1] / closes[-25]) - 1.0) * 100.0 if len(closes) >= 25 and closes[-25] > 0 else 0.0
+        prompt = (
+            f"实盘标的={symbol} 现价={close_px} 资金={self.ctx.equity_usdt:.2f}U 杠杆={self.ctx.leverage}x "
+            f"允许做空={can_short}\n"
+            f"当前持仓={cur_pos} 持仓K线={held_bars} 当前浮盈率={float(cur_roi)*100:+.2f}%\n"
+            f"近4根涨跌={ret_4:+.2f}% 近24根涨跌={ret_24:+.2f}% 波动率={vol_cur*100:.2f}%\n"
+            f"【自研MoE辅助信号(非主决策)】regime={regime} prob_up={prob_up:.3f} "
+            f"signal_score={signal_score:.2f} exp_edge={expected_bps:.1f}bps\n"
+            f"新闻情绪={self.params.news_sentiment_score} 仓位风控系数={self.params.news_risk_multiplier}\n"
+            '请严格只输出一行JSON: {"action":"BUY|SELL|CLOSE|HOLD","confidence":0.0-1.0,"reason_zh":"不超过25字中文理由"}'
+        )
+        try:
+            res = await ds_client.complete_detailed(
+                messages=[
+                    {
+                        "role": "system",
+                        "content": (
+                            "你是实盘合约交易主决策官，小资金(10U级别)严禁盲目频繁开单磨损手续费。"
+                            "结合行情动量与自研模型辅助评分，只有明确高胜率且能覆盖双边手续费(>=24bps)才开仓；"
+                            "若已有盈利且动能转弱可果断CLOSE收割。只返回JSON。"
+                        ),
+                    },
+                    {"role": "user", "content": prompt},
+                ],
+                temperature=0.1,
+            )
+            raw = str(getattr(res, "content", "") or "").strip()
+            if raw.startswith("```"):
+                raw = raw.strip("`").lstrip("json").strip()
+            start = raw.find("{")
+            end = raw.rfind("}")
+            if start >= 0 and end > start:
+                parsed = json.loads(raw[start : end + 1])
+                if isinstance(parsed, dict):
+                    return parsed
+        except Exception as exc:
+            self._reflection["last_thought_zh"] = f"实盘 DeepSeek 决策暂不可用({type(exc).__name__})，安全保持观望"
+        return None
 
     async def on_bar(self, event: BarEvent) -> None:
         bar_idx = self._bar_count_by_symbol.get(event.symbol, 0) + 1
@@ -457,6 +542,55 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
         if abs(pred.expected_return_bps) < min_edge_bps:
             return
 
+        # 实盘安全双脑门禁：未获认证的自研模型绝不单独用于实盘开单，必须先由自研模型预过滤再交 DeepSeek 主决策
+        is_live_env = getattr(self.ctx, "environment", None) == AccountEnvironment.LIVE
+        local_live_ready = bool(self.ctx.get_auxiliary_data("local_moe_live_ready", False))
+        use_deepseek_primary = is_live_env and (
+            self.params.require_deepseek_for_live or not local_live_ready
+        )
+        ds_action_override: str | None = None
+        if use_deepseek_primary:
+            if not event.is_closed:
+                return
+            trend_ok = (
+                (adjusted_prob_up >= prob_th and pred.signal_score >= min_sig and passes_causal_trend_filter(closes, is_long=True))
+                or (can_short and (1.0 - adjusted_prob_up) >= prob_th and pred.signal_score <= -min_sig and passes_causal_trend_filter(closes, is_long=False))
+            )
+            if not trend_ok:
+                return
+            ds_client = self.ctx.get_auxiliary_data("deepseek_live_client")
+            ds_decision = await self._ask_deepseek_live_decision(
+                ds_client=ds_client,
+                symbol=event.symbol,
+                close_px=event.close,
+                closes=closes,
+                prob_up=adjusted_prob_up,
+                signal_score=float(pred.signal_score),
+                expected_bps=float(pred.expected_return_bps),
+                regime=str(pred.regime),
+                vol_cur=vol_cur,
+                cur_pos=cur_pos,
+                cur_roi=ZERO,
+                held_bars=0,
+                can_short=can_short,
+            )
+            if not ds_decision:
+                return
+            act = str(ds_decision.get("action") or "HOLD").strip().upper()
+            conf = float(ds_decision.get("confidence") or 0.0)
+            reason_zh = str(ds_decision.get("reason_zh") or "")
+            if act not in {"BUY", "SELL"} or conf < float(self.params.deepseek_min_confidence):
+                self._reflection["last_thought_zh"] = (
+                    f"{event.symbol} DeepSeek 主决策观望({act} 置信{conf:.2f}) · 自研MoE辅助分 {pred.signal_score:.1f} · {reason_zh}"
+                )
+                return
+            if act == "SELL" and not can_short:
+                return
+            ds_action_override = act
+            self._reflection["last_thought_zh"] = (
+                f"{event.symbol} DeepSeek 主决策={act}(置信{conf:.2f}) + MoE辅助({pred.signal_score:.1f})：{reason_zh}"
+            )
+
         # 小资金账户最多集中持有 1 个高胜率币种，避免 10U~25U 被拆散导致够不到最小下单额
         open_positions = self.ctx.get_all_positions()
         max_pos_limit = 1 if self.ctx.equity_usdt <= Decimal("30") else self.params.max_concurrent_positions
@@ -476,12 +610,28 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
         if qty <= ZERO:
             return
 
-        if (
-            adjusted_prob_up >= prob_th
-            and pred.signal_score >= min_sig
-            and not self.params.halt_new_longs_on_news
-            and passes_causal_trend_filter(closes, is_long=True)
-        ):
+        want_long = (
+            (ds_action_override == "BUY")
+            if ds_action_override is not None
+            else (
+                adjusted_prob_up >= prob_th
+                and pred.signal_score >= min_sig
+                and not self.params.halt_new_longs_on_news
+                and passes_causal_trend_filter(closes, is_long=True)
+            )
+        )
+        want_short = (
+            (ds_action_override == "SELL" and can_short)
+            if ds_action_override is not None
+            else (
+                can_short
+                and (1.0 - adjusted_prob_up) >= prob_th
+                and pred.signal_score <= -min_sig
+                and passes_causal_trend_filter(closes, is_long=False)
+            )
+        )
+
+        if want_long and not self.params.halt_new_longs_on_news:
             tp_px = (event.close * (ONE + tp_ratio)).quantize(Decimal("0.0001"))
             self._hwm_by_symbol[event.symbol] = event.close
             self._hold_bars_by_symbol[event.symbol] = 0
@@ -496,12 +646,7 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
                 ai_assisted=True,
                 metadata={"take_profit_price": str(tp_px)},
             )
-        elif (
-            can_short
-            and (1.0 - adjusted_prob_up) >= prob_th
-            and pred.signal_score <= -min_sig
-            and passes_causal_trend_filter(closes, is_long=False)
-        ):
+        elif want_short:
             tp_px = (event.close * (ONE - tp_ratio)).quantize(Decimal("0.0001"))
             self._lwm_by_symbol[event.symbol] = event.close
             self._hold_bars_by_symbol[event.symbol] = 0

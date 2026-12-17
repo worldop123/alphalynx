@@ -14,6 +14,7 @@ import type {
   TradingModeProfileDto,
   UserProfileDto,
   XiaoLingReplyDto,
+  OverviewAnalyticsDto,
 } from "./types";
 
 export class AlphaLynxSdkError extends Error {
@@ -174,6 +175,7 @@ export class AlphaLynxApiClient {
     question: string;
     trading_mode?: string;
     locale?: string;
+    use_cloud_llm?: boolean;
   }): Promise<ApiResponse<XiaoLingReplyDto>> {
     return this.request("/api/v1/ai/assistant/chat", { method: "POST", body: payload, timeoutMs: 35000 });
   }
@@ -511,6 +513,28 @@ export class AlphaLynxApiClient {
   > {
     const envParam = environment ? `&environment=${encodeURIComponent(environment)}` : "";
     return this.request(`/api/v1/exchange-accounts/equity-curve?range=${encodeURIComponent(range)}${envParam}`);
+  }
+
+  public async getOverviewAnalytics(params: {
+    preset?: "today" | "yesterday" | "7d" | "30d" | "all" | "custom";
+    start_date?: string;
+    end_date?: string;
+    environment?: string;
+    market_type?: "all" | "spot" | "perp" | "options";
+    bot_id?: string;
+    tz_offset_minutes?: number;
+  } = {}): Promise<ApiResponse<OverviewAnalyticsDto>> {
+    const sp = new URLSearchParams();
+    if (params.preset) sp.set("preset", params.preset);
+    if (params.start_date) sp.set("start_date", params.start_date);
+    if (params.end_date) sp.set("end_date", params.end_date);
+    if (params.environment) sp.set("environment", params.environment);
+    if (params.market_type) sp.set("market_type", params.market_type);
+    if (params.bot_id) sp.set("bot_id", params.bot_id);
+    if (params.tz_offset_minutes !== undefined) {
+      sp.set("tz_offset_minutes", String(params.tz_offset_minutes));
+    }
+    return this.request(`/api/v1/bots/overview-analytics?${sp.toString()}`);
   }
 
   public async getPublicRadarPreview(): Promise<ApiResponse<Record<string, unknown>>> {

@@ -25,6 +25,7 @@ import {
   type EquityCurvePoint,
 } from "@alphalynx/ui";
 import { AlertTriangle, Bot, Compass, Radar, ShieldCheck, Smartphone, Sparkles, Zap } from "lucide-react";
+import type { OverviewAnalyticsDto } from "@alphalynx/sdk";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useRef, useState, type ReactElement } from "react";
@@ -166,6 +167,15 @@ export default function DashboardOverviewPage(): ReactElement {
   const [syncingDashboard, setSyncingDashboard] = useState(false);
 
   const [range, setRange] = useState<"7d" | "30d" | "all">("7d");
+  const [datePreset, setDatePreset] = useState<"today" | "yesterday" | "7d" | "30d" | "all" | "custom">("today");
+  const [customStartDate, setCustomStartDate] = useState<string>(() => {
+    const d = new Date();
+    d.setDate(d.getDate() - 3);
+    return d.toISOString().slice(0, 10);
+  });
+  const [customEndDate, setCustomEndDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [overviewAnalytics, setOverviewAnalytics] = useState<OverviewAnalyticsDto | null>(null);
+  const [analyticsLoading, setAnalyticsLoading] = useState(false);
   const [marketFilter, setMarketFilter] = useState<"all" | "spot" | "perp" | "options">("all");
   const [selectedBotId, setSelectedBotId] = useState<string>("all");
   const [botsLoaded, setBotsLoaded] = useState(false);
@@ -360,6 +370,49 @@ export default function DashboardOverviewPage(): ReactElement {
       cancelled = true;
     };
   }, [accessToken, apiClient, environment, range]);
+
+  useEffect(() => {
+    if (!accessToken) return;
+    if (datePreset === "custom" && (!customStartDate || !customEndDate)) return;
+    let cancelled = false;
+    setAnalyticsLoading(true);
+    void apiClient
+      .getOverviewAnalytics({
+        preset: datePreset,
+        ...(datePreset === "custom"
+          ? { start_date: customStartDate, end_date: customEndDate }
+          : {}),
+        environment,
+        market_type: marketFilter,
+        bot_id: selectedBotId,
+        tz_offset_minutes: -new Date().getTimezoneOffset(),
+      })
+      .then((res) => {
+        if (cancelled) return;
+        setOverviewAnalytics(res.data);
+        if (Array.isArray(res.data.equity_points) && res.data.equity_points.length >= 2) {
+          setApiEquityPoints(res.data.equity_points);
+        }
+      })
+      .catch(() => {
+        // 保持已有兜底数据
+      })
+      .finally(() => {
+        if (!cancelled) setAnalyticsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    accessToken,
+    apiClient,
+    customEndDate,
+    customStartDate,
+    datePreset,
+    environment,
+    marketFilter,
+    selectedBotId,
+  ]);
 
   const handleQuickShadowDemo = async (): Promise<void> => {
     setStartingDemo(true);
@@ -862,9 +915,131 @@ export default function DashboardOverviewPage(): ReactElement {
         </div>
       ) : null}
 
-      {/* 分市场维度（现货 / 合约 / 期权） + 单个机器人视角切换 */}
+      {/* 日期维度详细统计栏（今天 / 昨天 / 近7天 / 近30天 / 全部 / 自定义日期） + 分市场与单机器人视角 */}
       {scopedBots.length > 0 ? (
         <div className="space-y-3">
+          <div className="lynx-glass flex flex-wrap items-center justify-between gap-3 rounded-2xl p-3.5 text-xs">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="mr-1 font-semibold text-[var(--lynx-text)]">日期维度：</span>
+              {(
+                [
+                  ["today", "今天"],
+                  ["yesterday", "昨天"],
+                  ["7d", "近 7 天"],
+                  ["30d", "近 30 天"],
+                  ["all", "全部"],
+                  ["custom", "自定义日期"],
+                ] as const
+              ).map(([pk, label]) => (
+                <button
+                  key={pk}
+                  type="button"
+                  onClick={() => {
+                    setDatePreset(pk);
+                    if (pk === "7d" || pk === "30d" || pk === "all") {
+                      setRange(pk);
+                    }
+                  }}
+                  className={`rounded-xl px-2.5 py-1 text-xs font-medium transition ${
+                    datePreset === pk
+                      ? "bg-[#7C3AED] text-white"
+                      : "border border-[var(--lynx-glass-border)] text-[var(--lynx-text-muted)] hover:border-[#7C3AED]/60"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+              {datePreset === "custom" ? (
+                <div className="flex flex-wrap items-center gap-1.5 pl-1">
+                  <input
+                    type="date"
+                    aria-label="开始日期"
+                    value={customStartDate}
+                    onChange={(e) => {
+                      setCustomStartDate(e.target.value);
+                    }}
+                    className="rounded-lg border border-[var(--lynx-glass-border)] bg-[var(--lynx-surface)] px-2 py-1 text-xs"
+                  />
+                  <span className="text-[var(--lynx-text-muted)]">至</span>
+                  <input
+                    type="date"
+                    aria-label="结束日期"
+                    value={customEndDate}
+                    onChange={(e) => {
+                      setCustomEndDate(e.target.value);
+                    }}
+                    className="rounded-lg border border-[var(--lynx-glass-border)] bg-[var(--lynx-surface)] px-2 py-1 text-xs"
+                  />
+                </div>
+              ) : null}
+              {overviewAnalytics ? (
+                <span className="ml-1 text-[11px] text-[var(--lynx-text-muted)]">
+                  ({overviewAnalytics.start_date} ~ {overviewAnalytics.end_date}
+                  {analyticsLoading ? " · 更新中..." : ""})
+                </span>
+              ) : null}
+            </div>
+          </div>
+
+          {overviewAnalytics ? (
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+              <div className="lynx-glass rounded-2xl p-3.5">
+                <div className="text-[11px] text-[var(--lynx-text-muted)]">所选周期净盈亏（已实现-费）</div>
+                <div className="mt-1 text-lg font-bold">
+                  <PnLText value={overviewAnalytics.summary.period_net_pnl_usdt} suffix="U" />
+                </div>
+                <div className="mt-1 text-[10px] text-[var(--lynx-text-muted)]">
+                  已实现 {overviewAnalytics.summary.period_realized_pnl_usdt >= 0 ? "+" : ""}
+                  {overviewAnalytics.summary.period_realized_pnl_usdt.toFixed(4)} U
+                </div>
+              </div>
+              <div className="lynx-glass rounded-2xl p-3.5">
+                <div className="text-[11px] text-[var(--lynx-text-muted)]">周期成交笔数 & 胜率</div>
+                <div className="lynx-mono-num mt-1 text-lg font-bold text-[#00E5FF]">
+                  {overviewAnalytics.summary.period_fills} 笔 · {overviewAnalytics.summary.period_win_rate_pct.toFixed(1)}%
+                </div>
+                <div className="mt-1 text-[10px] text-[var(--lynx-text-muted)]">
+                  买 {overviewAnalytics.summary.period_buy_fills} / 卖 {overviewAnalytics.summary.period_sell_fills}（平仓 {overviewAnalytics.summary.period_closed_fills} 笔胜 {overviewAnalytics.summary.period_win_fills}）
+                </div>
+              </div>
+              <div className="lynx-glass rounded-2xl p-3.5">
+                <div className="text-[11px] text-[var(--lynx-text-muted)]">周期毛盈利 vs 毛亏损</div>
+                <div className="lynx-mono-num mt-1 text-sm font-bold">
+                  <span className="text-[#16C784]">+{overviewAnalytics.summary.period_gross_profit_usdt.toFixed(2)}U</span>
+                  <span className="mx-1 text-[var(--lynx-text-muted)]">/</span>
+                  <span className="text-[#EA3943]">-{overviewAnalytics.summary.period_gross_loss_usdt.toFixed(2)}U</span>
+                </div>
+                <div className="mt-1 text-[10px] text-[var(--lynx-text-muted)]">
+                  盈亏比{" "}
+                  {overviewAnalytics.summary.period_gross_loss_usdt > 0
+                    ? (overviewAnalytics.summary.period_gross_profit_usdt / overviewAnalytics.summary.period_gross_loss_usdt).toFixed(2)
+                    : overviewAnalytics.summary.period_gross_profit_usdt > 0
+                      ? "∞"
+                      : "0.00"}
+                </div>
+              </div>
+              <div className="lynx-glass rounded-2xl p-3.5">
+                <div className="text-[11px] text-[var(--lynx-text-muted)]">周期成交额 & 手续费</div>
+                <div className="lynx-mono-num mt-1 text-lg font-bold">
+                  ${overviewAnalytics.summary.period_turnover_usdt.toFixed(2)}
+                </div>
+                <div className="mt-1 text-[10px] text-[var(--lynx-text-muted)]">
+                  手续费 {overviewAnalytics.summary.period_fees_usdt.toFixed(4)} U
+                </div>
+              </div>
+              <div className="lynx-glass rounded-2xl p-3.5">
+                <div className="text-[11px] text-[var(--lynx-text-muted)]">当前未实现浮盈 & 累计净利</div>
+                <div className="mt-1 text-lg font-bold">
+                  <PnLText value={overviewAnalytics.summary.cumulative_net_pnl_usdt} suffix="U" />
+                </div>
+                <div className="mt-1 text-[10px] text-[var(--lynx-text-muted)]">
+                  当前浮盈 {overviewAnalytics.summary.cumulative_unrealized_usdt >= 0 ? "+" : ""}
+                  {overviewAnalytics.summary.cumulative_unrealized_usdt.toFixed(2)} U
+                </div>
+              </div>
+            </div>
+          ) : null}
+
           <div className="lynx-glass flex flex-wrap items-center justify-between gap-3 rounded-2xl p-3.5 text-xs">
             <div className="flex flex-wrap items-center gap-1.5">
               {(
@@ -1053,10 +1228,12 @@ export default function DashboardOverviewPage(): ReactElement {
                   <th className="py-2 pr-3">市场</th>
                   <th className="py-2 pr-3">状态</th>
                   <th className="py-2 pr-3 text-right">投入本金</th>
-                  <th className="py-2 pr-3 text-right">已实现</th>
+                  <th className="py-2 pr-3 text-right">周期成交/胜率</th>
+                  <th className="py-2 pr-3 text-right">周期净盈亏</th>
+                  <th className="py-2 pr-3 text-right">累计已实现</th>
                   <th className="py-2 pr-3 text-right">当前浮盈</th>
-                  <th className="py-2 pr-3 text-right">手续费+资金费</th>
-                  <th className="py-2 pr-3 text-right">扣费净收益</th>
+                  <th className="py-2 pr-3 text-right">累计费+资</th>
+                  <th className="py-2 pr-3 text-right">累计净收益</th>
                   <th className="py-2 text-right">收益率</th>
                 </tr>
               </thead>
@@ -1064,6 +1241,7 @@ export default function DashboardOverviewPage(): ReactElement {
                 {marketFilteredBots.map((b) => {
                   const bid = asStr(b.id);
                   const m = botNetPnl(b);
+                  const periodRow = overviewAnalytics?.per_bot.find((r) => r.bot_id === bid);
                   const isActiveRow = selectedBotId === bid;
                   return (
                     <tr
@@ -1097,6 +1275,12 @@ export default function DashboardOverviewPage(): ReactElement {
                         </Badge>
                       </td>
                       <td className="lynx-mono-num py-2 pr-3 text-right">${m.allocated.toFixed(2)}</td>
+                      <td className="lynx-mono-num py-2 pr-3 text-right text-[var(--lynx-text-muted)]">
+                        {periodRow ? `${String(periodRow.period_fills)}笔 · ${periodRow.period_win_rate_pct.toFixed(0)}%` : "--"}
+                      </td>
+                      <td className="lynx-mono-num py-2 pr-3 text-right">
+                        {periodRow ? <PnLText value={periodRow.period_net_pnl_usdt} suffix="U" /> : "--"}
+                      </td>
                       <td className="lynx-mono-num py-2 pr-3 text-right">
                         <PnLText value={m.realized} suffix="U" />
                       </td>

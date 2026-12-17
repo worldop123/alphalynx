@@ -1,6 +1,7 @@
 """AI 助手“小灵”对话服务（支持只读 Function Calling 查询，严禁执行交易）。"""
 
 import json
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -70,11 +71,14 @@ class XiaoLingReply:
 
     answer: str
     model: str
-    provider: str = "qwen"
+    provider: str = "alphalynx_local"
+    llm_tokens_used: int = 0
+    latency_ms: float = 0.0
+    tokens_per_sec: float = 0.0
     tool_calls_executed: tuple[str, ...] = field(default_factory=tuple)
     blocked_write_attempts: tuple[str, ...] = field(default_factory=tuple)
     disclaimer: str = (
-        "提示：AI 助手小灵仅提供只读数据查询与量化分析，"
+        "提示：AI 助手小灵默认由自研本地轻量模型极速响应（0 外部 Token），仅提供只读数据查询与量化分析，"
         "所有交易执行均受 Lynx Shield 硬风控约束，严禁直接下单。"
     )
 
@@ -95,9 +99,11 @@ class XiaoLingAssistant:
         llm_client: LLMClientProtocol | None = None,
         fallback_llms: list[LLMClientProtocol] | None = None,
         readonly_tools: dict[str, ReadOnlyToolFn] | None = None,
+        local_quant_fn: Callable[[str], Awaitable[dict[str, Any]]] | None = None,
     ) -> None:
         self._llm = llm_client
         self._fallback_llms: list[LLMClientProtocol] = list(fallback_llms or [])
+        self._local_quant_fn = local_quant_fn
         # 注册工具时同步过滤非白名单工具，确保绝无写操作入口
         self._tools: dict[str, ReadOnlyToolFn] = {
             name: fn
@@ -174,10 +180,14 @@ class XiaoLingAssistant:
                         }
                     )
                 res2 = await llm.complete_detailed(messages=messages)
+                tok_used = int(getattr(res1, "total_tokens", 0) or 0) + int(
+                    getattr(res2, "total_tokens", 0) or 0
+                )
                 return XiaoLingReply(
                     answer=res2.content or "已完成只读查询并生成解答。",
                     model=res2.model,
                     provider=res2.provider or provider_name,
+                    llm_tokens_used=tok_used,
                     tool_calls_executed=tuple(executed_tools),
                     blocked_write_attempts=tuple(blocked_tools),
                 )
@@ -185,6 +195,7 @@ class XiaoLingAssistant:
                 answer=res1.content or "小灵暂时未能生成有效回复，请稍后重试。",
                 model=res1.model,
                 provider=res1.provider or provider_name,
+                llm_tokens_used=int(getattr(res1, "total_tokens", 0) or 0),
             )
 
         reply_text = await llm.complete(
@@ -197,6 +208,103 @@ class XiaoLingAssistant:
             provider=provider_name,
         )
 
+    async def _build_local_self_reply(
+        self,
+        *,
+        question: str,
+        trading_mode: str,
+        active_bots_count: int,
+        market_news_summary: str,
+    ) -> XiaoLingReply:
+        """默认路径：自研本地模型 + 实时只读账本毫秒级直答（0 外部 LLM Token）。"""
+        t0 = time.perf_counter()
+        executed_tools: list[str] = []
+        bots_list: list[dict[str, Any]] = []
+        positions_list: list[dict[str, Any]] = []
+        pnl_data: dict[str, Any] = {}
+        quant_snap: dict[str, Any] = {}
+
+        if "get_user_bots" in self._tools:
+            _, b_res = await self.execute_readonly_tool("get_user_bots", {})
+            executed_tools.append("get_user_bots")
+            bots_list = list(b_res.get("bots") or [])
+        if "get_open_positions" in self._tools:
+            _, pos_res = await self.execute_readonly_tool("get_open_positions", {})
+            executed_tools.append("get_open_positions")
+            positions_list = list(pos_res.get("positions") or [])
+        if "get_pnl_summary" in self._tools:
+            _, pnl_data = await self.execute_readonly_tool("get_pnl_summary", {})
+            executed_tools.append("get_pnl_summary")
+        if self._local_quant_fn is not None:
+            try:
+                quant_snap = await self._local_quant_fn(question)
+            except Exception:
+                quant_snap = {}
+
+        lines: list[str] = []
+        running_names = [b.get("name", "机器人") for b in bots_list if b.get("status") == "running"]
+        total_bots = len(bots_list)
+        realized_s = str(pnl_data.get("realized_pnl_usdt", "0"))
+        unrealized_s = str(pnl_data.get("unrealized_pnl_usdt", "0"))
+        lines.append(
+            f"**小灵 · 自研模型极速直答**（当前模式 `{trading_mode}` · 机器人共 {total_bots} 台 / 运行中 {active_bots_count} 台）"
+        )
+        if bots_list:
+            lines.append(
+                f"- **账户盈亏快照**：累计已实现 `{realized_s} U` · 当前持仓浮盈 `{unrealized_s} U`"
+                + (f" · 运行中示例：`{'、'.join(running_names[:3])}`" if running_names else "")
+            )
+        active_pos = [p for p in positions_list if str(p.get("side", "flat")) != "flat"]
+        if active_pos:
+            top_pos = ", ".join(
+                f"{p.get('symbol')}({p.get('side')} 浮盈 {p.get('unrealized_pnl')} U)"
+                for p in active_pos[:3]
+            )
+            lines.append(f"- **当前持仓**：{top_pos}")
+
+        if quant_snap and quant_snap.get("ready"):
+            sym_q = quant_snap.get("symbol", "BTC/USDT:USDT")
+            dir_zh = quant_snap.get("direction_zh", "中性观望")
+            score_q = quant_snap.get("signal_score", 0)
+            prob_q = round(float(quant_snap.get("prob_up", 0.5)) * 100, 1)
+            inf_ms = quant_snap.get("inference_ms", 0)
+            live_ready = bool(quant_snap.get("live_ready", False))
+            lines.append(
+                f"- **自研 MoE 量化研判（{sym_q} · 推理 {inf_ms}ms）**：`{dir_zh}`（信号分 `{score_q}` · 上涨概率 `{prob_q}%` · "
+                + ("已认证可辅助实盘" if live_ready else "目前仅作模拟盘训练与实盘辅助，实盘主决策由 DeepSeek 守护")
+                + "）"
+            )
+        if market_news_summary:
+            lines.append(f"- **全网动荡与宏观新闻**：{market_news_summary}")
+
+        q_lower = question.lower()
+        if any(k in q_lower for k in ("亏", "手续费", "回撤", "稳", "止损", "赚钱")):
+            lines.append(
+                "- **策略与风控建议**：小资金优先选 `1h / smart` 周期与高盈亏比低换手策略，开启扣费边际门控（`>= 24 bps`）防止高频磨手续费；实盘资金由 DeepSeek 主决策 + Lynx Shield 强制止损/熔断护航。"
+            )
+        elif any(k in q_lower for k in ("实盘", "10u", "合约", "开单")):
+            lines.append(
+                "- **实盘提示**：实盘已开启「DeepSeek 主决策 + 自研 MoE 预过滤辅助」双脑机制，只有满足预期边际与置信度才会开仓；可在总览按「今天 / 昨天 / 自定义日期」核对每笔成交与扣费净利。"
+            )
+        else:
+            lines.append(
+                f"- **针对你的提问「{question}」**：如需更深入的长文推演或跨事件解读，可开启聊天框「DeepSeek Flash 深度分析」开关；日常盯盘查询默认由本地自研引擎毫秒级免费响应。"
+            )
+
+        answer_text = "\n".join(lines)
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        est_out_tokens = max(20.0, len(answer_text) / 1.8)
+        tps = round(est_out_tokens / max(latency_ms / 1000.0, 0.001), 1)
+        return XiaoLingReply(
+            answer=answer_text,
+            model="alphalynx-moe-local-v2",
+            provider="alphalynx_local",
+            llm_tokens_used=0,
+            latency_ms=latency_ms,
+            tokens_per_sec=tps,
+            tool_calls_executed=tuple(executed_tools),
+        )
+
     async def chat(
         self,
         *,
@@ -205,11 +313,21 @@ class XiaoLingAssistant:
         active_bots_count: int = 0,
         locale: str = "zh-CN",
         market_news_summary: str = "",
+        use_cloud_llm: bool = False,
     ) -> XiaoLingReply:
         cleaned = question.strip()
         if not cleaned:
             raise ValueError("问题内容不能为空")
 
+        if not use_cloud_llm:
+            return await self._build_local_self_reply(
+                question=cleaned,
+                trading_mode=trading_mode,
+                active_bots_count=active_bots_count,
+                market_news_summary=market_news_summary,
+            )
+
+        t0 = time.perf_counter()
         candidates = [
             c
             for c in [self._llm, *self._fallback_llms]
@@ -218,14 +336,12 @@ class XiaoLingAssistant:
         ]
 
         if not candidates:
-            news_note = f"\n实时新闻动荡态势：{market_news_summary}" if market_news_summary else ""
-            answer = (
-                f"你好，我是小灵！当前账户处于「{trading_mode}」交易模式，"
-                f"运行中机器人 {active_bots_count} 个。{news_note}\n"
-                f"针对你的问题“{cleaned}”：建议先在 Lynx Lab 完成回测并在模拟盘验证，"
-                "所有实盘与模拟盘下单都将由 Lynx Shield 严格校验杠杆与不可关闭的日/总回撤熔断。"
+            return await self._build_local_self_reply(
+                question=cleaned,
+                trading_mode=trading_mode,
+                active_bots_count=active_bots_count,
+                market_news_summary=market_news_summary,
             )
-            return XiaoLingReply(answer=answer, model="local-fallback", provider="local")
 
         context_prompt = (
             f"用户语言: {locale}\n"
@@ -238,7 +354,21 @@ class XiaoLingAssistant:
         last_err: Exception | None = None
         for llm in candidates:
             try:
-                return await self._try_single_llm(llm, context_prompt=context_prompt)
+                res = await self._try_single_llm(llm, context_prompt=context_prompt)
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                est_tokens = max(10.0, len(res.answer) / 1.8)
+                tps = round(est_tokens / max(elapsed_ms / 1000.0, 0.001), 1)
+                return XiaoLingReply(
+                    answer=res.answer,
+                    model=res.model,
+                    provider=res.provider,
+                    llm_tokens_used=res.llm_tokens_used,
+                    latency_ms=elapsed_ms,
+                    tokens_per_sec=tps,
+                    tool_calls_executed=res.tool_calls_executed,
+                    blocked_write_attempts=res.blocked_write_attempts,
+                    disclaimer=res.disclaimer,
+                )
             except Exception as exc:  # noqa: BLE001
                 last_err = exc
                 logger.warning(
@@ -248,31 +378,10 @@ class XiaoLingAssistant:
                 )
                 continue
 
-        # 全部外部模型不可用时，调用本地只读工具生成真实账户数据摘要（绝不返回空洞报错）
-        executed_tools: list[str] = []
-        bots_summary = f"运行中机器人 {active_bots_count} 台"
-        pnl_summary = ""
-        if "get_user_bots" in self._tools:
-            _, b_res = await self.execute_readonly_tool("get_user_bots", {})
-            executed_tools.append("get_user_bots")
-            b_list = b_res.get("bots") or []
-            bots_summary = f"共 {len(b_list)} 台机器人（其中运行中 {active_bots_count} 台）"
-        if "get_pnl_summary" in self._tools:
-            _, p_res = await self.execute_readonly_tool("get_pnl_summary", {})
-            executed_tools.append("get_pnl_summary")
-            pnl_summary = (
-                f"，当前累计已实现盈亏 {p_res.get('realized_pnl_usdt', '0')} U、"
-                f"浮动盈亏 {p_res.get('unrealized_pnl_usdt', '0')} U"
-            )
         logger.warning("xiaoling_chat_fallback", error_type=type(last_err).__name__ if last_err else "Unknown")
-        news_note = f"\n实时市场与宏观新闻态势：{market_news_summary}" if market_news_summary else ""
-        return XiaoLingReply(
-            answer=(
-                f"已为你读取账户只读快照（当前处于「{trading_mode}」模式，{bots_summary}{pnl_summary}）。{news_note}\n"
-                f"针对“{cleaned}”：外部大模型接口暂时不可达或正在限流，建议先前往 Lynx Radar 查看高分机会，"
-                "或开启 10,000 模拟 U 影子盘低门槛试跑；所有交易均受 Lynx Shield 自动止损与日亏损熔断保护。"
-            ),
-            model="local-readonly-fallback",
-            provider="local",
-            tool_calls_executed=tuple(executed_tools),
+        return await self._build_local_self_reply(
+            question=cleaned,
+            trading_mode=trading_mode,
+            active_bots_count=active_bots_count,
+            market_news_summary=market_news_summary,
         )

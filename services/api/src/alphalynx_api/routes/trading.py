@@ -13,6 +13,7 @@ from alphalynx_shared.db.models import (
     Bot,
     BotDraft,
     BotFill,
+    EquitySnapshot,
     ExchangeAccount,
     ExchangeCredential,
     RiskEvent,
@@ -42,7 +43,7 @@ from alphalynx_shared.exceptions import (
 )
 from alphalynx_shared.schemas import ApiResponse, success_response
 from alphalynx_shared.types import HUNDRED, ONE, ZERO, ensure_utc, to_decimal, utc_now
-from fastapi import APIRouter, Depends, Request, status
+from fastapi import APIRouter, Depends, Query, Request, status
 from pydantic import BaseModel, Field
 from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import func, select
@@ -773,6 +774,421 @@ async def list_bots(
         )
     ).all()
     return success_response([_bot_to_dict(b) for b in rows])
+
+
+def _market_bucket(raw: str | None) -> str:
+    s = str(raw or "linear_perp").strip().lower()
+    if s == "spot":
+        return "spot"
+    if "option" in s:
+        return "options"
+    return "perp"
+
+
+def _resolve_date_window(
+    preset: str,
+    start_date: str | None,
+    end_date: str | None,
+    tz_offset_minutes: int,
+) -> tuple[datetime, datetime, str, str, str]:
+    """按用户本地时区解析 今天/昨天/7d/30d/all/custom 的精确 UTC 时间窗。"""
+    now_utc = utc_now()
+    tz_delta = timedelta(minutes=max(-720, min(840, tz_offset_minutes)))
+    now_local = now_utc + tz_delta
+    today_local_start = datetime(now_local.year, now_local.month, now_local.day, tzinfo=UTC)
+
+    p = str(preset or "today").strip().lower()
+    if p == "yesterday":
+        s_loc = today_local_start - timedelta(days=1)
+        e_loc = today_local_start - timedelta(microseconds=1)
+    elif p == "7d":
+        s_loc = today_local_start - timedelta(days=6)
+        e_loc = now_local
+    elif p == "30d":
+        s_loc = today_local_start - timedelta(days=29)
+        e_loc = now_local
+    elif p == "all":
+        s_loc = datetime(2020, 1, 1, tzinfo=UTC)
+        e_loc = now_local
+    elif p == "custom" and start_date and end_date:
+        try:
+            sd = datetime.strptime(start_date.strip(), "%Y-%m-%d").replace(tzinfo=UTC)
+            ed = datetime.strptime(end_date.strip(), "%Y-%m-%d").replace(
+                hour=23, minute=59, second=59, microsecond=999000, tzinfo=UTC
+            )
+            if ed < sd:
+                sd, ed = ed.replace(hour=0, minute=0, second=0, microsecond=0), sd.replace(
+                    hour=23, minute=59, second=59, microsecond=999000
+                )
+            s_loc, e_loc = sd, ed
+        except ValueError:
+            p = "today"
+            s_loc = today_local_start
+            e_loc = now_local
+    else:
+        p = "today"
+        s_loc = today_local_start
+        e_loc = now_local
+
+    return (
+        s_loc - tz_delta,
+        e_loc - tz_delta,
+        p,
+        s_loc.strftime("%Y-%m-%d"),
+        e_loc.strftime("%Y-%m-%d"),
+    )
+
+
+@bots_router.get("/overview-analytics", response_model=ApiResponse[dict[str, Any]])
+async def get_bots_overview_analytics(
+    preset: str = Query(default="today"),
+    start_date: str | None = Query(default=None),
+    end_date: str | None = Query(default=None),
+    environment: str | None = Query(default=None),
+    market_type: str = Query(default="all"),
+    bot_id: str | None = Query(default=None),
+    tz_offset_minutes: int = Query(default=480),
+    ctx: TenantUserContext = Depends(get_current_user),  # noqa: B008
+    session: AsyncSession = Depends(get_rls_session),  # noqa: B008
+) -> ApiResponse[dict[str, Any]]:
+    """总览按今天/昨天/近7天/近30天/自定义日期、分市场（现货/合约/期权）及单机器人精确统计。"""
+    start_utc, end_utc, norm_preset, eff_start_date, eff_end_date = _resolve_date_window(
+        preset, start_date, end_date, tz_offset_minutes
+    )
+
+    stmt = select(Bot).where(Bot.user_id == ctx.user_id)
+    env_norm = environment.strip().lower() if environment else None
+    if env_norm:
+        stmt = stmt.where(Bot.environment == env_norm)
+    all_env_bots = list((await session.scalars(stmt.order_by(Bot.created_at.desc()))).all())
+
+    mkt_filter = str(market_type or "all").strip().lower()
+    if bot_id and bot_id != "all":
+        try:
+            bid_uuid = uuid.UUID(bot_id)
+            scoped_bots = [b for b in all_env_bots if b.id == bid_uuid]
+        except ValueError:
+            scoped_bots = []
+    elif mkt_filter in {"spot", "perp", "options"}:
+        scoped_bots = [b for b in all_env_bots if _market_bucket(b.market_type) == mkt_filter]
+    else:
+        scoped_bots = all_env_bots
+
+    scoped_ids = [b.id for b in scoped_bots]
+    fills_in_window: list[BotFill] = []
+    if scoped_ids:
+        fills_in_window = list(
+            (
+                await session.scalars(
+                    select(BotFill)
+                    .where(
+                        BotFill.user_id == ctx.user_id,
+                        BotFill.bot_id.in_(scoped_ids),
+                        BotFill.executed_at >= start_utc,
+                        BotFill.executed_at <= end_utc,
+                    )
+                    .order_by(BotFill.executed_at.asc())
+                )
+            ).all()
+        )
+
+    fills_by_bot: dict[uuid.UUID, list[BotFill]] = {}
+    for fl in fills_in_window:
+        if fl.bot_id is not None:
+            fills_by_bot.setdefault(fl.bot_id, []).append(fl)
+
+    def _fee_to_usdt(fl: BotFill) -> Decimal:
+        ccy = str(fl.fee_currency or "USDT").strip().upper()
+        amt = abs(fl.fee or ZERO)
+        if ccy in {"USDT", "USDC", "USD", "USDG"}:
+            return amt
+        return amt * (fl.price or ZERO)
+
+    def _empty_bucket() -> dict[str, Any]:
+        return {
+            "bots_count": 0,
+            "running_count": 0,
+            "allocated_usdt": ZERO,
+            "current_equity_usdt": ZERO,
+            "period_fills": 0,
+            "period_buy_fills": 0,
+            "period_sell_fills": 0,
+            "period_closed_fills": 0,
+            "period_win_fills": 0,
+            "period_turnover_usdt": ZERO,
+            "period_realized_pnl_usdt": ZERO,
+            "period_gross_profit_usdt": ZERO,
+            "period_gross_loss_usdt": ZERO,
+            "period_fees_usdt": ZERO,
+            "period_net_pnl_usdt": ZERO,
+            "cumulative_realized_usdt": ZERO,
+            "cumulative_unrealized_usdt": ZERO,
+            "cumulative_fees_usdt": ZERO,
+            "cumulative_funding_usdt": ZERO,
+            "cumulative_net_pnl_usdt": ZERO,
+        }
+
+    # 按市场全量统计（保留在同环境下的现货/合约/期权分市场对照）
+    by_market_acc: dict[str, dict[str, Any]] = {
+        "spot": _empty_bucket(),
+        "perp": _empty_bucket(),
+        "options": _empty_bucket(),
+    }
+    all_env_ids = [b.id for b in all_env_bots]
+    all_env_fills: list[BotFill] = []
+    if all_env_ids:
+        all_env_fills = fills_in_window if len(scoped_ids) == len(all_env_ids) else list(
+            (
+                await session.scalars(
+                    select(BotFill).where(
+                        BotFill.user_id == ctx.user_id,
+                        BotFill.bot_id.in_(all_env_ids),
+                        BotFill.executed_at >= start_utc,
+                        BotFill.executed_at <= end_utc,
+                    )
+                )
+            ).all()
+        )
+    all_fills_by_bot: dict[uuid.UUID, list[BotFill]] = {}
+    for fl in all_env_fills:
+        if fl.bot_id is not None:
+            all_fills_by_bot.setdefault(fl.bot_id, []).append(fl)
+
+    def _agg_fills(fls: list[BotFill]) -> dict[str, Any]:
+        p_fills = len(fls)
+        p_buys = 0
+        p_sells = 0
+        p_closed = 0
+        p_wins = 0
+        p_turn = ZERO
+        p_rpnl = ZERO
+        p_gp = ZERO
+        p_gl = ZERO
+        p_fees = ZERO
+        for fl in fls:
+            if str(fl.side).lower() == "buy":
+                p_buys += 1
+            else:
+                p_sells += 1
+            p_turn += (fl.price or ZERO) * (fl.amount or ZERO)
+            fee_u = _fee_to_usdt(fl)
+            p_fees += fee_u
+            rp = fl.realized_pnl or ZERO
+            p_rpnl += rp
+            if rp != ZERO:
+                p_closed += 1
+                if rp > ZERO:
+                    p_wins += 1
+                    p_gp += rp
+                else:
+                    p_gl += abs(rp)
+        p_net = p_rpnl - p_fees
+        win_rate = (Decimal(p_wins) / Decimal(p_closed) * HUNDRED) if p_closed > 0 else ZERO
+        return {
+            "fills": p_fills,
+            "buys": p_buys,
+            "sells": p_sells,
+            "closed": p_closed,
+            "wins": p_wins,
+            "win_rate_pct": win_rate,
+            "turnover": p_turn,
+            "realized": p_rpnl,
+            "gross_profit": p_gp,
+            "gross_loss": p_gl,
+            "fees": p_fees,
+            "net": p_net,
+        }
+
+    for b in all_env_bots:
+        mk = _market_bucket(b.market_type)
+        bk = by_market_acc[mk]
+        bk["bots_count"] += 1
+        if b.status == BotStatus.RUNNING.value:
+            bk["running_count"] += 1
+        bk["allocated_usdt"] += b.allocated_equity_usdt
+        bk["current_equity_usdt"] += b.current_equity_usdt
+        bk["cumulative_realized_usdt"] += b.realized_pnl_usdt
+        bk["cumulative_unrealized_usdt"] += b.unrealized_pnl_usdt
+        bk["cumulative_fees_usdt"] += abs(b.total_fees_usdt)
+        bk["cumulative_funding_usdt"] += b.total_funding_usdt
+        bk["cumulative_net_pnl_usdt"] += (
+            b.realized_pnl_usdt + b.unrealized_pnl_usdt - abs(b.total_fees_usdt) - b.total_funding_usdt
+        )
+        fa = _agg_fills(all_fills_by_bot.get(b.id, []))
+        bk["period_fills"] += fa["fills"]
+        bk["period_buy_fills"] += fa["buys"]
+        bk["period_sell_fills"] += fa["sells"]
+        bk["period_closed_fills"] += fa["closed"]
+        bk["period_win_fills"] += fa["wins"]
+        bk["period_turnover_usdt"] += fa["turnover"]
+        bk["period_realized_pnl_usdt"] += fa["realized"]
+        bk["period_gross_profit_usdt"] += fa["gross_profit"]
+        bk["period_gross_loss_usdt"] += fa["gross_loss"]
+        bk["period_fees_usdt"] += fa["fees"]
+        bk["period_net_pnl_usdt"] += fa["net"]
+
+    summary = _empty_bucket()
+    per_bot_rows: list[dict[str, Any]] = []
+    for b in scoped_bots:
+        fa = _agg_fills(fills_by_bot.get(b.id, []))
+        cum_net = b.realized_pnl_usdt + b.unrealized_pnl_usdt - abs(b.total_fees_usdt) - b.total_funding_usdt
+        cum_roi = (cum_net / b.allocated_equity_usdt * HUNDRED) if b.allocated_equity_usdt > ZERO else ZERO
+        summary["bots_count"] += 1
+        if b.status == BotStatus.RUNNING.value:
+            summary["running_count"] += 1
+        summary["allocated_usdt"] += b.allocated_equity_usdt
+        summary["current_equity_usdt"] += b.current_equity_usdt
+        summary["period_fills"] += fa["fills"]
+        summary["period_buy_fills"] += fa["buys"]
+        summary["period_sell_fills"] += fa["sells"]
+        summary["period_closed_fills"] += fa["closed"]
+        summary["period_win_fills"] += fa["wins"]
+        summary["period_turnover_usdt"] += fa["turnover"]
+        summary["period_realized_pnl_usdt"] += fa["realized"]
+        summary["period_gross_profit_usdt"] += fa["gross_profit"]
+        summary["period_gross_loss_usdt"] += fa["gross_loss"]
+        summary["period_fees_usdt"] += fa["fees"]
+        summary["period_net_pnl_usdt"] += fa["net"]
+        summary["cumulative_realized_usdt"] += b.realized_pnl_usdt
+        summary["cumulative_unrealized_usdt"] += b.unrealized_pnl_usdt
+        summary["cumulative_fees_usdt"] += abs(b.total_fees_usdt)
+        summary["cumulative_funding_usdt"] += b.total_funding_usdt
+        summary["cumulative_net_pnl_usdt"] += cum_net
+
+        per_bot_rows.append(
+            {
+                "bot_id": str(b.id),
+                "name": b.name,
+                "exchange": b.exchange,
+                "environment": b.environment,
+                "market_type": b.market_type,
+                "market_bucket": _market_bucket(b.market_type),
+                "symbol": b.symbol,
+                "strategy_code": b.strategy_code,
+                "trading_mode": b.trading_mode,
+                "status": b.status,
+                "allocated_equity_usdt": round(float(b.allocated_equity_usdt), 2),
+                "current_equity_usdt": round(float(b.current_equity_usdt), 4),
+                "period_fills": fa["fills"],
+                "period_win_rate_pct": round(float(fa["win_rate_pct"]), 2),
+                "period_turnover_usdt": round(float(fa["turnover"]), 2),
+                "period_realized_pnl_usdt": round(float(fa["realized"]), 4),
+                "period_fees_usdt": round(float(fa["fees"]), 4),
+                "period_net_pnl_usdt": round(float(fa["net"]), 4),
+                "cumulative_realized_usdt": round(float(b.realized_pnl_usdt), 4),
+                "cumulative_unrealized_usdt": round(float(b.unrealized_pnl_usdt), 4),
+                "cumulative_fees_usdt": round(float(abs(b.total_fees_usdt)), 4),
+                "cumulative_funding_usdt": round(float(b.total_funding_usdt), 4),
+                "cumulative_net_pnl_usdt": round(float(cum_net), 4),
+                "roi_pct": round(float(cum_roi), 2),
+            }
+        )
+
+    def _serialize_bucket(bk: dict[str, Any]) -> dict[str, Any]:
+        wr = (
+            float(Decimal(bk["period_win_fills"]) / Decimal(bk["period_closed_fills"]) * HUNDRED)
+            if bk["period_closed_fills"] > 0
+            else 0.0
+        )
+        return {
+            "bots_count": bk["bots_count"],
+            "running_count": bk["running_count"],
+            "allocated_usdt": round(float(bk["allocated_usdt"]), 2),
+            "current_equity_usdt": round(float(bk["current_equity_usdt"]), 4),
+            "period_fills": bk["period_fills"],
+            "period_buy_fills": bk["period_buy_fills"],
+            "period_sell_fills": bk["period_sell_fills"],
+            "period_closed_fills": bk["period_closed_fills"],
+            "period_win_fills": bk["period_win_fills"],
+            "period_win_rate_pct": round(wr, 2),
+            "period_turnover_usdt": round(float(bk["period_turnover_usdt"]), 2),
+            "period_realized_pnl_usdt": round(float(bk["period_realized_pnl_usdt"]), 4),
+            "period_gross_profit_usdt": round(float(bk["period_gross_profit_usdt"]), 4),
+            "period_gross_loss_usdt": round(float(bk["period_gross_loss_usdt"]), 4),
+            "period_fees_usdt": round(float(bk["period_fees_usdt"]), 4),
+            "period_net_pnl_usdt": round(float(bk["period_net_pnl_usdt"]), 4),
+            "cumulative_realized_usdt": round(float(bk["cumulative_realized_usdt"]), 4),
+            "cumulative_unrealized_usdt": round(float(bk["cumulative_unrealized_usdt"]), 4),
+            "cumulative_fees_usdt": round(float(bk["cumulative_fees_usdt"]), 4),
+            "cumulative_funding_usdt": round(float(bk["cumulative_funding_usdt"]), 4),
+            "cumulative_net_pnl_usdt": round(float(bk["cumulative_net_pnl_usdt"]), 4),
+        }
+
+    # 该时间窗的权益走势点（支持今天/昨天/自定义日期看曲线）
+    eq_points: list[dict[str, Any]] = []
+    if bot_id and bot_id != "all":
+        try:
+            bid_u = uuid.UUID(bot_id)
+            from alphalynx_shared.db.models import PositionsSnapshot
+
+            snaps = (
+                await session.scalars(
+                    select(PositionsSnapshot)
+                    .where(
+                        PositionsSnapshot.user_id == ctx.user_id,
+                        PositionsSnapshot.bot_id == bid_u,
+                        PositionsSnapshot.snapshot_at >= start_utc,
+                        PositionsSnapshot.snapshot_at <= end_utc,
+                    )
+                    .order_by(PositionsSnapshot.snapshot_at.asc())
+                    .limit(400)
+                )
+            ).all()
+            eq_points = [
+                {
+                    "time": int(s.snapshot_at.timestamp()),
+                    "value": round(float(s.equity_usdt), 2),
+                }
+                for s in snaps
+            ]
+        except ValueError:
+            eq_points = []
+    else:
+        acct_ids: list[uuid.UUID] = []
+        if env_norm and env_norm != "shadow":
+            acct_ids = list(
+                (
+                    await session.scalars(
+                        select(ExchangeAccount.id).where(
+                            ExchangeAccount.user_id == ctx.user_id,
+                            ExchangeAccount.env == env_norm,
+                            ExchangeAccount.status == "active",
+                        )
+                    )
+                ).all()
+            )
+        eq_stmt = select(EquitySnapshot).where(
+            EquitySnapshot.user_id == ctx.user_id,
+            EquitySnapshot.snapshot_at >= start_utc,
+            EquitySnapshot.snapshot_at <= end_utc,
+        )
+        if acct_ids:
+            eq_stmt = eq_stmt.where(
+                EquitySnapshot.scope == "account",
+                EquitySnapshot.account_id.in_(acct_ids),
+            )
+        else:
+            eq_stmt = eq_stmt.where(EquitySnapshot.scope == "user")
+        eq_snaps = (await session.scalars(eq_stmt.order_by(EquitySnapshot.snapshot_at.asc()).limit(600))).all()
+        bucket_by_ts: dict[int, float] = {}
+        for es in eq_snaps:
+            t = int(es.snapshot_at.timestamp())
+            bucket_by_ts[t] = bucket_by_ts.get(t, 0.0) + float(es.equity_usdt)
+        eq_points = [{"time": t, "value": round(v, 2)} for t, v in sorted(bucket_by_ts.items())]
+
+    return success_response(
+        {
+            "preset": norm_preset,
+            "start_date": eff_start_date,
+            "end_date": eff_end_date,
+            "start_utc": start_utc.isoformat(),
+            "end_utc": end_utc.isoformat(),
+            "summary": _serialize_bucket(summary),
+            "by_market": {k: _serialize_bucket(v) for k, v in by_market_acc.items()},
+            "per_bot": sorted(per_bot_rows, key=lambda x: x["period_net_pnl_usdt"], reverse=True),
+            "equity_points": eq_points,
+        }
+    )
 
 
 class SaveDraftRequest(BaseModel):
