@@ -322,14 +322,22 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                                 bid = str(abot.id)
                                 if bid not in manager._runtimes and manager.owns_bot(bid):
                                     try:
+                                        from alphalynx_shared.types import to_decimal as _to_dec
+
                                         mode_val = TradingMode(abot.trading_mode or "steady")
                                         if mode_val == TradingMode.AI_MANAGED:
+                                            raw_lev = (abot.strategy_params or {}).get("leverage") if isinstance(abot.strategy_params, dict) else None
+                                            bot_lev = Decimal("5")
+                                            if raw_lev is not None:
+                                                with contextlib.suppress(Exception):
+                                                    bot_lev = min(Decimal("15"), max(Decimal("5"), _to_dec(raw_lev)))
+                                            is_micro = (abot.allocated_equity_usdt or Decimal("0")) <= Decimal("30")
                                             pol = RiskPolicy.from_mode(
                                                 mode_val,
-                                                max_leverage=Decimal("5"),
-                                                risk_per_trade_pct=Decimal("2.5"),
-                                                daily_loss_limit_pct=Decimal("5"),
-                                                max_drawdown_limit_pct=Decimal("15"),
+                                                max_leverage=bot_lev,
+                                                risk_per_trade_pct=Decimal("5.5") if is_micro else Decimal("3.0"),
+                                                daily_loss_limit_pct=Decimal("15") if is_micro else Decimal("6"),
+                                                max_drawdown_limit_pct=Decimal("30") if is_micro else Decimal("18"),
                                             )
                                         else:
                                             pol = RiskPolicy.from_mode(mode_val)

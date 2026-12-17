@@ -27,7 +27,7 @@ from alphalynx_engine.ssot import (
     fetch_all_open_orders_compat,
 )
 from alphalynx_engine.exchanges.base import ExchangeAdapter
-from alphalynx_engine.exchanges.types import OrderBookSnapshot, OrderRequest, OrderTriggerType
+from alphalynx_engine.exchanges.types import MarginMode, OrderBookSnapshot, OrderRequest, OrderTriggerType
 from alphalynx_engine.execution.shadow import ShadowMatchingEngine
 from alphalynx_engine.execution.smart_pricing import compute_smart_order_pricing
 from alphalynx_engine.risk.models import (
@@ -225,6 +225,7 @@ class BotExecutionGateway:
         self._adapter = adapter
         self._shadow = shadow_broker
         self._bot_id = bot_id
+        self._synced_leverage: dict[str, int] = {}
 
     @staticmethod
     def _to_trigger_type(order_type: OrderType) -> OrderTriggerType:
@@ -338,6 +339,22 @@ class BotExecutionGateway:
                         order_amt = order_amt / contract_size
             except Exception:
                 pass
+
+        if (
+            not effective_intent.reduce_only
+            and effective_intent.market_type != MarketType.SPOT
+            and effective_intent.leverage > ONE
+            and hasattr(self._adapter, "set_leverage")
+        ):
+            target_lev = max(1, int(effective_intent.leverage))
+            if self._synced_leverage.get(effective_intent.symbol) != target_lev:
+                with contextlib.suppress(Exception):
+                    await self._adapter.set_leverage(
+                        effective_intent.symbol,
+                        target_lev,
+                        margin_mode=MarginMode.CROSS,
+                    )
+                    self._synced_leverage[effective_intent.symbol] = target_lev
 
         req = OrderRequest(
             symbol=effective_intent.symbol,

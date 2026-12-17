@@ -559,6 +559,9 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
                     if cur_pos > ZERO
                     else (entry_px - event.close) / entry_px
                 )
+            self._reflection["last_thought_zh"] = (
+                f"{event.symbol} 持仓跟踪中（已持 {held} 根K线，当前价差收益 {float(cur_roi)*100:+.2f}%，信号 {pred.signal_score:+.1f}）"
+            )
             if held >= eff_min_hold:
                 # 1. 方向反转离场
                 if cur_pos > ZERO and adjusted_prob_up <= 0.44 and pred.signal_score <= -rev_sig:
@@ -697,7 +700,7 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
             return
 
         lev_scale = (
-            min(max(ONE, self.ctx.leverage), Decimal("5"))
+            min(max(ONE, self.ctx.leverage), Decimal("15"))
             if self.ctx.market_type != MarketType.SPOT
             else ONE
         )
