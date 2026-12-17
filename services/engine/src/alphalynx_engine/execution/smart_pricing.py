@@ -292,7 +292,10 @@ def compute_smart_order_pricing(
     band_low = _quantize_price(max(tick, mid * Decimal("0.988")), tick)
     band_high = _quantize_price(mid * Decimal("1.012"), tick)
     raw_px = intent.price if intent.price is not None and intent.price > ZERO else (best_bid if is_buy else best_ask)
-    if chase_attempt == 1:
+    if chase_attempt >= 2:
+        # 第2次及以上追价仍未成交（>90s）：直接锚定对手盘一档（买对卖一、卖对买一）完成撮合，避免无限挂空
+        target = _quantize_price(best_ask if is_buy else best_bid, tick)
+    elif chase_attempt == 1:
         # 第一次追价：主动向前挂到紧贴对手盘 1 tick，加快成交但不吃亏
         target = _quantize_price((best_ask - tick if spread >= tick * Decimal("2") else best_ask) if is_buy else (best_bid + tick if spread >= tick * Decimal("2") else best_bid), tick)
     else:

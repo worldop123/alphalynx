@@ -156,6 +156,10 @@ class AiAutopilotParams(BaseModel):
         le=120,
         description="实盘单币种 DeepSeek 主决策最短请求间隔（分钟，避免高频烧 Token）",
     )
+    use_maker_entry: bool = Field(
+        default=True,
+        description="实盘开仓是否优先使用 Post-Only Maker 挂单以节省约60%手续费",
+    )
     qty_step: Decimal = Field(default=Decimal("0.0001"), gt=ZERO, description="下单最小步长")
 
 
@@ -792,6 +796,12 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
             )
         )
 
+        entry_order_type = (
+            OrderType.POST_ONLY
+            if (is_live_env and self.params.use_maker_entry and self._ctx is not None)
+            else OrderType.MARKET
+        )
+        entry_px = event.close if entry_order_type == OrderType.POST_ONLY else None
         if want_long and not self.params.halt_new_longs_on_news:
             tp_px = (event.close * (ONE + tp_ratio)).quantize(Decimal("0.0001"))
             self._hwm_by_symbol[event.symbol] = event.close
@@ -801,8 +811,9 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
             await self.ctx.submit_order(
                 symbol=event.symbol,
                 side=OrderSide.BUY,
-                order_type=OrderType.MARKET,
+                order_type=entry_order_type,
                 quantity=qty,
+                price=entry_px,
                 reference_price=event.close,
                 stop_loss_price=event.close * (ONE - sl_ratio),
                 ai_assisted=True,
@@ -818,8 +829,9 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
             await self.ctx.submit_order(
                 symbol=event.symbol,
                 side=OrderSide.SELL,
-                order_type=OrderType.MARKET,
+                order_type=entry_order_type,
                 quantity=qty,
+                price=entry_px,
                 reference_price=event.close,
                 stop_loss_price=event.close * (ONE + sl_ratio),
                 ai_assisted=True,
