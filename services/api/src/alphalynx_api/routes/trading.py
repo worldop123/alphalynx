@@ -1161,6 +1161,7 @@ async def get_bots_overview_analytics(
             EquitySnapshot.user_id == ctx.user_id,
             EquitySnapshot.snapshot_at >= start_utc,
             EquitySnapshot.snapshot_at <= end_utc,
+            EquitySnapshot.equity_usdt > ZERO,
         )
         if acct_ids:
             eq_stmt = eq_stmt.where(
@@ -1175,6 +1176,13 @@ async def get_bots_overview_analytics(
             t = int(es.snapshot_at.timestamp())
             bucket_by_ts[t] = bucket_by_ts.get(t, 0.0) + float(es.equity_usdt)
         eq_points = [{"time": t, "value": round(v, 2)} for t, v in sorted(bucket_by_ts.items())]
+        if not eq_points and scoped_bots:
+            fallback_eq = round(sum(float(b.current_equity_usdt or b.allocated_equity_usdt or 0) for b in scoped_bots), 2)
+            now_s = int(utc_now().timestamp())
+            eq_points = [
+                {"time": now_s - 3600, "value": fallback_eq},
+                {"time": now_s, "value": fallback_eq},
+            ]
 
     return success_response(
         {

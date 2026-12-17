@@ -1038,6 +1038,7 @@ class MarketMakingParams(BaseModel):
     )
     tick_size: Decimal = Field(default=Decimal("0.1"), gt=ZERO, description="价格最小变动单位")
     qty_step: Decimal = Field(default=Decimal("0.001"), gt=ZERO, description="下单步长")
+    order_usdt: Decimal | None = Field(default=None, gt=ZERO, description="单边挂单名义金额 USDT")
 
     @model_validator(mode="after")
     def _validate_spread_bounds(self) -> "MarketMakingParams":
@@ -1120,8 +1121,11 @@ class MarketMakingStrategy(BaseStrategy[MarketMakingParams]):
         )
         half_spread = mid_price * (clamped_half_bps / Decimal("10000"))
 
-        bid_px = _tick_round(reservation - half_spread, self.params.tick_size)
-        ask_px = _tick_round(reservation + half_spread, self.params.tick_size)
+        eff_tick = self.params.tick_size
+        if mid_price > ZERO and eff_tick > mid_price * Decimal("0.005"):
+            eff_tick = Decimal("0.00001") if mid_price < Decimal("1") else Decimal("0.001")
+        bid_px = _tick_round(reservation - half_spread, eff_tick)
+        ask_px = _tick_round(reservation + half_spread, eff_tick)
         return reservation, bid_px, ask_px
 
     async def on_orderbook(self, event: OrderBookEvent) -> None:
@@ -1154,7 +1158,12 @@ class MarketMakingStrategy(BaseStrategy[MarketMakingParams]):
         self.last_ask_price = ask_px
 
         await self.ctx.cancel_all(symbol)
-        qty = _step_down(self.params.quote_size, self.params.qty_step)
+        raw_qty = (
+            (self.params.order_usdt / mid_price)
+            if (self.params.order_usdt is not None and self.params.order_usdt > ZERO and mid_price > ZERO)
+            else self.params.quote_size
+        )
+        qty = _step_down(raw_qty, self.params.qty_step)
         if qty <= ZERO:
             return
 

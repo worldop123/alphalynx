@@ -388,6 +388,24 @@ async def get_channel_snapshot(
                 .order_by(EquitySnapshot.snapshot_at.desc())
                 .limit(1)
             )
+        bot_eq = (
+            str(latest_eq.equity_usdt)
+            if latest_eq is not None
+            else (
+                str(bot.current_equity_usdt)
+                if bot is not None and bot.current_equity_usdt is not None
+                else "0"
+            )
+        )
+        bot_upnl = (
+            str(latest_eq.unrealized_pnl_usdt)
+            if latest_eq is not None
+            else (
+                str(bot.unrealized_pnl_usdt)
+                if bot is not None and bot.unrealized_pnl_usdt is not None
+                else "0"
+            )
+        )
         return success_response(
             ChannelSnapshotResponse(
                 channel=channel,
@@ -397,10 +415,18 @@ async def get_channel_snapshot(
                     "bot_id": str(bot_uuid),
                     "status": bot.status if bot else "unknown",
                     "symbol": bot.symbol if bot else "",
-                    "equity_usdt": str(latest_eq.equity_usdt) if latest_eq else "0",
-                    "unrealized_pnl_usdt": (
-                        str(latest_eq.unrealized_pnl_usdt) if latest_eq else "0"
+                    "allocated_equity_usdt": (
+                        str(bot.allocated_equity_usdt)
+                        if bot is not None and bot.allocated_equity_usdt is not None
+                        else "0"
                     ),
+                    "equity_usdt": bot_eq,
+                    "realized_pnl_usdt": (
+                        str(bot.realized_pnl_usdt)
+                        if bot is not None and bot.realized_pnl_usdt is not None
+                        else "0"
+                    ),
+                    "unrealized_pnl_usdt": bot_upnl,
                 },
             )
         )

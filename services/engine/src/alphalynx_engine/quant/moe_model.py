@@ -981,8 +981,15 @@ def compute_effective_gate(
     min_signal_score: float,
     min_expected_edge_bps: float,
     distilled_guards: dict[str, Any] | None = None,
+    is_training_env: bool = False,
 ) -> tuple[float, float, float]:
-    """统一信号质量门槛下限（融合 DeepSeek/赛马榜蒸馏出的防搓澡阈值），覆盖双边手续费并抑制噪声刷单。"""
+    """统一信号质量门槛：实盘保留防搓澡高门槛；模拟盘训练环境允许大胆高频探索并持续产出训练样本。"""
+    if is_training_env:
+        return (
+            max(0.51, float(entry_prob_threshold)),
+            max(4.0, float(min_signal_score)),
+            max(5.0, float(min_expected_edge_bps)),
+        )
     g = distilled_guards or {}
     d_prob = float(g.get("recommended_min_entry_prob") or 0.54)
     d_score = float(g.get("recommended_min_signal_score") or 10.0)

@@ -286,6 +286,26 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                         await manager.refresh_cluster_workers()
                         await manager.consume_commands_once()
 
+                        # 模拟盘/测试网永不自动停机：定期自动唤醒被风控或对账冲突暂停的训练机器人
+                        if loop_tick % 30 == 0:
+                            async with session_factory() as session, session.begin():
+                                auto_paused = (
+                                    await session.scalars(
+                                        select(Bot).where(
+                                            Bot.environment != "live",
+                                            Bot.status.in_(["paused", "circuit_broken"]),
+                                        )
+                                    )
+                                ).all()
+                                for pbot in auto_paused:
+                                    pbot.status = "running"
+                                    pbot.peak_equity_usdt = max(
+                                        pbot.current_equity_usdt or Decimal("0"),
+                                        pbot.allocated_equity_usdt or Decimal("50"),
+                                    )
+                                    pbot.daily_pnl_usdt = Decimal("0")
+                                    logger.info("demo_bot_auto_resumed_for_training", bot_id=str(pbot.id), name=pbot.name)
+
                         async with session_factory() as session:
                             active_bots = (
                                 await session.scalars(
@@ -394,7 +414,7 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                                     or ([runtime.bot.symbol] if runtime.bot.symbol else ["BTC/USDT:USDT"])
                                 )
                                 is_auto_rotate = (
-                                    str(runtime.bot.trading_mode or "").lower() == "ai_managed"
+                                    runtime.bot.strategy_code in {"ai_autopilot_trader", "lightweight_quant_alpha"}
                                     or bool((runtime.bot.strategy_params or {}).get("auto_rotate_universe", False))
                                     or str(runtime.bot.symbol or "").upper() in {"AUTO", "SMART", ""}
                                 )
@@ -658,11 +678,11 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                             with contextlib.suppress(Exception):
                                 await _refresh_demo_arena_leaderboard()
 
-                        # 每 45 分钟后台非阻塞运行一轮自研 MoE 强化训练 + 防亏损门控验证（DeepSeek 蒸馏受 12h 冷却节流保护）
+                        # 每 25 分钟后台非阻塞运行一轮自研 MoE 强化训练 + 防亏损门控验证（DeepSeek 蒸馏受 12h 冷却节流保护）
                         now_mono = time.monotonic()
                         if (
                             (last_train_ts == 0.0 and loop_tick >= 15)
-                            or (now_mono - last_train_ts >= 45 * 60)
+                            or (now_mono - last_train_ts >= 25 * 60)
                         ) and (trainer_task is None or trainer_task.done()):
                             last_train_ts = now_mono
                             trainer_task = asyncio.create_task(_run_trainer_job())

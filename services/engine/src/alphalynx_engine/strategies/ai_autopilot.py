@@ -239,6 +239,11 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
         sl_ratio = self.params.stop_loss_pct / HUNDRED
         tp_ratio = self.params.take_profit_pct / HUNDRED
         trail_ratio = self.params.trailing_stop_pct / HUNDRED
+        is_live_env = (
+            getattr(self._ctx, "environment", None) == AccountEnvironment.LIVE
+            if self._ctx is not None
+            else True
+        )
 
         # 读取最近一次模型推断的波动率与方向概率，实现动态收割与动能衰竭提前离场
         pred_meta = self._last_pred_by_symbol.get(symbol)
@@ -256,15 +261,25 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
             self._hwm_by_symbol[symbol] = hwm
             ret = (price - entry) / entry
             gain_hwm = (hwm - entry) / entry
+            # 实盘保本护利盾：浮盈 >= +0.55%（已覆盖双边手续费）后，一旦回吐至 +0.22% 立即保本锁盈平仓
+            breakeven_shield = (
+                is_live_env
+                and gain_hwm >= Decimal("0.0055")
+                and ret <= Decimal("0.0022")
+            )
             # 盈利 >= 1.2% 后若利润回撤超过峰值的 40% 或触发移动止盈，立即落袋收割
             peak_giveback = (
                 self.params.dynamic_harvest_enabled
                 and gain_hwm >= Decimal("0.012")
-                and ret <= gain_hwm * Decimal("0.60")
+                and ret <= gain_hwm * (Decimal("0.65") if is_live_env else Decimal("0.60"))
             )
             trail_hit = (gain_hwm >= Decimal("0.015") and price <= hwm * (ONE - dyn_trail)) or peak_giveback
-            if ret <= -sl_ratio or ret >= tp_ratio or trail_hit:
-                reason_tag = "智能落袋收割" if ret > ZERO else "硬止损风控"
+            if ret <= -sl_ratio or ret >= tp_ratio or trail_hit or breakeven_shield:
+                reason_tag = (
+                    "实盘保本护利锁盈"
+                    if breakeven_shield
+                    else ("智能落袋收割" if ret > ZERO else "硬止损风控")
+                )
                 self._reflection["last_thought_zh"] = (
                     f"{symbol} 多单触发{reason_tag}（净收益率 {float(ret)*100:+.2f}%，峰值 {float(gain_hwm)*100:+.2f}%）"
                 )
@@ -280,14 +295,23 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
             self._lwm_by_symbol[symbol] = lwm
             ret = (entry - price) / entry
             gain_lwm = (entry - lwm) / entry
+            breakeven_shield = (
+                is_live_env
+                and gain_lwm >= Decimal("0.0055")
+                and ret <= Decimal("0.0022")
+            )
             peak_giveback = (
                 self.params.dynamic_harvest_enabled
                 and gain_lwm >= Decimal("0.012")
-                and ret <= gain_lwm * Decimal("0.60")
+                and ret <= gain_lwm * (Decimal("0.65") if is_live_env else Decimal("0.60"))
             )
             trail_hit = (gain_lwm >= Decimal("0.015") and price >= lwm * (ONE + dyn_trail)) or peak_giveback
-            if ret <= -sl_ratio or ret >= tp_ratio or trail_hit:
-                reason_tag = "智能落袋收割" if ret > ZERO else "硬止损风控"
+            if ret <= -sl_ratio or ret >= tp_ratio or trail_hit or breakeven_shield:
+                reason_tag = (
+                    "实盘保本护利锁盈"
+                    if breakeven_shield
+                    else ("智能落袋收割" if ret > ZERO else "硬止损风控")
+                )
                 self._reflection["last_thought_zh"] = (
                     f"{symbol} 空单触发{reason_tag}（净收益率 {float(ret)*100:+.2f}%，峰值 {float(gain_lwm)*100:+.2f}%）"
                 )
@@ -457,6 +481,12 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
             eff_pct = eff_pct * Decimal("0.65")
         eff_pct = max(Decimal("2.0"), min(Decimal("90.0"), eff_pct))
 
+        is_live_env = (
+            getattr(self._ctx, "environment", None) == AccountEnvironment.LIVE
+            if self._ctx is not None
+            else True
+        )
+        is_training_env = not is_live_env
         distilled_guards = (
             dict(self._moe_runtime.report.get("distilled_guards") or {})
             if self._moe_runtime is not None and isinstance(self._moe_runtime.report, dict)
@@ -467,14 +497,20 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
             min_signal_score=float(self.params.min_signal_score),
             min_expected_edge_bps=float(self.params.min_expected_edge_bps),
             distilled_guards=distilled_guards,
+            is_training_env=is_training_env,
         )
-        if self.params.self_reflection_enabled:
+        if self.params.self_reflection_enabled and is_live_env:
             prob_th = min(0.75, prob_th + float(self._reflection.get("prob_boost", 0.0)))
             min_edge_bps = min(80.0, min_edge_bps + float(self._reflection.get("edge_boost_bps", 0.0)))
-        eff_min_hold = max(
-            self.params.min_hold_bars,
-            int(distilled_guards.get("recommended_min_hold_bars") or 0),
-        ) + (int(self._reflection.get("hold_bonus", 0)) if self.params.self_reflection_enabled else 0)
+        eff_min_hold = (
+            self.params.min_hold_bars
+            if is_training_env
+            else max(
+                self.params.min_hold_bars,
+                int(distilled_guards.get("recommended_min_hold_bars") or 0),
+            )
+            + (int(self._reflection.get("hold_bonus", 0)) if self.params.self_reflection_enabled else 0)
+        )
 
         # 强负面动荡新闻告警：主动平掉逆风多仓
         if self.params.halt_new_longs_on_news and cur_pos > ZERO and adjusted_prob_up < 0.56:
@@ -535,28 +571,38 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
                         self._cooldown_until_bar[event.symbol] = bar_idx + self.params.cooldown_bars
                         return
 
-        if cur_pos != ZERO or sig_abs < min_sig:
-            return
-        if bar_idx <= self._cooldown_until_bar.get(event.symbol, -1):
-            return
-        if abs(pred.expected_return_bps) < min_edge_bps:
-            return
-
-        # 实盘安全双脑门禁：未获认证的自研模型绝不单独用于实盘开单，必须先由自研模型预过滤再交 DeepSeek 主决策
-        is_live_env = getattr(self.ctx, "environment", None) == AccountEnvironment.LIVE
         local_live_ready = bool(self.ctx.get_auxiliary_data("local_moe_live_ready", False))
         use_deepseek_primary = is_live_env and (
             self.params.require_deepseek_for_live or not local_live_ready
         )
+        # 实盘由 DeepSeek 主决策，只用温和预过滤（避免被本地模型过严门禁卡死导致零作为）；模拟盘可直接按有效门槛评估
+        pre_sig = max(5.5, min_sig * 0.55) if use_deepseek_primary else min_sig
+        pre_edge = max(10.0, min_edge_bps * 0.55) if use_deepseek_primary else min_edge_bps
+        pre_prob = max(0.52, prob_th - 0.03) if use_deepseek_primary else prob_th
+
+        if cur_pos != ZERO:
+            return
+        if sig_abs < pre_sig or abs(pred.expected_return_bps) < pre_edge:
+            self._reflection["last_thought_zh"] = (
+                f"{event.symbol} 当前信号强度 {pred.signal_score:+.1f}（预估边际 {pred.expected_return_bps:+.1f}bps），"
+                "暂未达到高质量开仓门槛，继续耐心持币观望。"
+            )
+            return
+        if bar_idx <= self._cooldown_until_bar.get(event.symbol, -1):
+            return
+
         ds_action_override: str | None = None
         if use_deepseek_primary:
             if not event.is_closed:
                 return
             trend_ok = (
-                (adjusted_prob_up >= prob_th and pred.signal_score >= min_sig and passes_causal_trend_filter(closes, is_long=True))
-                or (can_short and (1.0 - adjusted_prob_up) >= prob_th and pred.signal_score <= -min_sig and passes_causal_trend_filter(closes, is_long=False))
+                (adjusted_prob_up >= pre_prob and pred.signal_score >= pre_sig and passes_causal_trend_filter(closes, is_long=True))
+                or (can_short and (1.0 - adjusted_prob_up) >= pre_prob and pred.signal_score <= -pre_sig and passes_causal_trend_filter(closes, is_long=False))
             )
             if not trend_ok:
+                self._reflection["last_thought_zh"] = (
+                    f"{event.symbol} 短线趋势过滤未放行（看涨概率 {adjusted_prob_up*100:.1f}% · 信号 {pred.signal_score:+.1f}），暂不开仓避免逆势磨损。"
+                )
                 return
             ds_client = self.ctx.get_auxiliary_data("deepseek_live_client")
             ds_decision = await self._ask_deepseek_live_decision(
@@ -575,20 +621,23 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
                 can_short=can_short,
             )
             if not ds_decision:
+                self._reflection["last_thought_zh"] = (
+                    f"{event.symbol} 信号达标({pred.signal_score:+.1f})，处于 DeepSeek 冷却期或待下根K线确认。"
+                )
                 return
             act = str(ds_decision.get("action") or "HOLD").strip().upper()
             conf = float(ds_decision.get("confidence") or 0.0)
             reason_zh = str(ds_decision.get("reason_zh") or "")
             if act not in {"BUY", "SELL"} or conf < float(self.params.deepseek_min_confidence):
                 self._reflection["last_thought_zh"] = (
-                    f"{event.symbol} DeepSeek 主决策观望({act} 置信{conf:.2f}) · 自研MoE辅助分 {pred.signal_score:.1f} · {reason_zh}"
+                    f"{event.symbol} DeepSeek 主决策观望({act} 置信{conf:.2f}) · 辅助分 {pred.signal_score:.1f} · {reason_zh}"
                 )
                 return
             if act == "SELL" and not can_short:
                 return
             ds_action_override = act
             self._reflection["last_thought_zh"] = (
-                f"{event.symbol} DeepSeek 主决策={act}(置信{conf:.2f}) + MoE辅助({pred.signal_score:.1f})：{reason_zh}"
+                f"{event.symbol} DeepSeek 主决策={act}(置信{conf:.2f}) + 辅助分({pred.signal_score:.1f})：{reason_zh}"
             )
 
         # 小资金账户最多集中持有 1 个高胜率币种，避免 10U~25U 被拆散导致够不到最小下单额
@@ -665,6 +714,11 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
     async def on_fill(self, event: FillEvent) -> None:
         if not self.params.self_reflection_enabled:
             return
+        is_live_env = (
+            getattr(self._ctx, "environment", None) == AccountEnvironment.LIVE
+            if self._ctx is not None
+            else True
+        )
         self._reflection["total_fees_u"] = float(self._reflection.get("total_fees_u", 0.0)) + float(event.fee)
         if event.realized_pnl != ZERO:
             net_trade = float(event.realized_pnl) - float(event.fee)
@@ -676,20 +730,24 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
                 # 连续盈利后渐进恢复标准阈值与仓位系数
                 self._reflection["prob_boost"] = max(0.0, float(self._reflection.get("prob_boost", 0.0)) - 0.01)
                 self._reflection["edge_boost_bps"] = max(0.0, float(self._reflection.get("edge_boost_bps", 0.0)) - 2.0)
-                self._reflection["size_scale"] = min(1.1, float(self._reflection.get("size_scale", 1.0)) + 0.05)
+                self._reflection["size_scale"] = min(1.2, float(self._reflection.get("size_scale", 1.0)) + 0.05)
                 note = f"{event.symbol} 平仓净赚 {net_trade:+.3f} U，维持纪律"
             else:
                 streak = int(self._reflection.get("loss_streak", 0)) + 1
                 self._reflection["loss_streak"] = streak
-                # 亏损或手续费磨损时自动提高入场门槛、延长最低持仓、收缩单笔仓位
-                self._reflection["prob_boost"] = min(0.08, float(self._reflection.get("prob_boost", 0.0)) + 0.015)
-                self._reflection["edge_boost_bps"] = min(20.0, float(self._reflection.get("edge_boost_bps", 0.0)) + 4.0)
-                self._reflection["hold_bonus"] = min(3, int(self._reflection.get("hold_bonus", 0)) + 1)
-                self._reflection["size_scale"] = max(0.65, float(self._reflection.get("size_scale", 1.0)) * 0.88)
-                note = (
-                    f"{event.symbol} 平仓净亏 {net_trade:+.3f} U（连亏 {streak} 次），"
-                    f"自动提高入场置信 +{self._reflection['prob_boost']:.3f} / 边际 +{self._reflection['edge_boost_bps']:.0f}bps"
-                )
+                if is_live_env:
+                    # 实盘亏损时提高入场门槛、延长最低持仓、收缩单笔仓位
+                    self._reflection["prob_boost"] = min(0.08, float(self._reflection.get("prob_boost", 0.0)) + 0.015)
+                    self._reflection["edge_boost_bps"] = min(20.0, float(self._reflection.get("edge_boost_bps", 0.0)) + 4.0)
+                    self._reflection["hold_bonus"] = min(3, int(self._reflection.get("hold_bonus", 0)) + 1)
+                    self._reflection["size_scale"] = max(0.65, float(self._reflection.get("size_scale", 1.0)) * 0.88)
+                    note = (
+                        f"{event.symbol} 平仓净亏 {net_trade:+.3f} U（连亏 {streak} 次），"
+                        f"自动提高入场置信 +{self._reflection['prob_boost']:.3f} / 边际 +{self._reflection['edge_boost_bps']:.0f}bps"
+                    )
+                else:
+                    # 模拟盘继续保持积极仓位样本采集，仅记录亏损复盘用于模型微调
+                    note = f"{event.symbol} 模拟盘平仓样本 {net_trade:+.3f} U，已计入模型训练样本"
             notes = list(self._reflection.get("recent_notes") or [])
             notes.append(note)
             self._reflection["recent_notes"] = notes[-10:]

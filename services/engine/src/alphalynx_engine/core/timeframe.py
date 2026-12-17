@@ -116,8 +116,8 @@ def resolve_smart_timeframe(
     # AI / MoE / 趋势动量流派
     if atr_pct >= 0.022 or (vol_exp >= 1.45 and efficiency < 0.25):
         return "4h", f"剧烈震荡降噪升级 4h(ATR%={atr_pct*100:.2f}%, 效率={efficiency:.2f})"
-    if mode in {"aggressive", "extreme"} and efficiency >= 0.38 and 0.004 <= atr_pct <= 0.012:
-        return "15m", f"高效率单边趋势敏捷周期 15m(效率={efficiency:.2f})"
+    if mode in {"aggressive", "extreme", "ai_managed"} and (efficiency >= 0.25 or atr_pct <= 0.018):
+        return "15m", f"智能自适应敏捷周期 15m(ATR%={atr_pct*100:.2f}%, 效率={efficiency:.2f})"
     return "1h", f"趋势/AI 主周期 1h(ATR%={atr_pct*100:.2f}%, 效率={efficiency:.2f})"
 
 

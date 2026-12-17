@@ -156,6 +156,7 @@ class BotInstanceRuntime:
     _active_tp_sl: dict[str, tuple[Decimal | None, Decimal | None]] = field(default_factory=dict)
     _last_entry_ms: dict[str, int] = field(default_factory=dict)
     _closing_symbols: set[str] = field(default_factory=set)
+    _last_thought_logged: dict[str, tuple[str, float]] = field(default_factory=dict)
 
     def build_risk_snapshot(self) -> AccountRiskSnapshot:
         """基于最新实时权益生成风控检查账户快照。"""
@@ -237,39 +238,92 @@ class BotInstanceRuntime:
                     if auto_sl > ZERO:
                         intent = replace(intent, stop_loss_price=auto_sl)
         resting = self.shadow_broker.get_resting_refs() if self.shadow_broker is not None else ()
-        outcome = await self.gateway.execute_intent(
-            intent,
-            account=self.build_risk_snapshot(),
-            resting_orders=resting,
-        )
+        try:
+            outcome = await self.gateway.execute_intent(
+                intent,
+                account=self.build_risk_snapshot(),
+                resting_orders=resting,
+            )
+        except Exception as exc:  # noqa: BLE001
+            err_l = str(exc).lower()
+            if intent.reduce_only and (
+                "51169" in err_l
+                or "don't have any positions" in err_l
+                or "reduceonly" in err_l
+                or "reduce-only" in err_l
+            ):
+                bk = self.pnl_tracker.positions.get(intent.symbol)
+                if bk is not None:
+                    bk.signed_qty = ZERO
+                    bk.avg_entry_price = ZERO
+                self._sync_ctx_positions()
+                self._active_tp_sl.pop(intent.symbol, None)
+                await self._write_log(
+                    "INFO",
+                    f"{intent.symbol} 交易所已无持仓，已自动清除本地陈旧仓位记录并恢复空仓",
+                )
+                return GatewayDispatchOutcome(
+                    approved=False,
+                    risk_result=RiskEvaluationResult(
+                        decision=RiskDecision.REJECTED,
+                        rule_code="EXCHANGE_ALREADY_FLAT",
+                        severity=RiskEventSeverity.INFO,
+                        reason="交易所该方向已无持仓，跳过重复平仓",
+                    ),
+                    is_simulated=(self.environment != AccountEnvironment.LIVE),
+                )
+            raise
         self._pending_outcomes.append(outcome)
 
         if not outcome.approved:
             if outcome.risk_result.decision == RiskDecision.CIRCUIT_BREAK:
-                async with self._open_session() as session:
-                    await BotStateMachine.transition(
-                        self.bot,
-                        BotStatus.CIRCUIT_BROKEN,
-                        reason=f"触发 Lynx Shield 风控熔断: {outcome.risk_result.reason}",
-                        session=session,
+                if self.environment != AccountEnvironment.LIVE:
+                    # 模拟盘/测试网训练永不停止：记录事件后自动重置回撤基线并继续运行喂数
+                    base_eq = max(self.pnl_tracker.equity_usdt, self.bot.allocated_equity_usdt or Decimal("100"))
+                    self.day_start_equity = base_eq
+                    self.peak_equity = base_eq
+                    self.pnl_tracker.peak_equity_usdt = base_eq
+                    await self._write_log(
+                        "WARNING",
+                        f"模拟盘训练保护触发({outcome.risk_result.reason})，已自动重置回撤基线并继续运行以持续训练模型",
                     )
-                await self._write_log(
-                    "ERROR",
-                    f"风控熔断触发已停止机器人: {outcome.risk_result.reason}",
-                )
-            elif outcome.risk_result.auto_pause_bot:
-                async with self._open_session() as session:
-                    if BotStateMachine.can_transition(self.bot.status, BotStatus.PAUSED):
+                else:
+                    async with self._open_session() as session:
                         await BotStateMachine.transition(
                             self.bot,
-                            BotStatus.PAUSED,
-                            reason=f"风控连续亏损触发自动暂停: {outcome.risk_result.reason}",
+                            BotStatus.CIRCUIT_BROKEN,
+                            reason=f"触发 Lynx Shield 风控熔断: {outcome.risk_result.reason}",
                             session=session,
                         )
-                await self._write_log(
-                    "WARNING",
-                    f"连续亏损触发机器人自动暂停 ({intent.symbol}): {outcome.risk_result.reason}",
-                )
+                    await self._write_log(
+                        "ERROR",
+                        f"风控熔断触发已停止机器人: {outcome.risk_result.reason}",
+                    )
+            elif outcome.risk_result.auto_pause_bot:
+                if self.environment != AccountEnvironment.LIVE:
+                    base_eq = max(self.pnl_tracker.equity_usdt, self.bot.allocated_equity_usdt or Decimal("100"))
+                    self.day_start_equity = base_eq
+                    self.peak_equity = base_eq
+                    self.pnl_tracker.peak_equity_usdt = base_eq
+                    if getattr(self.strategy, "_reflection", None) and isinstance(self.strategy._reflection, dict):
+                        self.strategy._reflection["loss_streak"] = 0
+                    await self._write_log(
+                        "WARNING",
+                        f"模拟盘连亏保护触发({outcome.risk_result.reason})，已自动重置连亏计数并继续运行喂数",
+                    )
+                else:
+                    async with self._open_session() as session:
+                        if BotStateMachine.can_transition(self.bot.status, BotStatus.PAUSED):
+                            await BotStateMachine.transition(
+                                self.bot,
+                                BotStatus.PAUSED,
+                                reason=f"风控连续亏损触发自动暂停: {outcome.risk_result.reason}",
+                                session=session,
+                            )
+                    await self._write_log(
+                        "WARNING",
+                        f"连续亏损触发机器人自动暂停 ({intent.symbol}): {outcome.risk_result.reason}",
+                    )
             else:
                 await self._write_log(
                     "WARNING",
@@ -418,6 +472,18 @@ class BotInstanceRuntime:
                     for ord_ev, fill_ev in matched:
                         await self._persist_order_and_fill(ord_ev, fill_ev)
                 await self.strategy.on_bar(event)
+                refl = getattr(self.strategy, "_reflection", None)
+                if isinstance(refl, dict):
+                    thought = str(refl.get("last_thought_zh") or "").strip()
+                    if thought:
+                        import time as _t
+
+                        now_mono = _t.monotonic()
+                        prev_t, prev_ts = self._last_thought_logged.get(event.symbol, ("", 0.0))
+                        if thought != prev_t or (now_mono - prev_ts) >= 300.0:
+                            self._last_thought_logged[event.symbol] = (thought, now_mono)
+                            await self._write_log("INFO", f"[{event.symbol}] {thought}")
+                            await self._save_strategy_state()
 
             elif isinstance(event, TickEvent):
                 self.ctx.ingest_tick(event)
@@ -1111,8 +1177,11 @@ class BotWorkerManager:
         self,
         runtime: BotInstanceRuntime,
     ) -> ReconcileReport:
-        """启动/接管恢复时执行 SSOT 对账（成交/账单归因 + 外部冲突检测）。"""
-        return await self._reconcile_single_bot_truth(runtime, pause_on_conflict=True)
+        """启动/接管恢复时执行 SSOT 对账（实盘冲突即暂停；模拟盘自动重算续跑不断训）。"""
+        return await self._reconcile_single_bot_truth(
+            runtime,
+            pause_on_conflict=(runtime.environment == AccountEnvironment.LIVE),
+        )
 
     async def reconcile_all_active_bots(self) -> list[ReconcileReport]:
         """运行期周期性全量对账全部托管中的实盘与官方模拟盘机器人。"""
@@ -1122,7 +1191,10 @@ class BotWorkerManager:
                 continue
             if runtime.bot.status not in {BotStatus.RUNNING.value, BotStatus.PAPER.value}:
                 continue
-            rep = await self._reconcile_single_bot_truth(runtime, pause_on_conflict=True)
+            rep = await self._reconcile_single_bot_truth(
+                runtime,
+                pause_on_conflict=(runtime.environment == AccountEnvironment.LIVE),
+            )
             reports.append(rep)
             if rep.paused_for_conflict:
                 bid = str(runtime.bot.id)
