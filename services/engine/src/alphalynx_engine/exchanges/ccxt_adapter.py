@@ -33,7 +33,11 @@ from alphalynx_engine.exchanges.exceptions import (
     ExchangeMaintenanceError,
     ExchangeNetworkError,
     ExchangeRateLimitError,
+    InsufficientBalanceError,
+    InvalidPrecisionError,
+    MinNotionalError,
     OrderNotFoundError,
+    PositionNotFoundError,
     map_exchange_exception,
 )
 from alphalynx_engine.exchanges.precision import validate_and_format_order
@@ -325,6 +329,14 @@ class CcxtAdapter(ExchangeAdapter):
                     ExchangeRateLimitError,
                     ExchangeNetworkError,
                     ExchangeMaintenanceError,
+                ),
+                non_breaker_exceptions=(
+                    InsufficientBalanceError,
+                    InvalidPrecisionError,
+                    MinNotionalError,
+                    OrderNotFoundError,
+                    PositionNotFoundError,
+                    ExchangeAuthError,
                 ),
             )
         except Exception as exc:

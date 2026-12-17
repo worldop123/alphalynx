@@ -116,6 +116,7 @@ async def execute_with_resilience[T](
         asyncio.TimeoutError,
         OSError,
     ),
+    non_breaker_exceptions: tuple[type[BaseException], ...] = (),
 ) -> T:
     """统一包装外部异步调用：熔断校验 + 单次超时 + 指数退避重试。"""
     policy = retry_policy or RetryPolicy()
@@ -149,6 +150,8 @@ async def execute_with_resilience[T](
             )
             attempt += 1
             await asyncio.sleep(sleep_seconds)
+        except non_breaker_exceptions:
+            raise
         except BaseException:
             if circuit_breaker is not None:
                 await circuit_breaker.record_failure()

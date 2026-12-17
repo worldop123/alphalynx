@@ -68,3 +68,26 @@ async def test_circuit_breaker_opens_and_recovers() -> None:
     await breaker.before_call()
     await breaker.record_success()
     assert breaker.state == CircuitState.CLOSED
+
+
+@pytest.mark.asyncio
+async def test_non_breaker_exceptions_do_not_trip_circuit_breaker() -> None:
+    breaker = AsyncCircuitBreaker("okx:demo", failure_threshold=2, recovery_timeout_seconds=30.0)
+
+    class _BizReject(ValueError):
+        pass
+
+    async def _reject() -> None:
+        raise _BizReject("51170 reduce-only")
+
+    for _ in range(5):
+        with pytest.raises(_BizReject):
+            await execute_with_resilience(
+                _reject,
+                timeout_seconds=1.0,
+                retry_policy=RetryPolicy(max_retries=0),
+                circuit_breaker=breaker,
+                non_breaker_exceptions=(_BizReject,),
+            )
+    assert breaker.state == CircuitState.CLOSED
+

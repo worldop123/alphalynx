@@ -135,6 +135,8 @@ _EXCHANGE_CODE_MAP: dict[str, dict[str, type[ExchangeError]]] = {
         "51603": OrderNotFoundError,
         "51400": OrderNotFoundError,
         "51023": PositionNotFoundError,
+        "51169": PositionNotFoundError,
+        "51170": PositionNotFoundError,
         "50001": ExchangeMaintenanceError,
         "50026": ExchangeMaintenanceError,
         "50030": ExchangeMaintenanceError,
@@ -238,7 +240,16 @@ def map_exchange_exception(
 
     if any(
         kw in lowered
-        for kw in ("position not found", "no position", "reduceonly order is rejected")
+        for kw in (
+            "position not found",
+            "no position",
+            "reduceonly order is rejected",
+            "reduce-only order",
+            "don't have any positions",
+            "same trading direction",
+            "51169",
+            "51170",
+        )
     ):
         return PositionNotFoundError(
             f"[{normalized_ex}] {text}",

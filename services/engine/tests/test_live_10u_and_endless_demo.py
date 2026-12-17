@@ -474,3 +474,14 @@ async def test_open_order_guard_blocks_duplicate_entry_and_clamps_policy_leverag
     await strat.on_bar(next_bar)
     assert len(submitted_leverages) == 1
 
+
+def test_okx_51170_maps_to_position_not_found_without_breaker() -> None:
+    from alphalynx_engine.exchanges.exceptions import PositionNotFoundError, map_exchange_exception
+
+    exc = RuntimeError(
+        'okx {"code":"1","data":[{"sCode":"51170","sMsg":"Order failed. A reduce-only order can\'t be in the same trading direction as your existing positions."}]}'
+    )
+    mapped = map_exchange_exception(exc, exchange="okx")
+    assert isinstance(mapped, PositionNotFoundError)
+
+
