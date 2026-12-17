@@ -1134,7 +1134,7 @@ function CreateBotWizardInner(): ReactElement {
       discardDraft();
       toast({
         title: "AI 全自动智能托管已启动",
-        description: `${botObj?.name ?? "AlphaLynx Autopilot"} · MoE 模型 + 全市场动荡新闻护盾已接管`,
+        description: `${botObj?.name ?? "AlphaLynx Autopilot"} · AlphaLynx 智能托管与全球宏观风控已接管`,
         variant: "success",
       });
       if (botObj?.id) {
@@ -1190,7 +1190,7 @@ function CreateBotWizardInner(): ReactElement {
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#16C784]/40 bg-gradient-to-r from-[#16C784]/10 via-[#00E5FF]/10 to-transparent px-4 py-3 text-xs">
         <div className="space-y-1">
           <div className="flex items-center gap-2 font-bold text-[#16C784]">
-            <span>AI Autopilot 全自动托管模式（MoE 本地模型 + 全球宏观新闻风控）</span>
+            <span>AI 全自动智能托管模式（智能量化决策 + 全球宏观新闻风控）</span>
             <Badge variant="profit">推荐 · 免调参</Badge>
           </div>
           <p className="text-[11px] text-[var(--lynx-text-muted)]">

@@ -78,8 +78,8 @@ class XiaoLingReply:
     tool_calls_executed: tuple[str, ...] = field(default_factory=tuple)
     blocked_write_attempts: tuple[str, ...] = field(default_factory=tuple)
     disclaimer: str = (
-        "提示：AI 助手小灵默认由自研本地轻量模型极速响应（0 外部 Token），仅提供只读数据查询与量化分析，"
-        "所有交易执行均受 Lynx Shield 硬风控约束，严禁直接下单。"
+        "提示：AI 助手小灵仅提供只读数据查询与量化分析，"
+        "所有交易执行均受 Lynx Shield 风控保护，不支持直接下单。"
     )
 
 
@@ -247,12 +247,12 @@ class XiaoLingAssistant:
         realized_s = str(pnl_data.get("realized_pnl_usdt", "0"))
         unrealized_s = str(pnl_data.get("unrealized_pnl_usdt", "0"))
         lines.append(
-            f"**小灵 · 自研模型极速直答**（当前模式 `{trading_mode}` · 机器人共 {total_bots} 台 / 运行中 {active_bots_count} 台）"
+            f"**小灵 · 实时账户简报**（当前模式 `{trading_mode}` · 机器人共 {total_bots} 台 / 运行中 {active_bots_count} 台）"
         )
         if bots_list:
             lines.append(
                 f"- **账户盈亏快照**：累计已实现 `{realized_s} U` · 当前持仓浮盈 `{unrealized_s} U`"
-                + (f" · 运行中示例：`{'、'.join(running_names[:3])}`" if running_names else "")
+                + (f" · 运行中：`{'、'.join(running_names[:3])}`" if running_names else "")
             )
         active_pos = [p for p in positions_list if str(p.get("side", "flat")) != "flat"]
         if active_pos:
@@ -267,28 +267,24 @@ class XiaoLingAssistant:
             dir_zh = quant_snap.get("direction_zh", "中性观望")
             score_q = quant_snap.get("signal_score", 0)
             prob_q = round(float(quant_snap.get("prob_up", 0.5)) * 100, 1)
-            inf_ms = quant_snap.get("inference_ms", 0)
-            live_ready = bool(quant_snap.get("live_ready", False))
             lines.append(
-                f"- **自研 MoE 量化研判（{sym_q} · 推理 {inf_ms}ms）**：`{dir_zh}`（信号分 `{score_q}` · 上涨概率 `{prob_q}%` · "
-                + ("已认证可辅助实盘" if live_ready else "目前仅作模拟盘训练与实盘辅助，实盘主决策由 DeepSeek 守护")
-                + "）"
+                f"- **趋势参考（{sym_q}）**：`{dir_zh}`（强度评分 `{score_q}` · 看涨倾向 `{prob_q}%`）"
             )
         if market_news_summary:
-            lines.append(f"- **全网动荡与宏观新闻**：{market_news_summary}")
+            lines.append(f"- **市场动荡与宏观要闻**：{market_news_summary}")
 
         q_lower = question.lower()
         if any(k in q_lower for k in ("亏", "手续费", "回撤", "稳", "止损", "赚钱")):
             lines.append(
-                "- **策略与风控建议**：小资金优先选 `1h / smart` 周期与高盈亏比低换手策略，开启扣费边际门控（`>= 24 bps`）防止高频磨手续费；实盘资金由 DeepSeek 主决策 + Lynx Shield 强制止损/熔断护航。"
+                "- **风控与策略建议**：小资金优先选 `1h / 智能周期` 与高盈亏比低换手策略，开启扣费净利过滤可有效减少震荡磨损，系统会自动守护止损与每日回撤上限。"
             )
         elif any(k in q_lower for k in ("实盘", "10u", "合约", "开单")):
             lines.append(
-                "- **实盘提示**：实盘已开启「DeepSeek 主决策 + 自研 MoE 预过滤辅助」双脑机制，只有满足预期边际与置信度才会开仓；可在总览按「今天 / 昨天 / 自定义日期」核对每笔成交与扣费净利。"
+                "- **实盘提示**：实盘已开启多重风控与边际收益过滤，可在总览页按「今天 / 昨天 / 自定义日期」核对每笔成交与扣费净收益。"
             )
         else:
             lines.append(
-                f"- **针对你的提问「{question}」**：如需更深入的长文推演或跨事件解读，可开启聊天框「DeepSeek Flash 深度分析」开关；日常盯盘查询默认由本地自研引擎毫秒级免费响应。"
+                f"- **参考建议**：针对你的提问「{question}」，如果需要更详细的长文推演，可点击右上角切换「深度研判」模式。"
             )
 
         answer_text = "\n".join(lines)
