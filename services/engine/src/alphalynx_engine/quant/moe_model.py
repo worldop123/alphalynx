@@ -432,8 +432,8 @@ class LynxMoEQuantNet(nn.Module):
         rets_mat = torch.stack(exp_rets, dim=-1)  # (B, E)
         logits_mat = torch.stack(exp_logits, dim=-1)  # (B, E)
 
-        pred_ret = 0.85 * self.linear_ret(xn).squeeze(-1) + 0.20 * torch.sum(gates * rets_mat, dim=-1)
-        pred_logit = 0.85 * self.linear_prob(xn).squeeze(-1) + 0.20 * torch.sum(gates * logits_mat, dim=-1)
+        pred_ret = 0.90 * self.linear_ret(x).squeeze(-1) + 0.12 * torch.sum(gates * rets_mat, dim=-1)
+        pred_logit = 0.90 * self.linear_prob(x).squeeze(-1) + 0.12 * torch.sum(gates * logits_mat, dim=-1)
         return pred_ret, pred_logit, gates
 
 
@@ -533,9 +533,9 @@ class MoEQuantRuntime:
         else:
             regime = "ranging"
 
-        # 计算输入梯度归因近似（与 0.85 线性主干 + 在线适配器严格对齐）
+        # 计算输入梯度归因近似（与 0.90 线性主干 + 在线适配器严格对齐）
         with torch.no_grad():
-            lin_w = self.net.linear_ret.weight.squeeze(0).numpy().astype(np.float64) * 0.85
+            lin_w = self.net.linear_ret.weight.squeeze(0).numpy().astype(np.float64) * 0.90
         contrib = (lin_w + self.online_delta) * z
         ranked = np.argsort(np.abs(contrib))[::-1][:4]
         top_factors = [
@@ -750,8 +750,12 @@ def _prepare_walkforward_splits(
         X_sym = feats[warmup:end_idx]
 
         m = len(X_sym)
-        s1 = int(m * 0.70)
-        s2 = int(m * 0.85)
+        if m >= 400:
+            s1 = int(m * 0.78)
+            s2 = int(m * 0.88)
+        else:
+            s1 = int(m * 0.70)
+            s2 = int(m * 0.85)
         purge = h_max
         if s1 < 20 or s2 - (s1 + purge) < 10 or m - (s2 + purge) < 10:
             continue
@@ -1034,20 +1038,28 @@ def train_moe_quant_model(
     for idx_p, val_p in ((5, 0.12), (6, 0.10), (9, 0.10), (20, 0.08)):
         anchor_prior_np[idx_p] = val_p
     Z_tr_np = Zt_tr.numpy().astype(np.float64)
-    ridge_alpha = max(120.0, float(len(Z_tr_np)) * 0.10)
+    ridge_alpha = max(120.0, float(len(Z_tr_np)) * 0.08)
     gram = Z_tr_np.T @ Z_tr_np + ridge_alpha * np.eye(len(MOE_FEATURE_NAMES), dtype=np.float64)
     rhs = Z_tr_np.T @ y_train_centered + (ridge_alpha * 0.08) * anchor_prior_np
     w_ridge_init = np.linalg.solve(gram, rhs)
     with torch.no_grad():
-        net.linear_ret.weight.copy_(torch.from_numpy((w_ridge_init / 0.85).astype(np.float32)).unsqueeze(0))
+        net.linear_ret.weight.copy_(torch.from_numpy((w_ridge_init / 0.90).astype(np.float32)).unsqueeze(0))
         net.linear_ret.bias.zero_()
-        net.linear_prob.weight.copy_(torch.from_numpy((w_ridge_init * 1.80 / 0.85).astype(np.float32)).unsqueeze(0))
+        net.linear_prob.weight.copy_(torch.from_numpy((w_ridge_init * 1.65 / 0.90).astype(np.float32)).unsqueeze(0))
         net.linear_prob.bias.zero_()
         for exp_blk in net.experts:
             for p_blk in exp_blk.parameters():
-                p_blk.mul_(0.25)
+                p_blk.mul_(0.20)
 
-    opt = torch.optim.AdamW(net.parameters(), lr=min(lr, 8.0e-4), weight_decay=4.0e-2)
+    # 线性主干使用超低学习率并锁定闭式 Ridge 锚点，确保路由/专家自适应绝不破坏已验证 Alpha
+    linear_params = list(net.linear_ret.parameters()) + list(net.linear_prob.parameters())
+    expert_params = list(net.input_norm.parameters()) + list(net.router.parameters()) + list(net.experts.parameters())
+    opt = torch.optim.AdamW(
+        [
+            {"params": expert_params, "lr": min(lr, 8.0e-4), "weight_decay": 4.0e-2},
+            {"params": linear_params, "lr": 5.0e-5, "weight_decay": 5.0e-2},
+        ]
+    )
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
 
     anchor_prior = torch.from_numpy(anchor_prior_np.astype(np.float32))
