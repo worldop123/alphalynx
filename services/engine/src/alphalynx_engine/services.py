@@ -187,7 +187,7 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                 aux_http = httpx.AsyncClient(timeout=8.0, follow_redirects=True)
                 close_callbacks.append(aux_http.aclose)
                 from alphalynx_engine.ai.client import DeepSeekClient
-                from alphalynx_engine.quant.auto_trainer import AUTO_TRAINER_REPORT_PATH
+                from alphalynx_engine.quant.auto_trainer import DEFAULT_REPORT_PATH
 
                 ds_live_key = cfg.deepseek_api_key.get_secret_value().strip()
                 deepseek_live_client = (
@@ -201,9 +201,9 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                     else None
                 )
                 local_moe_live_ready = False
-                if AUTO_TRAINER_REPORT_PATH.exists():
+                if DEFAULT_REPORT_PATH.exists():
                     with contextlib.suppress(Exception):
-                        rep_doc = json.loads(AUTO_TRAINER_REPORT_PATH.read_text(encoding="utf-8"))
+                        rep_doc = json.loads(DEFAULT_REPORT_PATH.read_text(encoding="utf-8"))
                         local_moe_live_ready = bool(rep_doc.get("live_ready", False))
 
                 loop_tick = 0

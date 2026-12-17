@@ -518,4 +518,14 @@ def test_overview_date_window_resolution() -> None:
     assert e_utc > s_utc
 
 
+def test_engine_worker_live_deepseek_and_report_path_imports() -> None:
+    from alphalynx_engine.ai.client import DeepSeekClient
+    from alphalynx_engine.quant.auto_trainer import DEFAULT_REPORT_PATH
+
+    assert DEFAULT_REPORT_PATH.name == "auto_trainer_report.json"
+    cli = DeepSeekClient(api_key="sk-test", model="deepseek-chat", timeout_seconds=12.0)
+    assert cli.is_configured is True
+
+
+
 
