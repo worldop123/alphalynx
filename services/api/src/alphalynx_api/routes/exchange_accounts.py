@@ -160,6 +160,14 @@ class ExchangeAccountView(BaseModel):
     last_checked_at: datetime | None
     created_at: datetime
     cached_equity_usdt: str | None = None
+    free_usdt: str | None = None
+    used_usdt: str | None = None
+    total_usdt: str | None = None
+    equity_usdt: str | None = None
+    unrealized_pnl_usdt: str | None = None
+    margin_ratio_pct: str | None = None
+    assets: list[dict[str, Any]] | None = None
+    balances_updated_at_ms: int | None = None
     sync_health: dict[str, Any] | None = None
     all_wallets: list[dict[str, Any]] | None = None
 
@@ -173,10 +181,105 @@ class CreateExchangeAccountResponse(BaseModel):
     ip_whitelist_guide: str
 
 
+def _parse_balance_summary(
+    raw_balances: Any,
+    pnl_data: dict[str, Any] | None,
+    cached_equity: Any,
+) -> dict[str, Any]:
+    """统一标准化各交易所（OKX 列表格式 / Binance 字典格式）的可用/冻结余额与币种明细。"""
+    entries: list[dict[str, Any]] = []
+    if isinstance(raw_balances, list):
+        for item in raw_balances:
+            if isinstance(item, dict):
+                entries.append(item)
+    elif isinstance(raw_balances, dict):
+        for cur, item in raw_balances.items():
+            if isinstance(item, dict):
+                entries.append({"currency": item.get("currency") or cur, **item})
+
+    def _to_float(v: Any) -> float:
+        try:
+            f = float(v or 0)
+            return f if f == f else 0.0
+        except (TypeError, ValueError):
+            return 0.0
+
+    free_usdt: float | None = None
+    used_usdt: float | None = None
+    total_usdt: float | None = None
+    assets: list[dict[str, Any]] = []
+    priority = {"USDT": 0, "USDC": 1, "FDUSD": 2, "BTC": 3, "ETH": 4, "SOL": 5, "OKB": 6, "BNB": 7}
+
+    for entry in entries:
+        cur = str(entry.get("currency") or entry.get("coin") or "").upper().strip()
+        if not cur:
+            continue
+        free_v = _to_float(entry.get("free") if entry.get("free") is not None else entry.get("available"))
+        used_v = _to_float(entry.get("used") if entry.get("used") is not None else entry.get("frozen"))
+        tot_v = _to_float(entry.get("total"))
+        if tot_v == 0.0 and (free_v > 0.0 or used_v > 0.0):
+            tot_v = free_v + used_v
+        if cur == "USDT":
+            free_usdt = free_v
+            used_usdt = used_v
+            total_usdt = tot_v
+        if tot_v >= 0.0001 or (cur in ("BTC", "ETH") and tot_v > 1e-6):
+            assets.append(
+                {
+                    "currency": cur,
+                    "free": f"{free_v:.6f}".rstrip("0").rstrip(".") or "0",
+                    "used": f"{used_v:.6f}".rstrip("0").rstrip(".") or "0",
+                    "total": f"{tot_v:.6f}".rstrip("0").rstrip(".") or "0",
+                }
+            )
+
+    assets.sort(key=lambda a: (priority.get(a["currency"], 99), -_to_float(a["total"])))
+
+    eq_val: str | None = None
+    upnl_val: str | None = None
+    margin_ratio: str | None = None
+    if isinstance(pnl_data, dict):
+        if pnl_data.get("equity_usdt") is not None:
+            eq_val = str(pnl_data["equity_usdt"])
+        if pnl_data.get("unrealized_pnl_usdt") is not None:
+            upnl_val = str(pnl_data["unrealized_pnl_usdt"])
+        if pnl_data.get("margin_ratio_pct") is not None:
+            margin_ratio = str(pnl_data["margin_ratio_pct"])
+
+    if eq_val is None or _to_float(eq_val) == 0.0:
+        if cached_equity is not None and _to_float(cached_equity) > 0.0:
+            eq_val = str(cached_equity)
+        elif total_usdt is not None and total_usdt > 0.0:
+            eq_val = f"{total_usdt:.6f}".rstrip("0").rstrip(".")
+
+    return {
+        "free_usdt": f"{free_usdt:.6f}".rstrip("0").rstrip(".") or "0" if free_usdt is not None else None,
+        "used_usdt": f"{used_usdt:.6f}".rstrip("0").rstrip(".") or "0" if used_usdt is not None else None,
+        "total_usdt": f"{total_usdt:.6f}".rstrip("0").rstrip(".") or "0" if total_usdt is not None else None,
+        "equity_usdt": eq_val,
+        "unrealized_pnl_usdt": upnl_val,
+        "margin_ratio_pct": margin_ratio,
+        "assets": assets[:8],
+    }
+
+
 def _to_account_view(
-    record: ExchangeAccount, *, health_override: dict[str, Any] | None = None
+    record: ExchangeAccount,
+    *,
+    health_override: dict[str, Any] | None = None,
+    balances_data: Any = None,
+    pnl_data: dict[str, Any] | None = None,
+    all_wallets_override: list[dict[str, Any]] | None = None,
+    balances_updated_at_ms: int | None = None,
 ) -> ExchangeAccountView:
     perm = dict(record.permissions or {})
+    cached_eq = perm.get("cached_equity_usdt")
+    summary = _parse_balance_summary(balances_data, pnl_data, cached_eq)
+    wallets = (
+        all_wallets_override
+        if all_wallets_override is not None
+        else (perm.get("all_wallets") if isinstance(perm.get("all_wallets"), list) else None)
+    )
     return ExchangeAccountView(
         id=record.id,
         user_id=record.user_id,
@@ -189,13 +292,19 @@ def _to_account_view(
         status=record.status,
         last_checked_at=record.last_checked_at,
         created_at=record.created_at,
-        cached_equity_usdt=(
-            str(perm["cached_equity_usdt"]) if perm.get("cached_equity_usdt") is not None else None
-        ),
+        cached_equity_usdt=(str(cached_eq) if cached_eq is not None else None),
+        free_usdt=summary["free_usdt"],
+        used_usdt=summary["used_usdt"],
+        total_usdt=summary["total_usdt"],
+        equity_usdt=summary["equity_usdt"],
+        unrealized_pnl_usdt=summary["unrealized_pnl_usdt"],
+        margin_ratio_pct=summary["margin_ratio_pct"],
+        assets=summary["assets"],
+        balances_updated_at_ms=balances_updated_at_ms,
         sync_health=health_override or (
             perm.get("sync_health") if isinstance(perm.get("sync_health"), dict) else None
         ),
-        all_wallets=perm.get("all_wallets") if isinstance(perm.get("all_wallets"), list) else None,
+        all_wallets=wallets,
     )
 
 
@@ -384,11 +493,25 @@ async def list_exchange_accounts(
     views: list[ExchangeAccountView] = []
     for row in rows:
         health_doc = await _read_redis_json(kv, f"account:snapshot:{row.id}:health")
+        bal_doc = await _read_redis_json(kv, f"account:snapshot:{row.id}:balances")
+        pnl_doc = await _read_redis_json(kv, f"account:snapshot:{row.id}:pnl")
+        wal_doc = await _read_redis_json(kv, f"account:snapshot:{row.id}:all_wallets")
         health_data = health_doc.get("data") if isinstance(health_doc, dict) else None
+        bal_data = bal_doc.get("data") if isinstance(bal_doc, dict) else None
+        pnl_data = pnl_doc.get("data") if isinstance(pnl_doc, dict) else None
+        wal_data = wal_doc.get("data") if isinstance(wal_doc, dict) and isinstance(wal_doc.get("data"), list) else None
+        bal_ts = (
+            (bal_doc.get("updated_at_ms") if isinstance(bal_doc, dict) else None)
+            or (pnl_doc.get("updated_at_ms") if isinstance(pnl_doc, dict) else None)
+        )
         views.append(
             _to_account_view(
                 row,
                 health_override=health_data if isinstance(health_data, dict) else None,
+                balances_data=bal_data,
+                pnl_data=pnl_data if isinstance(pnl_data, dict) else None,
+                all_wallets_override=wal_data,
+                balances_updated_at_ms=int(bal_ts) if bal_ts is not None else None,
             )
         )
     return success_response(views)

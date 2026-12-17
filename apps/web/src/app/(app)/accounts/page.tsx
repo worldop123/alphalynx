@@ -11,6 +11,7 @@ import {
   TabsContent,
   TabsList,
   TabsTrigger,
+  asNum,
   asStr,
   errMsg,
   useLynxToast,
@@ -21,6 +22,7 @@ import {
   Copy,
   ExternalLink,
   KeyRound,
+  RefreshCw,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
@@ -41,8 +43,47 @@ interface AccountRow {
   label: string;
   maskedKey: string;
   balanceUsdt: number;
+  freeUsdt: number | null;
+  usedUsdt: number | null;
+  assets: Array<{ currency: string; free: string; used: string; total: string }>;
+  wsStatus: string;
+  lastError: string | null;
   streamConnected: boolean;
   permissions: { read: boolean; trade: boolean; withdraw: boolean };
+}
+
+function mapAccountApiItem(item: Record<string, unknown>): AccountRow {
+  const perm = (item.permissions as Record<string, unknown> | undefined) ?? {};
+  const health = (item.sync_health as Record<string, unknown> | undefined) ?? {};
+  const rawAssets = Array.isArray(item.assets) ? (item.assets as Array<Record<string, unknown>>) : [];
+  const wsStatus = asStr(health.ws_status, item.status === "active" ? "connected" : "reconnecting");
+  const eq = asNum(item.equity_usdt ?? item.cached_equity_usdt, 0);
+  const freeU = item.free_usdt !== null && item.free_usdt !== undefined ? asNum(item.free_usdt, 0) : null;
+  const usedU = item.used_usdt !== null && item.used_usdt !== undefined ? asNum(item.used_usdt, 0) : null;
+  return {
+    id: asStr(item.id),
+    exchange: asStr(item.exchange, "okx"),
+    env: asStr(item.env, "demo") as "live" | "demo" | "testnet",
+    label: asStr(item.label),
+    maskedKey: asStr(item.masked_api_key, "****"),
+    balanceUsdt: eq,
+    freeUsdt: freeU,
+    usedUsdt: usedU,
+    assets: rawAssets.map((a) => ({
+      currency: asStr(a.currency),
+      free: asStr(a.free, "0"),
+      used: asStr(a.used, "0"),
+      total: asStr(a.total, "0"),
+    })),
+    wsStatus,
+    lastError: health.last_error ? asStr(health.last_error) : null,
+    streamConnected: wsStatus === "connected",
+    permissions: {
+      read: Boolean(perm.read ?? true),
+      trade: Boolean(perm.trade ?? true),
+      withdraw: Boolean(perm.withdraw ?? false),
+    },
+  };
 }
 
 interface HumanErrorGuide {
@@ -118,7 +159,7 @@ function mapClientBindError(rawMsg: string): HumanErrorGuide {
 export default function ExchangeAccountsPage(): ReactElement {
   const router = useRouter();
   const { toast } = useLynxToast();
-  const { apiClient } = useConsoleRealtime();
+  const { apiClient, syncExchangeAccount } = useConsoleRealtime();
   const userId = useAppStore((s) => s.userId);
   const accessToken = useAppStore((s) => s.accessToken);
   const setPageContext = useAppStore((s) => s.setPageContext);
@@ -149,6 +190,7 @@ export default function ExchangeAccountsPage(): ReactElement {
   const [formGuide, setFormGuide] = useState<HumanErrorGuide | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [refreshingAccounts, setRefreshingAccounts] = useState(false);
+  const [syncingId, setSyncingId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<AccountRow | null>(null);
 
   const handleRefreshAccounts = async (): Promise<void> => {
@@ -158,25 +200,8 @@ export default function ExchangeAccountsPage(): ReactElement {
     setRefreshingAccounts(true);
     try {
       const res = await apiClient.listExchangeAccounts();
-      setAccounts(
-        res.data.map((item) => ({
-          id: asStr(item.id),
-          exchange: asStr(item.exchange, "okx"),
-          env: asStr(item.env, "demo") as "live" | "demo" | "testnet",
-          label: asStr(item.label),
-          maskedKey: asStr(item.masked_api_key, "****"),
-          balanceUsdt: 0,
-          streamConnected: item.status === "active",
-          permissions: {
-            read: Boolean((item.permissions as Record<string, unknown> | undefined)?.read ?? true),
-            trade: Boolean((item.permissions as Record<string, unknown> | undefined)?.trade ?? true),
-            withdraw: Boolean(
-              (item.permissions as Record<string, unknown> | undefined)?.withdraw ?? false
-            ),
-          },
-        }))
-      );
-      toast({ title: "账户连接状态已刷新", variant: "success" });
+      setAccounts(res.data.map((item) => mapAccountApiItem(item)));
+      toast({ title: "账户连接状态与真实余额已刷新", variant: "success" });
     } catch (err: unknown) {
       toast({ title: "刷新失败", description: errMsg(err, "请重试"), variant: "error" });
     } finally {
@@ -211,24 +236,7 @@ export default function ExchangeAccountsPage(): ReactElement {
         if (cancelled) {
           return;
         }
-        setAccounts(
-          res.data.map((item) => ({
-            id: asStr(item.id),
-            exchange: asStr(item.exchange, "okx"),
-            env: asStr(item.env, "demo") as "live" | "demo" | "testnet",
-            label: asStr(item.label),
-            maskedKey: asStr(item.masked_api_key, "****"),
-            balanceUsdt: 0,
-            streamConnected: item.status === "active",
-            permissions: {
-              read: Boolean((item.permissions as Record<string, unknown> | undefined)?.read ?? true),
-              trade: Boolean((item.permissions as Record<string, unknown> | undefined)?.trade ?? true),
-              withdraw: Boolean(
-                (item.permissions as Record<string, unknown> | undefined)?.withdraw ?? false
-              ),
-            },
-          }))
-        );
+        setAccounts(res.data.map((item) => mapAccountApiItem(item)));
       })
       .catch((err: unknown) => {
         if (!cancelled) {
@@ -314,6 +322,11 @@ export default function ExchangeAccountsPage(): ReactElement {
             `${parsed.data.apiKey.slice(0, 4)}****${parsed.data.apiKey.slice(-4)}`
           ),
           balanceUsdt: 0,
+          freeUsdt: null,
+          usedUsdt: null,
+          assets: [],
+          wsStatus: "reconnecting",
+          lastError: null,
           streamConnected: item.status === "active",
           permissions: { read: true, trade: true, withdraw: false },
         };
@@ -326,6 +339,11 @@ export default function ExchangeAccountsPage(): ReactElement {
           label: parsed.data.label,
           maskedKey: masked,
           balanceUsdt: parsed.data.env === "live" ? 0 : 10000,
+          freeUsdt: parsed.data.env === "live" ? 0 : 10000,
+          usedUsdt: 0,
+          assets: [],
+          wsStatus: "connected",
+          lastError: null,
           streamConnected: true,
           permissions: { read: true, trade: true, withdraw: false },
         };
@@ -340,7 +358,10 @@ export default function ExchangeAccountsPage(): ReactElement {
       setSubmitting(false);
     }
 
-    setAccounts((prev) => [createdRow, ...prev]);
+    if (createdRow) {
+      const nextRow = createdRow;
+      setAccounts((prev) => [nextRow, ...prev]);
+    }
     setLabel("");
     setApiKey("");
     setApiSecret("");
@@ -897,13 +918,54 @@ export default function ExchangeAccountsPage(): ReactElement {
                       </div>
                     </div>
 
-                    <div className="flex items-center justify-between gap-4 sm:justify-end">
-                      <div className="text-left sm:text-right">
-                        <div className="text-[10px] text-[var(--lynx-text-muted)]">账户权益</div>
-                        <div className="lynx-mono-num text-base font-bold text-[var(--lynx-text)]">
-                          <FlashCell value={liveBal}>${liveBal.toFixed(2)}</FlashCell>
+                    <div className="flex flex-wrap items-center justify-between gap-4 sm:justify-end">
+                      <div className="flex items-center gap-4 text-left sm:text-right">
+                        {acc.freeUsdt !== null ? (
+                          <div>
+                            <div className="text-[10px] text-[var(--lynx-text-muted)]">可用 USDT</div>
+                            <div className="lynx-mono-num text-sm font-black text-[#00E5FF]">
+                              <FlashCell value={acc.freeUsdt}>${acc.freeUsdt.toFixed(2)}</FlashCell>
+                            </div>
+                          </div>
+                        ) : null}
+                        {acc.usedUsdt !== null && acc.usedUsdt > 0 ? (
+                          <div>
+                            <div className="text-[10px] text-[var(--lynx-text-muted)]">占用/冻结</div>
+                            <div className="lynx-mono-num text-sm font-semibold text-amber-400">
+                              ${acc.usedUsdt.toFixed(2)}
+                            </div>
+                          </div>
+                        ) : null}
+                        <div>
+                          <div className="text-[10px] text-[var(--lynx-text-muted)]">账户总权益</div>
+                          <div className="lynx-mono-num text-base font-bold text-[var(--lynx-text)]">
+                            <FlashCell value={liveBal}>${liveBal.toFixed(2)}</FlashCell>
+                          </div>
                         </div>
                       </div>
+                      <button
+                        type="button"
+                        disabled={syncingId === acc.id}
+                        onClick={() => {
+                          setSyncingId(acc.id);
+                          void syncExchangeAccount(acc.id)
+                            .then(() => apiClient.listExchangeAccounts())
+                            .then((res) => {
+                              setAccounts(res.data.map((item) => mapAccountApiItem(item)));
+                              toast({ title: `已完成 ${acc.label} 真实余额同步`, variant: "success" });
+                            })
+                            .catch((err: unknown) => {
+                              toast({ title: "同步失败", description: errMsg(err, "请重试"), variant: "error" });
+                            })
+                            .finally(() => {
+                              setSyncingId(null);
+                            });
+                        }}
+                        className="inline-flex min-h-[40px] items-center gap-1 rounded-lg border border-[#00E5FF]/40 px-2.5 py-1.5 text-xs font-medium text-[#00E5FF] hover:bg-[#00E5FF]/10 disabled:opacity-50"
+                      >
+                        <RefreshCw className={`h-3.5 w-3.5 ${syncingId === acc.id ? "animate-spin" : ""}`} />
+                        <span>{syncingId === acc.id ? "同步中" : "同步"}</span>
+                      </button>
                       <button
                         type="button"
                         aria-label={`解绑 ${acc.label}`}
@@ -916,6 +978,27 @@ export default function ExchangeAccountsPage(): ReactElement {
                       </button>
                     </div>
                   </div>
+
+                  {acc.assets.length > 0 ? (
+                    <div className="flex flex-wrap gap-1.5">
+                      {acc.assets.slice(0, 6).map((asset) => (
+                        <span
+                          key={asset.currency}
+                          className="lynx-mono-num inline-flex items-center gap-1 rounded-md border border-[var(--lynx-glass-border)] bg-black/20 px-2 py-0.5 text-[10px]"
+                        >
+                          <span className="font-bold text-[var(--lynx-text)]">{asset.currency}</span>
+                          <span className="text-[var(--lynx-text-muted)]">{asset.free}</span>
+                        </span>
+                      ))}
+                    </div>
+                  ) : null}
+
+                  {!acc.streamConnected && acc.lastError ? (
+                    <div className="flex items-center gap-2 rounded-lg border border-[#EA3943]/30 bg-[#EA3943]/10 px-3 py-2 text-[11px] text-[#EA3943]">
+                      <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+                      <span>连接诊断：{acc.lastError}</span>
+                    </div>
+                  ) : null}
 
                   {acc.env !== "live" && liveBal <= 0 ? (
                     <div className="flex items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-500">

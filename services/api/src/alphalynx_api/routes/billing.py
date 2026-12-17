@@ -1,11 +1,15 @@
 """商业化路由：套餐查询/管理、支付订单与 Webhook、高水位盈利分成、多级邀请返佣与经纪商对账。"""
 
 import uuid
+from datetime import timedelta
 from decimal import Decimal
 from typing import Any, Literal
 
 from alphalynx_shared.db.models import (
+    AiCallRecord,
     AuditLog,
+    BacktestJob,
+    Bot,
     CommissionWithdrawal,
     PaymentOrder,
     Plan,
@@ -15,13 +19,13 @@ from alphalynx_shared.db.models import (
     Subscription,
     User,
 )
-from alphalynx_shared.enums import CommissionStatus, RoleCode
+from alphalynx_shared.enums import BacktestStatus, BotStatus, CommissionStatus, RoleCode
 from alphalynx_shared.exceptions import ConflictError, NotFoundError, ValidationError
 from alphalynx_shared.schemas import ApiResponse, success_response
-from alphalynx_shared.types import ZERO, to_decimal
+from alphalynx_shared.types import ZERO, to_decimal, utc_now
 from fastapi import APIRouter, Depends, Header, Request, status
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from alphalynx_api.auth import (
@@ -32,7 +36,11 @@ from alphalynx_api.auth import (
     get_rls_session,
 )
 from alphalynx_api.billing.broker import summarize_broker_rebates
-from alphalynx_api.billing.entitlements import ensure_default_plans_seeded
+from alphalynx_api.billing.entitlements import (
+    ensure_default_plans_seeded,
+    get_plan_feature_snapshot,
+    get_tenant_plan,
+)
 from alphalynx_api.billing.payments import (
     NowPaymentsProvider,
     PaymentProvider,
@@ -209,7 +217,8 @@ async def get_my_subscription(
     ctx: TenantUserContext = Depends(get_current_user),  # noqa: B008
     session: AsyncSession = Depends(get_rls_session),  # noqa: B008
 ) -> ApiResponse[dict[str, Any]]:
-    """查询当前订阅状态、过期与宽限期信息。"""
+    """查询当前订阅状态、过期与宽限期信息（附带套餐真实配额字段）。"""
+    plan = await get_tenant_plan(session, ctx.tenant_id)
     sub = await session.scalar(
         select(Subscription)
         .where(Subscription.user_id == ctx.user_id)
@@ -217,15 +226,283 @@ async def get_my_subscription(
         .limit(1)
     )
     if sub is None:
-        return success_response({"plan_code": "free", "status": "active", "expires_at": None})
+        return success_response(
+            {
+                "plan_code": plan.code,
+                "plan_name": plan.name,
+                "status": "active",
+                "expires_at": None,
+                "max_active_bots": int(plan.max_active_bots),
+                "daily_ai_quota": int(plan.daily_ai_quota),
+                "max_backtest_days": int(plan.max_backtest_days),
+                "backtest_concurrency": int(plan.backtest_concurrency),
+                "allow_live_trading": bool(plan.allow_live_trading),
+                "allow_options": bool(plan.allow_options),
+                "allow_arbitrage": bool(plan.allow_arbitrage),
+            }
+        )
     return success_response(
         {
             "id": str(sub.id),
             "plan_code": sub.plan_code,
+            "plan_name": plan.name,
             "status": sub.status,
             "billing_cycle": sub.billing_cycle,
             "expires_at": sub.expires_at.isoformat() if sub.expires_at else None,
             "grace_until": sub.grace_until.isoformat() if sub.grace_until else None,
+            "max_active_bots": int(plan.max_active_bots),
+            "daily_ai_quota": int(plan.daily_ai_quota),
+            "max_backtest_days": int(plan.max_backtest_days),
+            "backtest_concurrency": int(plan.backtest_concurrency),
+            "allow_live_trading": bool(plan.allow_live_trading),
+            "allow_options": bool(plan.allow_options),
+            "allow_arbitrage": bool(plan.allow_arbitrage),
+        }
+    )
+
+
+_AI_CALL_CREDIT_COST = 10
+_REPLAY_CREDIT_COST = 5
+_ACTIVE_BOT_CREDIT_COST = 2
+
+_PURPOSE_LABELS_ZH: dict[str, str] = {
+    "council": "多专家联合决策",
+    "assistant": "小灵智能问答",
+    "coach": "交易教练体检",
+    "briefing": "AI 市场早晚报",
+    "report": "策略复盘报告",
+    "researcher": "策略研发推演",
+    "autopilot": "智能托管研判",
+    "news_impact": "宏观新闻影响评估",
+}
+
+
+@billing_router.get("/summary", response_model=ApiResponse[dict[str, Any]])
+async def get_billing_and_credits_summary(
+    request: Request,
+    ctx: TenantUserContext = Depends(get_current_user),  # noqa: B008
+    session: AsyncSession = Depends(get_rls_session),  # noqa: B008
+) -> ApiResponse[dict[str, Any]]:
+    """查询用户真实的套餐档案、算力积分消耗、多维度配额进度、权益解锁与近期消耗流水。"""
+    plan = await get_tenant_plan(session, ctx.tenant_id)
+    feats = get_plan_feature_snapshot(plan.code)
+    sub = await session.scalar(
+        select(Subscription)
+        .where(Subscription.user_id == ctx.user_id)
+        .order_by(Subscription.created_at.desc())
+        .limit(1)
+    )
+
+    now_dt = utc_now()
+    day_start = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+    next_reset = day_start + timedelta(days=1)
+    thirty_days_ago = now_dt - timedelta(days=30)
+
+    bots_active = int(
+        (
+            await session.scalar(
+                select(func.count(Bot.id)).where(
+                    Bot.user_id == ctx.user_id,
+                    Bot.status != BotStatus.STOPPED.value,
+                )
+            )
+        )
+        or 0
+    )
+    bots_running = int(
+        (
+            await session.scalar(
+                select(func.count(Bot.id)).where(
+                    Bot.user_id == ctx.user_id,
+                    Bot.status == BotStatus.RUNNING.value,
+                )
+            )
+        )
+        or 0
+    )
+    ai_used_today = int(
+        (
+            await session.scalar(
+                select(func.count(AiCallRecord.id)).where(
+                    AiCallRecord.user_id == ctx.user_id,
+                    AiCallRecord.cache_hit.is_(False),
+                    AiCallRecord.status == "success",
+                    AiCallRecord.called_at >= day_start,
+                )
+            )
+        )
+        or 0
+    )
+    ai_cache_hits_today = int(
+        (
+            await session.scalar(
+                select(func.count(AiCallRecord.id)).where(
+                    AiCallRecord.user_id == ctx.user_id,
+                    AiCallRecord.cache_hit.is_(True),
+                    AiCallRecord.status == "success",
+                    AiCallRecord.called_at >= day_start,
+                )
+            )
+        )
+        or 0
+    )
+    ai_calls_30d = int(
+        (
+            await session.scalar(
+                select(func.count(AiCallRecord.id)).where(
+                    AiCallRecord.user_id == ctx.user_id,
+                    AiCallRecord.status == "success",
+                    AiCallRecord.called_at >= thirty_days_ago,
+                )
+            )
+        )
+        or 0
+    )
+    backtests_running = int(
+        (
+            await session.scalar(
+                select(func.count(BacktestJob.id)).where(
+                    BacktestJob.user_id == ctx.user_id,
+                    BacktestJob.status.in_(
+                        [BacktestStatus.QUEUED.value, BacktestStatus.RUNNING.value]
+                    ),
+                )
+            )
+        )
+        or 0
+    )
+    backtests_30d = int(
+        (
+            await session.scalar(
+                select(func.count(BacktestJob.id)).where(
+                    BacktestJob.user_id == ctx.user_id,
+                    BacktestJob.created_at >= thirty_days_ago,
+                )
+            )
+        )
+        or 0
+    )
+
+    day_key = f"{ctx.user_id}:{now_dt.strftime('%Y-%m-%d')}"
+    daily_counts: dict[str, int] | None = getattr(request.app.state, "replay_daily_counts", None)
+    replays_used_today = int(daily_counts.get(day_key, 0)) if isinstance(daily_counts, dict) else 0
+    daily_replay_limit = int(feats.get("daily_replay_limit") or 3)
+
+    # 透明算力积分核算：严格映射套餐配额与真实数据库消耗
+    total_credits = (
+        int(plan.daily_ai_quota) * _AI_CALL_CREDIT_COST
+        + daily_replay_limit * _REPLAY_CREDIT_COST
+        + int(plan.max_active_bots) * _ACTIVE_BOT_CREDIT_COST
+    )
+    used_credits = (
+        ai_used_today * _AI_CALL_CREDIT_COST
+        + replays_used_today * _REPLAY_CREDIT_COST
+        + min(bots_active, int(plan.max_active_bots)) * _ACTIVE_BOT_CREDIT_COST
+    )
+    remaining_credits = max(0, total_credits - used_credits)
+
+    recent_calls = (
+        await session.scalars(
+            select(AiCallRecord)
+            .where(AiCallRecord.user_id == ctx.user_id)
+            .order_by(AiCallRecord.called_at.desc())
+            .limit(8)
+        )
+    ).all()
+    recent_events = [
+        {
+            "id": str(c.id),
+            "purpose": _PURPOSE_LABELS_ZH.get(c.purpose, c.purpose or "智能分析"),
+            "status": c.status,
+            "cache_hit": bool(c.cache_hit),
+            "credits_spent": 0 if c.cache_hit or c.status != "success" else _AI_CALL_CREDIT_COST,
+            "latency_ms": int(c.latency_ms or 0),
+            "called_at": c.called_at.isoformat() if c.called_at else "",
+        }
+        for c in recent_calls
+    ]
+
+    comms = (
+        await session.scalars(
+            select(ReferralCommission).where(ReferralCommission.beneficiary_user_id == ctx.user_id)
+        )
+    ).all()
+    avail_usdt = sum((c.amount_usdt for c in comms if c.status == CommissionStatus.AVAILABLE.value), ZERO)
+    frozen_usdt = sum((c.amount_usdt for c in comms if c.status == CommissionStatus.FROZEN.value), ZERO)
+    withdrawn_usdt = sum((c.amount_usdt for c in comms if c.status == CommissionStatus.WITHDRAWN.value), ZERO)
+
+    ps_acc = await get_or_create_profit_share_account(
+        session, tenant_id=ctx.tenant_id, user_id=ctx.user_id
+    )
+
+    expires_at = sub.expires_at if sub is not None else None
+    days_remaining = (
+        max(0, (expires_at - now_dt).days) if expires_at is not None else None
+    )
+
+    return success_response(
+        {
+            "subscription": {
+                "id": str(sub.id) if sub is not None else None,
+                "plan_code": plan.code,
+                "plan_name": plan.name,
+                "status": sub.status if sub is not None else "active",
+                "billing_cycle": sub.billing_cycle if sub is not None else "monthly",
+                "expires_at": expires_at.isoformat() if expires_at else None,
+                "grace_until": sub.grace_until.isoformat() if sub and sub.grace_until else None,
+                "days_remaining": days_remaining,
+                "monthly_price_usdt": format(plan.monthly_price_usdt, "f"),
+                "annual_price_usdt": format(plan.annual_price_usdt, "f"),
+            },
+            "credits": {
+                "daily_total": total_credits,
+                "used_today": used_credits,
+                "remaining_today": remaining_credits,
+                "reset_at_utc": next_reset.isoformat(),
+                "unit_weights": {
+                    "ai_call": _AI_CALL_CREDIT_COST,
+                    "replay": _REPLAY_CREDIT_COST,
+                    "active_bot": _ACTIVE_BOT_CREDIT_COST,
+                },
+            },
+            "quotas": {
+                "bots_active": bots_active,
+                "bots_running": bots_running,
+                "max_active_bots": int(plan.max_active_bots),
+                "ai_used_today": ai_used_today,
+                "ai_cache_hits_today": ai_cache_hits_today,
+                "daily_ai_quota": int(plan.daily_ai_quota),
+                "ai_remaining_today": max(0, int(plan.daily_ai_quota) - ai_used_today),
+                "ai_calls_30d": ai_calls_30d,
+                "replays_used_today": replays_used_today,
+                "daily_replay_limit": daily_replay_limit,
+                "backtests_running": backtests_running,
+                "backtest_concurrency": int(plan.backtest_concurrency),
+                "backtests_30d": backtests_30d,
+                "max_backtest_days": int(plan.max_backtest_days),
+            },
+            "entitlements": {
+                "allow_live_trading": bool(plan.allow_live_trading),
+                "allow_options": bool(plan.allow_options),
+                "allow_arbitrage": bool(plan.allow_arbitrage),
+                "allow_stress_test": bool(feats.get("allow_stress_test", False)),
+                "allow_smart_routing": bool(feats.get("allow_smart_routing", False)),
+                "allow_quant_researcher": bool(feats.get("allow_quant_researcher", False)),
+                "allow_multi_model_cv": bool(feats.get("allow_multi_model_cv", False)),
+                "allow_subaccount_transfer": bool(feats.get("allow_subaccount_transfer", False)),
+                "delayed_radar_only": bool(feats.get("allow_delayed_radar_only", True)),
+            },
+            "referral_rewards": {
+                "available_usdt": format(avail_usdt, "f"),
+                "frozen_usdt": format(frozen_usdt, "f"),
+                "withdrawn_usdt": format(withdrawn_usdt, "f"),
+            },
+            "profit_share": {
+                "enabled": bool(ps_acc.enabled),
+                "share_pct": format(ps_acc.share_pct, "f"),
+                "high_water_mark_usdt": format(ps_acc.high_water_mark_usdt, "f"),
+            },
+            "recent_credit_events": recent_events,
         }
     )
 

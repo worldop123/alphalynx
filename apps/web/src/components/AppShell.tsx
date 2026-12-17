@@ -14,6 +14,7 @@ import {
   Compass,
   Cpu,
   CreditCard,
+  Crown,
   Database,
   FileBarChart,
   FlaskConical,
@@ -203,6 +204,30 @@ export function AppShell({ children }: { children: ReactNode }): ReactElement {
   const [searchQuery, setSearchQuery] = useState("");
   const [cmdOpen, setCmdOpen] = useState(false);
   const [liveSymbols, setLiveSymbols] = useState<string[]>([]);
+  const [planPill, setPlanPill] = useState<{ code: string; remainingCredits: number } | null>(null);
+  const accessToken = useAppStore((s) => s.accessToken);
+
+  useEffect(() => {
+    if (!accessToken) {
+      setPlanPill(null);
+      return;
+    }
+    let cancelled = false;
+    void apiClient
+      .getBillingSummary()
+      .then((res) => {
+        if (!cancelled && res.data) {
+          setPlanPill({
+            code: res.data.subscription.plan_code.toUpperCase(),
+            remainingCredits: res.data.credits.remaining_today,
+          });
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [accessToken, apiClient]);
 
   useEffect(() => {
     let cancelled = false;
@@ -508,6 +533,19 @@ export function AppShell({ children }: { children: ReactNode }): ReactElement {
                   </span>
                 ) : null}
               </Link>
+
+              {planPill ? (
+                <Link
+                  href="/billing"
+                  title="查看套餐与算力积分明细"
+                  className="hidden items-center gap-1.5 rounded-lg border border-[#00E5FF]/35 bg-[#00E5FF]/10 px-2.5 py-1.5 text-[11px] font-semibold text-[#00E5FF] transition hover:bg-[#00E5FF]/20 xl:inline-flex"
+                >
+                  <Crown className="h-3.5 w-3.5" />
+                  <span>{planPill.code}</span>
+                  <span className="opacity-50">·</span>
+                  <span className="lynx-mono-num">{planPill.remainingCredits.toLocaleString("en-US")} 积分</span>
+                </Link>
+              ) : null}
 
               <div className="hidden sm:flex sm:items-center sm:gap-1.5">
                 <ColorHabitToggle />

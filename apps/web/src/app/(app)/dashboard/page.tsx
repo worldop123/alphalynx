@@ -25,10 +25,17 @@ import {
   type EquityCurvePoint,
 } from "@alphalynx/ui";
 import { AlertTriangle, Bot, Compass, Radar, ShieldCheck, Smartphone, Sparkles, Zap } from "lucide-react";
-import type { OverviewAnalyticsDto } from "@alphalynx/sdk";
+import type { BillingSummaryDto, OverviewAnalyticsDto } from "@alphalynx/sdk";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useRef, useState, type ReactElement } from "react";
+import {
+  ExchangeBalancesPanel,
+} from "../../../components/ExchangeBalancesPanel";
+import {
+  SystemHubPanel,
+  type DatahubCollectorHealthItem,
+} from "../../../components/SystemHubPanel";
 import { useConsoleChannel, useConsoleRealtime } from "../../../lib/realtime/consoleContext";
 import {
   mergeUserStreamEvent,
@@ -165,6 +172,12 @@ export default function DashboardOverviewPage(): ReactElement {
   const { apiClient, exchangeHealthList, syncExchangeAccount, wsStatusDetail } =
     useConsoleRealtime();
   const [syncingDashboard, setSyncingDashboard] = useState(false);
+  const [syncingAccountId, setSyncingAccountId] = useState<string | null>(null);
+  const [refreshingBalances, setRefreshingBalances] = useState(false);
+  const [billingSummary, setBillingSummary] = useState<BillingSummaryDto | null>(null);
+  const [collectorsHealth, setCollectorsHealth] = useState<DatahubCollectorHealthItem[]>([]);
+  const [posTab, setPosTab] = useState<"positions" | "orders">("positions");
+  const [apiOpenOrders, setApiOpenOrders] = useState<Array<Record<string, unknown>>>([]);
 
   const [range, setRange] = useState<"7d" | "30d" | "all">("7d");
   const [datePreset, setDatePreset] = useState<"today" | "yesterday" | "7d" | "30d" | "all" | "custom">("today");
@@ -230,14 +243,26 @@ export default function DashboardOverviewPage(): ReactElement {
   useEffect(() => {
     let cancelled = false;
     const loadPublic = async (): Promise<void> => {
-      const [qRes, tRes, pRes, nRes] = await Promise.allSettled([
+      const [qRes, tRes, pRes, nRes, hRes] = await Promise.allSettled([
         apiClient.getMarketQuotes(),
         apiClient.getMarketTrades("okx", "BTC/USDT:USDT", 8),
         accessToken ? Promise.resolve(null) : apiClient.getPublicRadarPreview(),
         apiClient.getDatahubNews(5),
+        apiClient.getDatahubHealth(),
       ]);
       if (cancelled) {
         return;
+      }
+      if (hRes.status === "fulfilled" && Array.isArray(hRes.value.data)) {
+        setCollectorsHealth(
+          hRes.value.data.map((row) => ({
+            collector_name: asStr(row.collector_name),
+            category: asStr(row.category),
+            status: asStr(row.status),
+            records_ingested: asNum(row.records_ingested, 0),
+            circuit_open: Boolean(row.circuit_open),
+          }))
+        );
       }
       if (qRes.status === "fulfilled" && Array.isArray(qRes.value.data.quotes)) {
         const btc = qRes.value.data.quotes.find((q) => q.base === "BTC");
@@ -290,9 +315,13 @@ export default function DashboardOverviewPage(): ReactElement {
       apiClient.getTerminalWorkspace(),
       apiClient.listExchangeAccounts(),
       apiClient.getAccountEquityCurve(range === "all" ? "90d" : range, environment),
-    ]).then(([botsRes, radRes, wsRes, accRes, eqRes]) => {
+      apiClient.getBillingSummary(),
+    ]).then(([botsRes, radRes, wsRes, accRes, eqRes, billRes]) => {
       if (cancelled) {
         return;
+      }
+      if (billRes.status === "fulfilled" && billRes.value.data) {
+        setBillingSummary(billRes.value.data);
       }
       if (botsRes.status === "fulfilled" && Array.isArray(botsRes.value.data)) {
         setApiBotsList(botsRes.value.data as unknown as Array<Record<string, unknown>>);
@@ -313,8 +342,14 @@ export default function DashboardOverviewPage(): ReactElement {
         );
       }
       if (wsRes.status === "fulfilled") {
-        const positions = (wsRes.value.data as { positions?: Array<Record<string, unknown>> })
-          .positions;
+        const wsData = wsRes.value.data as {
+          positions?: Array<Record<string, unknown>>;
+          open_orders?: Array<Record<string, unknown>>;
+        };
+        if (Array.isArray(wsData.open_orders)) {
+          setApiOpenOrders(wsData.open_orders);
+        }
+        const positions = wsData.positions;
         if (Array.isArray(positions)) {
           setApiPositions(
             positions.map((p, idx) => {
@@ -447,6 +482,80 @@ export default function DashboardOverviewPage(): ReactElement {
       setStartingDemo(false);
     }
   };
+
+  const handleSyncSingleAccount = (accId: string): void => {
+    setSyncingAccountId(accId);
+    void syncExchangeAccount(accId)
+      .then(() => apiClient.listExchangeAccounts())
+      .then((res) => {
+        if (Array.isArray(res.data)) {
+          setApiAccountsList(res.data as unknown as Array<Record<string, unknown>>);
+        }
+        setLastSyncMs(Date.now());
+        toast({ title: "已完成交易所真实余额与挂单对账", variant: "success" });
+      })
+      .catch((err: unknown) => {
+        toast({ title: "同步失败", description: errMsg(err, "请稍后重试"), variant: "error" });
+      })
+      .finally(() => {
+        setSyncingAccountId(null);
+      });
+  };
+
+  const handleRefreshAllBalances = (): void => {
+    if (!accessToken) return;
+    setRefreshingBalances(true);
+    void Promise.allSettled([
+      apiClient.listExchangeAccounts(),
+      apiClient.getTerminalWorkspace(),
+      apiClient.getBillingSummary(),
+    ])
+      .then(([accRes, wsRes, billRes]) => {
+        if (accRes.status === "fulfilled" && Array.isArray(accRes.value.data)) {
+          setApiAccountsList(accRes.value.data as unknown as Array<Record<string, unknown>>);
+        }
+        if (wsRes.status === "fulfilled") {
+          const wsData = wsRes.value.data as { open_orders?: Array<Record<string, unknown>> };
+          if (Array.isArray(wsData.open_orders)) {
+            setApiOpenOrders(wsData.open_orders);
+          }
+        }
+        if (billRes.status === "fulfilled" && billRes.value.data) {
+          setBillingSummary(billRes.value.data);
+        }
+        setLastSyncMs(Date.now());
+        toast({ title: "多交易所余额与系统额度已刷新", variant: "success" });
+      })
+      .finally(() => {
+        setRefreshingBalances(false);
+      });
+  };
+
+  const displayedOpenOrders = useMemo(() => {
+    const streamScoped = (userStream.data?.accounts ?? []).filter((acc) =>
+      environment === "shadow" ? false : acc.env === environment
+    );
+    const merged = new Map<string, Record<string, unknown>>();
+    for (const o of apiOpenOrders) {
+      const envMatch = environment === "shadow" ? o.env === "shadow" : o.env === environment;
+      if (!envMatch) continue;
+      const oid = asStr(o.order_id ?? o.client_order_id ?? o.id);
+      if (oid) merged.set(oid, o);
+    }
+    for (const acc of streamScoped) {
+      for (const o of acc.open_orders ?? []) {
+        const oid = asStr(o.order_id ?? o.client_order_id ?? o.id);
+        if (oid) {
+          merged.set(oid, {
+            ...o,
+            exchange: acc.exchange,
+            env: acc.env,
+          });
+        }
+      }
+    }
+    return Array.from(merged.values());
+  }, [apiOpenOrders, environment, userStream.data?.accounts]);
 
   const livePriceByBase = useMemo(() => {
     const map = new Map<string, number>();
@@ -1305,6 +1414,29 @@ export default function DashboardOverviewPage(): ReactElement {
         </div>
       ) : null}
 
+      {/* 多交易所真实可用余额矩阵 */}
+      {accessToken ? (
+        <ExchangeBalancesPanel
+          accounts={apiAccountsList}
+          userStreamSnapshot={userStream.data ?? null}
+          syncingAccountId={syncingAccountId}
+          onSyncAccount={handleSyncSingleAccount}
+          onRefreshAll={handleRefreshAllBalances}
+          refreshingAll={refreshingBalances}
+        />
+      ) : null}
+
+      {/* 系统套餐积分与引擎健康全景 */}
+      {accessToken ? (
+        <SystemHubPanel
+          billingSummary={billingSummary}
+          collectors={collectorsHealth}
+          exchangeAccounts={apiAccountsList}
+          todayReturnPct={todayReturnPct}
+          openOrdersCount={displayedOpenOrders.length}
+        />
+      ) : null}
+
       {/* 权益曲线（7天/30天/全部） + 多交易所资产分布 */}
       <div className="grid gap-5 lg:grid-cols-12">
         <div className="lynx-glass rounded-2xl p-4 sm:p-5 lg:col-span-8">
@@ -1354,11 +1486,82 @@ export default function DashboardOverviewPage(): ReactElement {
       <div className="grid gap-5 lg:grid-cols-12">
         <div className="lynx-glass rounded-2xl p-4 sm:p-5 lg:col-span-8">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-sm font-bold">当前持仓明细（24h 风控守护中）</h2>
-            <Badge variant="cyan">{displayedPositions.length} 个持仓</Badge>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setPosTab("positions");
+                }}
+                className={`rounded-xl px-3 py-1.5 text-xs font-bold transition ${
+                  posTab === "positions"
+                    ? "bg-[#00E5FF] text-[#0A0B0F]"
+                    : "border border-[var(--lynx-glass-border)] text-[var(--lynx-text-muted)] hover:border-[#00E5FF]/50"
+                }`}
+              >
+                当前持仓 ({displayedPositions.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setPosTab("orders");
+                }}
+                className={`rounded-xl px-3 py-1.5 text-xs font-bold transition ${
+                  posTab === "orders"
+                    ? "bg-[#7C3AED] text-white"
+                    : "border border-[var(--lynx-glass-border)] text-[var(--lynx-text-muted)] hover:border-[#7C3AED]/50"
+                }`}
+              >
+                待成交挂单与条件单 ({displayedOpenOrders.length})
+              </button>
+            </div>
+            <Link href="/terminal" className="text-[11px] text-[#00E5FF] hover:underline">
+              去终端管理挂单 →
+            </Link>
           </div>
 
-          {displayedPositions.length === 0 ? (
+          {posTab === "orders" ? (
+            displayedOpenOrders.length === 0 ? (
+              <EmptyState
+                title="当前环境暂无待成交挂单"
+                description="机器人在交易所挂出的限价单、止盈止损条件单，或你在交易所 App 手动挂出的买/卖单，都会在这里毫秒级同步呈现。"
+              />
+            ) : (
+              <div className="space-y-2.5">
+                {displayedOpenOrders.slice(0, 12).map((ord, idx) => {
+                  const side = asStr(ord.side, "buy").toLowerCase();
+                  const price = asNum(ord.price ?? ord.trigger_price, 0);
+                  const qty = asNum(ord.quantity ?? ord.amount, 0);
+                  const isManual = Boolean(ord.is_manual);
+                  return (
+                    <div
+                      key={asStr(ord.order_id ?? ord.id, `ord-${String(idx)}`)}
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--lynx-glass-border)] bg-[var(--lynx-surface)]/60 p-3 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="lynx-mono-num font-bold">{asStr(ord.symbol, "-")}</span>
+                        <Badge variant={side === "buy" ? "profit" : "loss"}>
+                          {side === "buy" ? "待买入" : "待卖出"}
+                        </Badge>
+                        <Badge variant="default">{asStr(ord.exchange, "okx").toUpperCase()}</Badge>
+                        <Badge variant={isManual ? "warning" : "purple"}>
+                          {asStr(ord.source_label, isManual ? "👤 外部手动" : "🤖 机器人")}
+                        </Badge>
+                      </div>
+                      <div className="lynx-mono-num flex items-center gap-4 text-[11px]">
+                        <span>
+                          委托价：<PriceText value={price} />
+                        </span>
+                        <span>数量：{qty}</span>
+                        <span className="text-[var(--lynx-text-muted)]">
+                          {asStr(ord.order_type ?? ord.type, "limit")}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )
+          ) : displayedPositions.length === 0 ? (
             <EmptyState
               title="目前还没有持仓"
               description="绑定交易所或点击下方按钮用系统自带 10,000 模拟 U 开启第一个策略后，这里的实时盈亏与爆仓安全距离会自动亮起。"

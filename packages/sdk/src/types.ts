@@ -279,3 +279,77 @@ export interface RealtimeEnvelopeDto<T = Record<string, unknown>> {
   published_ts_ms: number;
   payload: T;
 }
+
+export interface BillingCreditEventDto {
+  id: string;
+  purpose: string;
+  status: string;
+  cache_hit: boolean;
+  credits_spent: number;
+  latency_ms: number;
+  called_at: string;
+}
+
+export interface BillingSummaryDto {
+  subscription: {
+    id: string | null;
+    plan_code: string;
+    plan_name: string;
+    status: string;
+    billing_cycle: string;
+    expires_at: string | null;
+    grace_until: string | null;
+    days_remaining: number | null;
+    monthly_price_usdt: string;
+    annual_price_usdt: string;
+  };
+  credits: {
+    daily_total: number;
+    used_today: number;
+    remaining_today: number;
+    reset_at_utc: string;
+    unit_weights: {
+      ai_call: number;
+      replay: number;
+      active_bot: number;
+    };
+  };
+  quotas: {
+    bots_active: number;
+    bots_running: number;
+    max_active_bots: number;
+    ai_used_today: number;
+    ai_cache_hits_today: number;
+    daily_ai_quota: number;
+    ai_remaining_today: number;
+    ai_calls_30d: number;
+    replays_used_today: number;
+    daily_replay_limit: number;
+    backtests_running: number;
+    backtest_concurrency: number;
+    backtests_30d: number;
+    max_backtest_days: number;
+  };
+  entitlements: {
+    allow_live_trading: boolean;
+    allow_options: boolean;
+    allow_arbitrage: boolean;
+    allow_stress_test: boolean;
+    allow_smart_routing: boolean;
+    allow_quant_researcher: boolean;
+    allow_multi_model_cv: boolean;
+    allow_subaccount_transfer: boolean;
+    delayed_radar_only: boolean;
+  };
+  referral_rewards: {
+    available_usdt: string;
+    frozen_usdt: string;
+    withdrawn_usdt: string;
+  };
+  profit_share: {
+    enabled: boolean;
+    share_pct: string;
+    high_water_mark_usdt: string;
+  };
+  recent_credit_events: BillingCreditEventDto[];
+}

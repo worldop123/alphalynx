@@ -2,6 +2,7 @@ import type {
   ApiResponse,
   AuthSessionData,
   BacktestJobDto,
+  BillingSummaryDto,
   BotDto,
   ChannelSnapshotDto,
   CouncilDecisionDto,
@@ -760,6 +761,10 @@ export class AlphaLynxApiClient {
 
   public async getSubscription(): Promise<ApiResponse<Record<string, unknown>>> {
     return this.request("/api/v1/billing/subscription");
+  }
+
+  public async getBillingSummary(): Promise<ApiResponse<BillingSummaryDto>> {
+    return this.request("/api/v1/billing/summary");
   }
 
   public async createPaymentOrder(payload: Record<string, unknown>): Promise<ApiResponse<Record<string, unknown>>> {

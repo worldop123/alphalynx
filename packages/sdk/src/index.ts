@@ -23,6 +23,8 @@ export type {
   ApiResponse,
   AuthSessionData,
   BacktestJobDto,
+  BillingCreditEventDto,
+  BillingSummaryDto,
   BotDto,
   BotNetPnlSummaryDto,
   ChannelSnapshotDto,
