@@ -558,7 +558,7 @@ export function AppShell({ children }: { children: ReactNode }): ReactElement {
                 onChange={(e) => {
                   handleLocaleChange(e.target.value as AppLocale);
                 }}
-                className="hidden shrink-0 whitespace-nowrap rounded-lg border border-[var(--lynx-glass-border)] bg-black/25 px-2.5 py-1.5 text-xs focus:outline-none sm:block"
+                className="hidden h-9 min-w-[92px] shrink-0 whitespace-nowrap rounded-lg border border-[var(--lynx-glass-border)] bg-black/25 px-2.5 text-xs focus:outline-none sm:block"
               >
                 <option value="zh-CN">简体中文</option>
                 <option value="en">English</option>

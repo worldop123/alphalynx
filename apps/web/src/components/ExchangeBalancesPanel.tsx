@@ -433,40 +433,44 @@ export function ExchangeBalancesPanel({
                     </div>
                   </div>
 
-                  {/* 核心可用余额 & 总净值 */}
-                  <div className="mt-3.5 grid grid-cols-3 gap-3 rounded-xl border border-[var(--lynx-glass-border)] bg-black/20 px-3 py-2.5">
-                    <div className="min-w-0">
-                      <div className="text-[10px] text-[var(--lynx-text-muted)]">可用 USDT</div>
-                      <div className="lynx-mono-num mt-0.5 truncate text-[13px] font-black text-[#00E5FF]">
-                        <FlashCell value={row.freeUsdt ?? 0}>
-                          {row.freeUsdt !== null ? formatAmount(row.freeUsdt) : "--"}
-                        </FlashCell>
+                  {/* 核心可用余额 & 总净值（宽裕双列，避免大额数字被截断） */}
+                  <div className="mt-3.5 rounded-xl border border-[var(--lynx-glass-border)] bg-black/20 px-3 py-2.5">
+                    <div className="grid grid-cols-2 gap-3">
+                      <div className="min-w-0">
+                        <div className="text-[10px] text-[var(--lynx-text-muted)]">可用 USDT</div>
+                        <div className="lynx-mono-num mt-0.5 text-sm font-black text-[#00E5FF]">
+                          <FlashCell value={row.freeUsdt ?? 0}>
+                            {row.freeUsdt !== null ? formatAmount(row.freeUsdt) : "--"}
+                          </FlashCell>
+                        </div>
+                      </div>
+                      <div className="min-w-0 text-right">
+                        <div className="text-[10px] text-[var(--lynx-text-muted)]">账户总净值</div>
+                        <div className="lynx-mono-num mt-0.5 text-sm font-bold text-[var(--lynx-text)]">
+                          <FlashCell value={row.equityUsdt}>${formatAmount(row.equityUsdt)}</FlashCell>
+                        </div>
                       </div>
                     </div>
-                    <div className="min-w-0">
-                      <div className="text-[10px] text-[var(--lynx-text-muted)]">冻结/占用</div>
-                      <div className="lynx-mono-num mt-0.5 truncate text-[13px] font-semibold text-[var(--lynx-text)]">
-                        {row.usedUsdt !== null ? formatAmount(row.usedUsdt) : "--"}
-                      </div>
-                    </div>
-                    <div className="min-w-0 text-right">
-                      <div className="text-[10px] text-[var(--lynx-text-muted)]">账户总净值</div>
-                      <div className="lynx-mono-num mt-0.5 truncate text-[13px] font-bold text-[var(--lynx-text)]">
-                        <FlashCell value={row.equityUsdt}>${formatAmount(row.equityUsdt)}</FlashCell>
-                      </div>
+                    <div className="mt-2 flex items-center justify-between border-t border-[var(--lynx-glass-border)]/70 pt-1.5 text-[10px] text-[var(--lynx-text-muted)]">
+                      <span>
+                        冻结/占用：
+                        <strong className="lynx-mono-num text-[var(--lynx-text)]">
+                          {row.usedUsdt !== null ? formatAmount(row.usedUsdt) : "--"}
+                        </strong>
+                      </span>
+                      {row.unrealizedPnlUsdt !== null ? (
+                        <span>
+                          浮盈：<PnLText value={row.unrealizedPnlUsdt} suffix="U" />
+                        </span>
+                      ) : null}
                     </div>
                   </div>
 
-                  {/* 资金利用率条 & 浮盈 */}
+                  {/* 资金利用率条 */}
                   <div className="mt-2.5 space-y-1">
                     <div className="flex items-center justify-between text-[10px] text-[var(--lynx-text-muted)]">
                       <span>可用资金比例 {availPct.toFixed(1)}%</span>
-                      {row.unrealizedPnlUsdt !== null ? (
-                        <span>
-                          未实现盈亏：
-                          <PnLText value={row.unrealizedPnlUsdt} suffix="U" />
-                        </span>
-                      ) : null}
+                      <span>USDT 总计：{row.totalUsdt !== null ? formatAmount(row.totalUsdt) : "--"}</span>
                     </div>
                     <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-500/20">
                       <div
