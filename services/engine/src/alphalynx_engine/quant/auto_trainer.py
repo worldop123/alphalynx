@@ -131,7 +131,7 @@ async def _fetch_okx_rows(
     """从 OKX 公共行情抓取多页指定周期历史 K 线（支持全区域直连）及当前资金费率。"""
     collected: dict[int, list[Any]] = {}
     after_ts: str | None = None
-    for page in range(8):
+    for page in range(11):
         endpoint = (
             "https://www.okx.com/api/v5/market/candles"
             if page == 0
@@ -182,9 +182,11 @@ async def fetch_recent_training_datasets(
         ("AVAX/USDT:USDT", "AVAXUSDT"),
         ("SUI/USDT:USDT", "SUIUSDT"),
         ("LINK/USDT:USDT", "LINKUSDT"),
+        ("ADA/USDT:USDT", "ADAUSDT"),
+        ("DOT/USDT:USDT", "DOTUSDT"),
     ),
     timeframes: tuple[str, ...] = ("15m", "30m", "1h", "4h"),
-    limit: int = 750,
+    limit: int = 1000,
 ) -> dict[str, dict[str, Any]]:
     """拉取多币种、多周期（15m/30m/1h/4h）真实 K 线 + 资金费率（OKX 全局直连优先，Binance 备用）。"""
     datasets: dict[str, dict[str, Any]] = {}
@@ -546,7 +548,8 @@ async def run_closed_loop_demo_training_and_benchmark(
         playbook_path=target_playbook,
     )
 
-    train_data = data
+    # 使用同周期对齐的 1h 主执行训练集（12币 × 1000根 = 10,800+ 样本），避免混入 4h 长周期反转导致梯度冲突
+    train_data = {k: v for k, v in data.items() if "@" not in k} or data
     existing_runtime = load_moe_runtime_if_exists(target_model)
     baseline_metrics = dict(existing_runtime.report) if existing_runtime is not None else {}
     baseline_sharpe = 0.0
@@ -578,7 +581,7 @@ async def run_closed_loop_demo_training_and_benchmark(
             train_moe_quant_model,
             train_data,
             horizon_bars=4,
-            timeframe="multi",
+            timeframe="1h",
             epochs=epochs,
             seed=int(datetime.now(UTC).timestamp()) % 100000,
             teacher_prior_gates=playbook.prior_vector(),

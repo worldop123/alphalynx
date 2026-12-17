@@ -417,36 +417,62 @@ def train_lightweight_quant_model(
 
     warmup = 25
     used_symbols: list[str] = []
+    h_max = max(4, min(12, int(horizon_bars) * 3))
 
     for sym, bars in ohlcv_by_symbol.items():
         closes = np.asarray(bars["closes"], dtype=np.float64)
+        highs = np.asarray(bars["highs"], dtype=np.float64)
+        lows = np.asarray(bars["lows"], dtype=np.float64)
         n = len(closes)
-        if n < warmup + horizon_bars + 40:
+        if n < warmup + h_max + 40:
             continue
         feats, vol_floor = extract_causal_features(
             opens=bars["opens"],
-            highs=bars["highs"],
-            lows=bars["lows"],
+            highs=highs,
+            lows=lows,
             closes=closes,
             volumes=bars["volumes"],
         )
-        # 严格构造未来 horizon 周期对数收益，仅使用 valid range [warmup : n - horizon_bars]
-        end_idx = n - horizon_bars
-        valid_sl = slice(warmup, end_idx)
-        fwd_raw = (closes[warmup + horizon_bars : n] / np.maximum(closes[warmup:end_idx], _EPS)) - 1.0
-        fwd_z = np.clip(fwd_raw / (vol_floor[valid_sl] * math.sqrt(horizon_bars)), -4.0, 4.0)
-        X_sym = feats[valid_sl]
+        # 对称 Triple-Barrier 路径收益标签，真实模拟 TP 先行于 SL 的净期望
+        end_idx = n - h_max
+        m_len = end_idx - warmup
+        fwd_raw = (closes[warmup + horizon_bars : end_idx + horizon_bars] / np.maximum(closes[warmup:end_idx], _EPS)) - 1.0
+        tb_z = np.zeros(m_len, dtype=np.float64)
+        for k in range(m_len):
+            t = warmup + k
+            entry = max(float(closes[t]), _EPS)
+            v_cur = max(float(vol_floor[t]), 0.0005)
+            tp_dist = max(0.010, v_cur * 2.8)
+            sl_dist = max(0.007, v_cur * 1.7)
+            lr = (float(closes[t + h_max]) / entry) - 1.0
+            for st in range(1, h_max + 1):
+                if (float(highs[t + st]) / entry) - 1.0 >= tp_dist:
+                    lr = tp_dist
+                    break
+                if (float(lows[t + st]) / entry) - 1.0 <= -sl_dist:
+                    lr = -sl_dist
+                    break
+            sr = 1.0 - (float(closes[t + h_max]) / entry)
+            for st in range(1, h_max + 1):
+                if 1.0 - (float(lows[t + st]) / entry) >= tp_dist:
+                    sr = tp_dist
+                    break
+                if 1.0 - (float(highs[t + st]) / entry) <= -sl_dist:
+                    sr = -sl_dist
+                    break
+            tb_z[k] = max(-3.0, min(3.0, ((lr - sr) * 0.5) / max(sl_dist, 1e-4)))
+        X_sym = feats[warmup:end_idx]
 
         m = len(X_sym)
         split = int(m * 0.70)
-        purge = horizon_bars
+        purge = h_max
         if split <= 15 or split + purge >= m - 10:
             continue
 
         X_train_parts.append(X_sym[:split])
-        y_train_parts.append(fwd_z[:split])
+        y_train_parts.append(tb_z[:split])
         X_val_parts.append(X_sym[split + purge :])
-        y_val_parts.append(fwd_z[split + purge :])
+        y_val_parts.append(tb_z[split + purge :])
         raw_ret_val_parts.append(fwd_raw[split + purge :])
         used_symbols.append(sym)
 
