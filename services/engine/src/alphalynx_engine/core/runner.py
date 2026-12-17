@@ -251,7 +251,8 @@ class BotInstanceRuntime:
             and intent.stop_loss_price is None
             and intent.reference_price > ZERO
         ):
-            raw_sl_pct = (self.bot.strategy_params or {}).get("stop_loss_pct")
+            sp_map = self.bot.strategy_params or {}
+            raw_sl_pct = sp_map.get("stop_loss_pct") if sp_map.get("stop_loss_pct") is not None else sp_map.get("probe_stop_loss_pct")
             if raw_sl_pct is not None:
                 try:
                     sl_pct = to_decimal(raw_sl_pct)
@@ -1385,6 +1386,24 @@ class BotWorkerManager:
                 continue
 
             mkt_type = MarketType(str(runtime.bot.market_type or "linear_perp").lower())
+            sp = runtime.bot.strategy_params or {}
+            raw_sl_pct = sp.get("stop_loss_pct") if sp.get("stop_loss_pct") is not None else sp.get("probe_stop_loss_pct")
+            sl_pct = Decimal("2.5")
+            if raw_sl_pct is not None:
+                with contextlib.suppress(Exception):
+                    sl_pct = max(Decimal("0.3"), min(Decimal("30"), to_decimal(raw_sl_pct)))
+            chase_sl = None
+            if not eo.reduce_only and mkt_type != MarketType.SPOT:
+                chase_sl = (
+                    ref_px * (ONE - sl_pct / HUNDRED)
+                    if eo.side == OrderSide.BUY
+                    else ref_px * (ONE + sl_pct / HUNDRED)
+                )
+            chase_lev = runtime.ctx.leverage
+            raw_c_lev = sp.get("probe_leverage") or sp.get("leverage")
+            if raw_c_lev is not None and chase_lev <= ONE:
+                with contextlib.suppress(Exception):
+                    chase_lev = max(ONE, to_decimal(raw_c_lev))
             next_intent = OrderIntent(
                 intent_id=uuid.uuid4().hex,
                 tenant_id=str(runtime.bot.tenant_id),
@@ -1400,8 +1419,9 @@ class BotWorkerManager:
                 quantity=rem_base_qty,
                 price=ref_px,
                 reference_price=ref_px,
+                stop_loss_price=chase_sl,
                 reduce_only=bool(eo.reduce_only),
-                leverage=runtime.ctx.leverage,
+                leverage=chase_lev,
                 strategy_code=strat_code,
                 metadata={"chase_attempt": chase_n, "urgent": bool(eo.reduce_only)},
             )

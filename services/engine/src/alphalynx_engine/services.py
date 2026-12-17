@@ -325,7 +325,7 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                                         from alphalynx_shared.types import to_decimal as _to_dec
 
                                         mode_val = TradingMode(abot.trading_mode or "steady")
-                                        if mode_val == TradingMode.AI_MANAGED:
+                                        if mode_val == TradingMode.AI_MANAGED or abot.strategy_code == "hedge_breakout_pyramid":
                                             raw_lev = (abot.strategy_params or {}).get("leverage") if isinstance(abot.strategy_params, dict) else None
                                             dyn_enabled = bool((abot.strategy_params or {}).get("dynamic_leverage_enabled", True)) if isinstance(abot.strategy_params, dict) else True
                                             raw_max_dyn = (abot.strategy_params or {}).get("max_dynamic_leverage") if isinstance(abot.strategy_params, dict) else None
@@ -340,9 +340,9 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                                             pol = RiskPolicy.from_mode(
                                                 mode_val,
                                                 max_leverage=bot_lev,
-                                                risk_per_trade_pct=Decimal("5.5") if is_micro else Decimal("3.0"),
-                                                daily_loss_limit_pct=Decimal("15") if is_micro else Decimal("6"),
-                                                max_drawdown_limit_pct=Decimal("30") if is_micro else Decimal("18"),
+                                                risk_per_trade_pct=Decimal("5.5") if is_micro else Decimal("4.0"),
+                                                daily_loss_limit_pct=Decimal("15") if is_micro else Decimal("8"),
+                                                max_drawdown_limit_pct=Decimal("30") if is_micro else Decimal("20"),
                                             )
                                         else:
                                             pol = RiskPolicy.from_mode(mode_val)
@@ -495,7 +495,13 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                                         if len(bot_syms) >= 6:
                                             break
                                 else:
-                                    for s in base_syms:
+                                    pair_extra = []
+                                    if runtime.bot.strategy_code == "hedge_breakout_pyramid" and isinstance(runtime.bot.strategy_params, dict):
+                                        for pk in ("long_symbol", "short_symbol"):
+                                            pv = str(runtime.bot.strategy_params.get(pk) or "").strip()
+                                            if pv:
+                                                pair_extra.append(pv)
+                                    for s in [*pair_extra, *base_syms]:
                                         if s not in bot_syms:
                                             bot_syms.append(s)
                                         if len(bot_syms) >= 6:
@@ -592,47 +598,48 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                                                     ts_ms=int(time.time() * 1000),
                                                 )
                                             )
-                                            # 为盘口做市/套利策略分发最新盘口事件，为费率套利分发资金费率事件
-                                            ob_key = (runtime.bot.exchange, sym)
-                                            if ob_key not in ob_cache:
-                                                ob_event: OrderBookEvent | None = None
-                                                raw_ob = await redis_client.get(
-                                                    redis_latest_key("orderbook", runtime.bot.exchange, sym)
-                                                ) or await redis_client.get(
-                                                    redis_latest_key("orderbook", "okx", sym)
-                                                )
-                                                if raw_ob:
-                                                    with contextlib.suppress(Exception):
-                                                        ob_doc = json.loads(
-                                                            raw_ob.decode()
-                                                            if isinstance(raw_ob, bytes)
-                                                            else str(raw_ob)
-                                                        )
-                                                        bids = tuple(
-                                                            (
-                                                                Decimal(str(b["price"] if isinstance(b, dict) else b[0])),
-                                                                Decimal(str(b["size"] if isinstance(b, dict) else b[1])),
+                                            # 仅在实盘或有独立环境盘口时分发盘口快照，禁止用实盘 Redis 盘口污染模拟盘/测试网价格
+                                            if kline_env == "live":
+                                                ob_key = (runtime.bot.exchange, sym)
+                                                if ob_key not in ob_cache:
+                                                    ob_event: OrderBookEvent | None = None
+                                                    raw_ob = await redis_client.get(
+                                                        redis_latest_key("orderbook", runtime.bot.exchange, sym)
+                                                    ) or await redis_client.get(
+                                                        redis_latest_key("orderbook", "okx", sym)
+                                                    )
+                                                    if raw_ob:
+                                                        with contextlib.suppress(Exception):
+                                                            ob_doc = json.loads(
+                                                                raw_ob.decode()
+                                                                if isinstance(raw_ob, bytes)
+                                                                else str(raw_ob)
                                                             )
-                                                            for b in (ob_doc.get("bids") or [])[:10]
-                                                        )
-                                                        asks = tuple(
-                                                            (
-                                                                Decimal(str(a["price"] if isinstance(a, dict) else a[0])),
-                                                                Decimal(str(a["size"] if isinstance(a, dict) else a[1])),
+                                                            bids = tuple(
+                                                                (
+                                                                    Decimal(str(b["price"] if isinstance(b, dict) else b[0])),
+                                                                    Decimal(str(b["size"] if isinstance(b, dict) else b[1])),
+                                                                )
+                                                                for b in (ob_doc.get("bids") or [])[:10]
                                                             )
-                                                            for a in (ob_doc.get("asks") or [])[:10]
-                                                        )
-                                                        if bids and asks:
-                                                            ob_event = OrderBookEvent(
-                                                                exchange=runtime.bot.exchange,
-                                                                symbol=sym,
-                                                                bids=bids,
-                                                                asks=asks,
-                                                                ts_ms=int(ob_doc.get("timestamp_ms") or live_ts_ms),
+                                                            asks = tuple(
+                                                                (
+                                                                    Decimal(str(a["price"] if isinstance(a, dict) else a[0])),
+                                                                    Decimal(str(a["size"] if isinstance(a, dict) else a[1])),
+                                                                )
+                                                                for a in (ob_doc.get("asks") or [])[:10]
                                                             )
-                                                ob_cache[ob_key] = ob_event
-                                            if ob_cache.get(ob_key) is not None:
-                                                await runtime.dispatch_event(ob_cache[ob_key])  # type: ignore[arg-type]
+                                                            if bids and asks:
+                                                                ob_event = OrderBookEvent(
+                                                                    exchange=runtime.bot.exchange,
+                                                                    symbol=sym,
+                                                                    bids=bids,
+                                                                    asks=asks,
+                                                                    ts_ms=int(ob_doc.get("timestamp_ms") or live_ts_ms),
+                                                                )
+                                                    ob_cache[ob_key] = ob_event
+                                                if ob_cache.get(ob_key) is not None:
+                                                    await runtime.dispatch_event(ob_cache[ob_key])  # type: ignore[arg-type]
 
                                             fr_map = runtime.ctx.get_auxiliary_data("funding_rates") or {}
                                             perp_lookup = sym if ":" in sym else f"{sym.split('/')[0]}/USDT:USDT"
@@ -662,10 +669,12 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                                                 error=str(exc),
                                             )
                         elif loop_tick % 3 == 0 and manager._runtimes:
-                            # 高频（每6秒）用 Redis 最新盘口/Ticker 驱动实时 TickEvent，保障止损/止盈秒级触发
+                            # 高频（每6秒）驱动实时 TickEvent：实盘读 Redis 最新 Ticker；模拟盘/测试网隔离拉取对应环境真实盘口价格，严禁拿实盘价格污染模拟盘
+                            demo_tk_cache: dict[tuple[str, str, str], Decimal] = {}
                             for runtime in list(manager._runtimes.values()):
                                 if runtime.bot.status not in {"running", "paper"}:
                                     continue
+                                r_env = str(runtime.bot.environment or "live").strip().lower()
                                 bot_syms = list(
                                     runtime.ctx.symbols
                                     or runtime.bot.symbols_json
@@ -673,6 +682,32 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                                 )[:6]
                                 for sym in bot_syms:
                                     with contextlib.suppress(Exception):
+                                        if r_env in {"demo", "testnet"}:
+                                            # 仅在有持仓时做 6 秒级隔离行情跟踪，空仓无需高频刷公共接口
+                                            if runtime.ctx.get_position(sym) == Decimal("0"):
+                                                continue
+                                            dk = (runtime.bot.exchange, r_env, sym)
+                                            if dk not in demo_tk_cache and runtime.bot.exchange == "okx":
+                                                inst = sym.split(":")[0].replace("/", "-") + ("-SWAP" if ":" in sym else "")
+                                                tk_r = await aux_http.get(
+                                                    "https://www.okx.com/api/v5/market/ticker",
+                                                    params={"instId": inst},
+                                                    headers={"x-simulated-trading": "1"},
+                                                    timeout=2.0,
+                                                )
+                                                tk_rows = (tk_r.json() or {}).get("data") or [] if tk_r.status_code == 200 else []
+                                                if tk_rows and tk_rows[0].get("last"):
+                                                    demo_tk_cache[dk] = Decimal(str(tk_rows[0]["last"]))
+                                            if dk in demo_tk_cache:
+                                                await runtime.dispatch_event(
+                                                    TickEvent(
+                                                        exchange=runtime.bot.exchange,
+                                                        symbol=sym,
+                                                        last=demo_tk_cache[dk],
+                                                        ts_ms=int(time.time() * 1000),
+                                                    )
+                                                )
+                                            continue
                                         raw_tk = await redis_client.get(
                                             redis_latest_key("ticker", runtime.bot.exchange, sym)
                                         ) or await redis_client.get(

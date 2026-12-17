@@ -121,6 +121,10 @@ from alphalynx_engine.strategies.builtin import (
     RsiMeanReversionStrategy,
     create_strategy,
 )
+from alphalynx_engine.strategies.hedge_pyramid import (
+    HedgeBreakoutPyramidParams,
+    HedgeBreakoutPyramidStrategy,
+)
 from alphalynx_engine.strategies.lightweight_quant import (
     LightQuantAlphaParams,
     LightQuantAlphaStrategy,
@@ -166,6 +170,8 @@ __all__ = [
     "FuturesGridParams",
     "FuturesGridStrategy",
     "GridNeutralStrategy",
+    "HedgeBreakoutPyramidParams",
+    "HedgeBreakoutPyramidStrategy",
     "LightQuantAlphaParams",
     "LightQuantAlphaStrategy",
     "LiquidationReversalParams",

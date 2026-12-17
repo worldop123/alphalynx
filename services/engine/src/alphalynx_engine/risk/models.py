@@ -166,6 +166,7 @@ class OrderIntent:
     leverage: Decimal = ONE
     stop_loss_price: Decimal | None = None
     reduce_only: bool = False
+    position_side: str | None = None
     strategy_code: str = ""
     ai_assisted: bool = False
     metadata: dict[str, Any] = field(default_factory=dict)
