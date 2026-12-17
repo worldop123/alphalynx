@@ -434,24 +434,24 @@ export function ExchangeBalancesPanel({
                   </div>
 
                   {/* 核心可用余额 & 总净值 */}
-                  <div className="mt-3.5 grid grid-cols-3 gap-2 rounded-xl border border-[var(--lynx-glass-border)] bg-black/20 p-2.5">
-                    <div>
+                  <div className="mt-3.5 grid grid-cols-3 gap-3 rounded-xl border border-[var(--lynx-glass-border)] bg-black/20 px-3 py-2.5">
+                    <div className="min-w-0">
                       <div className="text-[10px] text-[var(--lynx-text-muted)]">可用 USDT</div>
-                      <div className="lynx-mono-num mt-0.5 text-sm font-black text-[#00E5FF]">
+                      <div className="lynx-mono-num mt-0.5 truncate text-[13px] font-black text-[#00E5FF]">
                         <FlashCell value={row.freeUsdt ?? 0}>
                           {row.freeUsdt !== null ? formatAmount(row.freeUsdt) : "--"}
                         </FlashCell>
                       </div>
                     </div>
-                    <div>
+                    <div className="min-w-0">
                       <div className="text-[10px] text-[var(--lynx-text-muted)]">冻结/占用</div>
-                      <div className="lynx-mono-num mt-0.5 text-sm font-semibold text-[var(--lynx-text)]">
+                      <div className="lynx-mono-num mt-0.5 truncate text-[13px] font-semibold text-[var(--lynx-text)]">
                         {row.usedUsdt !== null ? formatAmount(row.usedUsdt) : "--"}
                       </div>
                     </div>
-                    <div className="text-right">
+                    <div className="min-w-0 text-right">
                       <div className="text-[10px] text-[var(--lynx-text-muted)]">账户总净值</div>
-                      <div className="lynx-mono-num mt-0.5 text-sm font-bold text-[var(--lynx-text)]">
+                      <div className="lynx-mono-num mt-0.5 truncate text-[13px] font-bold text-[var(--lynx-text)]">
                         <FlashCell value={row.equityUsdt}>${formatAmount(row.equityUsdt)}</FlashCell>
                       </div>
                     </div>

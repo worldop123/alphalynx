@@ -538,12 +538,12 @@ export function AppShell({ children }: { children: ReactNode }): ReactElement {
                 <Link
                   href="/billing"
                   title="查看套餐与算力积分明细"
-                  className="hidden items-center gap-1.5 rounded-lg border border-[#00E5FF]/35 bg-[#00E5FF]/10 px-2.5 py-1.5 text-[11px] font-semibold text-[#00E5FF] transition hover:bg-[#00E5FF]/20 xl:inline-flex"
+                  className="hidden shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[#00E5FF]/35 bg-[#00E5FF]/10 px-2 py-1.5 text-[11px] font-semibold text-[#00E5FF] transition hover:bg-[#00E5FF]/20 2xl:inline-flex"
                 >
-                  <Crown className="h-3.5 w-3.5" />
+                  <Crown className="h-3.5 w-3.5 shrink-0" />
                   <span>{planPill.code}</span>
                   <span className="opacity-50">·</span>
-                  <span className="lynx-mono-num">{planPill.remainingCredits.toLocaleString("en-US")} 积分</span>
+                  <span className="lynx-mono-num">{planPill.remainingCredits.toLocaleString("en-US")} 点</span>
                 </Link>
               ) : null}
 
@@ -558,7 +558,7 @@ export function AppShell({ children }: { children: ReactNode }): ReactElement {
                 onChange={(e) => {
                   handleLocaleChange(e.target.value as AppLocale);
                 }}
-                className="hidden rounded-lg border border-[var(--lynx-glass-border)] bg-black/25 px-2 py-1.5 text-xs focus:outline-none sm:block"
+                className="hidden shrink-0 whitespace-nowrap rounded-lg border border-[var(--lynx-glass-border)] bg-black/25 px-2.5 py-1.5 text-xs focus:outline-none sm:block"
               >
                 <option value="zh-CN">简体中文</option>
                 <option value="en">English</option>
@@ -592,6 +592,21 @@ export function AppShell({ children }: { children: ReactNode }): ReactElement {
                 </button>
                 {avatarMenuOpen ? (
                   <div className="lynx-glass absolute right-0 z-50 mt-1.5 w-56 rounded-xl p-2 text-xs shadow-xl">
+                    {planPill ? (
+                      <Link
+                        href="/billing"
+                        onClick={() => {
+                          setAvatarMenuOpen(false);
+                        }}
+                        className="mb-1.5 flex items-center justify-between rounded-lg border border-[#00E5FF]/30 bg-[#00E5FF]/10 px-3 py-2 text-[11px] font-semibold text-[#00E5FF] hover:bg-[#00E5FF]/15"
+                      >
+                        <span className="inline-flex items-center gap-1">
+                          <Crown className="h-3.5 w-3.5" />
+                          {planPill.code}
+                        </span>
+                        <span className="lynx-mono-num">{planPill.remainingCredits.toLocaleString("en-US")} 点</span>
+                      </Link>
+                    ) : null}
                     <div className="mb-1.5 flex flex-wrap gap-1.5 border-b border-[var(--lynx-glass-border)] pb-2 sm:hidden">
                       <ColorHabitToggle className="w-full justify-center" />
                       <ThemeToggle className="flex-1 justify-center" />

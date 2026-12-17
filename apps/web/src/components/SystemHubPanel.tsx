@@ -31,6 +31,16 @@ interface SystemHubPanelProps {
   openOrdersCount: number;
 }
 
+const COLLECTOR_LABELS_ZH: Record<string, string> = {
+  asset_master_coingecko: "CoinGecko 资产基础库",
+  coinglass_derivatives: "CoinGlass 衍生品指标",
+  defillama_stablecoins_tvl: "DeFiLlama 稳定币流向",
+  macro_fred_and_tradfi: "FRED 宏观利率数据",
+  onchain_exchange_flows: "链上交易所净流入",
+  sentiment_news_matrix: "全球加密舆情矩阵",
+  token_unlocks: "代币解锁日程",
+};
+
 const ENTITLEMENT_ITEMS: Array<{
   key: string & keyof BillingSummaryDto["entitlements"];
   label: string;
@@ -72,7 +82,9 @@ export function SystemHubPanel({
     return h.ws_status === "connected";
   }).length;
 
-  const healthyCollectors = collectors.filter((c) => c.status === "healthy" || c.status === "ok").length;
+  const healthyCollectors = collectors.filter(
+    (c) => !c.circuit_open && (c.status === "healthy" || c.status === "ok" || c.status === "idle")
+  ).length;
   const totalIngested = collectors.reduce((s, c) => s + (Number(c.records_ingested) || 0), 0);
 
   const drawdownUsed = todayReturnPct < 0 ? Math.min(3, Math.abs(todayReturnPct)) : 0;
@@ -282,7 +294,9 @@ export function SystemHubPanel({
                 <span className="ml-1 text-[11px] font-normal text-[var(--lynx-text-muted)]">正常</span>
               </div>
               <div className="mt-1.5 text-[10px] text-[var(--lynx-text-muted)]">
-                累计采录 {totalIngested.toLocaleString("en-US")} 条
+                {totalIngested > 0
+                  ? `累计采录 ${totalIngested.toLocaleString("en-US")} 条`
+                  : "实时定时轮询就绪"}
               </div>
             </div>
           </div>
@@ -302,7 +316,9 @@ export function SystemHubPanel({
             ) : (
               <div className="flex flex-wrap gap-1.5">
                 {collectors.slice(0, 8).map((c) => {
-                  const ok = c.status === "healthy" || c.status === "ok";
+                  const ok =
+                    !c.circuit_open &&
+                    (c.status === "healthy" || c.status === "ok" || c.status === "idle");
                   const skipped = c.status === "skipped_no_key";
                   return (
                     <span
@@ -320,7 +336,10 @@ export function SystemHubPanel({
                           ok ? "bg-[#16C784]" : skipped ? "bg-slate-400" : "bg-amber-400"
                         }`}
                       />
-                      <span className="font-medium">{c.collector_name}</span>
+                      <span className="font-medium">
+                        {COLLECTOR_LABELS_ZH[c.collector_name] ?? c.collector_name}
+                      </span>
+                      {skipped ? <span className="opacity-70">(未启用)</span> : null}
                       {c.records_ingested > 0 ? (
                         <span className="lynx-mono-num opacity-75">
                           ({c.records_ingested})
