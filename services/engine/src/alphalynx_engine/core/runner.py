@@ -30,6 +30,7 @@ from alphalynx_shared.enums import (
     ExchangeId,
     MarketType,
     OrderSide,
+    OrderType,
     RiskDecision,
     RiskEventSeverity,
 )
@@ -159,6 +160,7 @@ class BotInstanceRuntime:
     _last_entry_ms: dict[str, int] = field(default_factory=dict)
     _closing_symbols: set[str] = field(default_factory=set)
     _last_thought_logged: dict[str, tuple[str, float]] = field(default_factory=dict)
+    _order_chase_counts: dict[str, int] = field(default_factory=dict)
 
     def build_risk_snapshot(self) -> AccountRiskSnapshot:
         """基于最新实时权益生成风控检查账户快照。"""
@@ -241,11 +243,13 @@ class BotInstanceRuntime:
                     if auto_sl > ZERO:
                         intent = replace(intent, stop_loss_price=auto_sl)
         resting = self.shadow_broker.get_resting_refs() if self.shadow_broker is not None else ()
+        cached_ob = self.ctx.get_orderbook(intent.symbol)
         try:
             outcome = await self.gateway.execute_intent(
                 intent,
                 account=self.build_risk_snapshot(),
                 resting_orders=resting,
+                orderbook=cached_ob,
             )
         except Exception as exc:  # noqa: BLE001
             err_l = str(exc).lower()
@@ -335,6 +339,14 @@ class BotInstanceRuntime:
             return outcome
 
         if outcome.order_event is not None:
+            adjusted_meta = (
+                outcome.risk_result.adjusted_intent.metadata
+                if outcome.risk_result.adjusted_intent
+                else intent.metadata
+            ) or {}
+            smart_note = str(adjusted_meta.get("smart_pricing_reason") or "").strip()
+            if smart_note:
+                await self._write_log("INFO", f"[{intent.symbol}] {smart_note}")
             await self._persist_order_and_fill(outcome.order_event, outcome.fill_event)
             if not intent.reduce_only and self.ctx.get_position(intent.symbol) != ZERO:
                 self._last_entry_ms[intent.symbol] = outcome.order_event.ts_ms or to_utc_ms(utc_now())
@@ -392,6 +404,7 @@ class BotInstanceRuntime:
         await self.strategy.on_order_update(order_ev)
 
         if fill_ev is not None:
+            self._order_chase_counts.pop(fill_ev.symbol, None)
             realized = self.pnl_tracker.apply_fill(fill_ev)
             final_fill = FillEvent(
                 trade_id=fill_ev.trade_id,
@@ -831,6 +844,7 @@ class BotWorkerManager:
                     o.exchange_order_id for o in all_bot_orders if o.exchange_order_id
                 }
                 ex_order_ids = {o.order_id for o in ex_orders}
+                bot_open_exchange_orders: list[Any] = []
 
                 for lo in local_open:
                     if lo.exchange_order_id and lo.exchange_order_id not in ex_order_ids:
@@ -852,6 +866,8 @@ class BotWorkerManager:
                     )
                     if not belongs_to_bot:
                         continue
+                    if str(eo.status).lower() in {"open", "partially_filled"}:
+                        bot_open_exchange_orders.append(eo)
                     all_bot_order_ids.add(eo.order_id)
                     found = await session.scalar(
                         select(BotOrder).where(
@@ -1218,6 +1234,9 @@ class BotWorkerManager:
                         )
                 runtime._sync_ctx_positions()
 
+        if bot_open_exchange_orders and not paused_for_conflict:
+            await self._chase_stale_bot_orders(runtime, bot_open_exchange_orders)
+
         return ReconcileReport(
             bot_id=bot_id,
             order_diffs=order_diffs,
@@ -1228,6 +1247,116 @@ class BotWorkerManager:
             repaired_positions=repaired_pos,
             paused_for_conflict=paused_for_conflict,
         )
+
+    async def _chase_stale_bot_orders(
+        self,
+        runtime: BotInstanceRuntime,
+        open_orders: list[Any],
+    ) -> int:
+        """超时委托自动撤单追价：避免限价单长期悬空卡在委托簿中错失行情或无法平仓。"""
+        if runtime.adapter is None or runtime.environment == AccountEnvironment.SHADOW:
+            return 0
+        strat_code = str(runtime.bot.strategy_code or "").strip().lower()
+        if strat_code in {"grid_trading", "market_making", "dca_accumulator"}:
+            return 0
+
+        now_ms = to_utc_ms(utc_now())
+        chased = 0
+        for eo in open_orders:
+            created_ms = to_utc_ms(eo.created_at)
+            age_ms = max(0, now_ms - created_ms)
+            ttl_ms = 15_000 if eo.reduce_only else 45_000
+            if age_ms < ttl_ms:
+                continue
+            rem_contracts = eo.remaining if eo.remaining > ZERO else (eo.amount - eo.filled)
+            if rem_contracts <= ZERO:
+                continue
+            mult = ONE
+            if (
+                str(runtime.bot.market_type or "").lower() != "spot"
+                and hasattr(runtime.adapter, "_client")
+                and hasattr(runtime.adapter, "load_markets")
+            ):
+                with contextlib.suppress(Exception):
+                    mkts = await runtime.adapter.load_markets()
+                    mkt = mkts.get(eo.symbol) if isinstance(mkts, dict) else None
+                    if mkt is not None and mkt.contract_size > ZERO:
+                        mult = mkt.contract_size
+            rem_base_qty = rem_contracts * mult
+            if rem_base_qty <= ZERO:
+                continue
+
+            try:
+                await runtime.adapter.cancel_order(
+                    eo.order_id,
+                    eo.symbol,
+                    client_order_id=eo.client_order_id,
+                )
+            except Exception as exc:  # noqa: BLE001
+                err_l = str(exc).lower()
+                if "not found" not in err_l and "51400" not in err_l and "does not exist" not in err_l:
+                    continue
+
+            if self._session_factory is not None:
+                with contextlib.suppress(Exception):
+                    async with self._session_factory() as sess, sess.begin():
+                        row = await sess.scalar(
+                            select(BotOrder).where(
+                                BotOrder.bot_id == runtime.bot.id,
+                                BotOrder.exchange_order_id == eo.order_id,
+                            )
+                        )
+                        if row is not None:
+                            row.status = "canceled"
+
+            chase_n = runtime._order_chase_counts.get(eo.symbol, 0) + 1
+            runtime._order_chase_counts[eo.symbol] = chase_n
+            ref_px = eo.price or ZERO
+            with contextlib.suppress(Exception):
+                ob = await runtime.adapter.fetch_orderbook(eo.symbol, limit=5)
+                if ob.bids and ob.asks:
+                    runtime.ctx.ingest_orderbook(
+                        OrderBookEvent(
+                            exchange=runtime.bot.exchange,
+                            symbol=eo.symbol,
+                            bids=tuple((b.price, b.amount) for b in ob.bids[:10]),
+                            asks=tuple((a.price, a.amount) for a in ob.asks[:10]),
+                            ts_ms=now_ms,
+                        )
+                    )
+                    ref_px = (ob.bids[0].price + ob.asks[0].price) / Decimal("2")
+            if ref_px <= ZERO:
+                continue
+
+            mkt_type = MarketType(str(runtime.bot.market_type or "linear_perp").lower())
+            next_intent = OrderIntent(
+                intent_id=uuid.uuid4().hex,
+                tenant_id=str(runtime.bot.tenant_id),
+                user_id=str(runtime.bot.user_id),
+                bot_id=str(runtime.bot.id),
+                credential_id=str(runtime.bot.exchange_account_id or ""),
+                exchange=ExchangeId(str(runtime.bot.exchange).lower()),
+                environment=runtime.environment,
+                market_type=mkt_type,
+                symbol=eo.symbol,
+                side=eo.side,
+                order_type=OrderType.LIMIT,
+                quantity=rem_base_qty,
+                price=ref_px,
+                reference_price=ref_px,
+                reduce_only=bool(eo.reduce_only),
+                leverage=runtime.ctx.leverage,
+                strategy_code=strat_code,
+                metadata={"chase_attempt": chase_n, "urgent": bool(eo.reduce_only)},
+            )
+            with contextlib.suppress(Exception):
+                await runtime.handle_submitted_intent(next_intent)
+                await runtime._write_log(
+                    "INFO",
+                    f"[{eo.symbol}] 委托单超时 {age_ms // 1000}s 未成交，已智能撤单并第 {chase_n} 次追价重挂",
+                )
+                chased += 1
+        return chased
 
     async def reconcile_bot_on_start(
         self,

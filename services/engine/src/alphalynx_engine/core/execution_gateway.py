@@ -4,8 +4,9 @@
 一票否决风控审核后执行，并产出完全一致的 OrderUpdateEvent 与 FillEvent。
 """
 
+import contextlib
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 
 from alphalynx_shared.enums import (
@@ -17,11 +18,12 @@ from alphalynx_shared.enums import (
 )
 from alphalynx_shared.types import ONE, ZERO, to_utc_ms, utc_now
 
-from alphalynx_engine.core.events import FillEvent, OrderUpdateEvent
+from alphalynx_engine.core.events import FillEvent, OrderBookEvent, OrderUpdateEvent
 from alphalynx_engine.ssot import BOT_CID_PREFIX, TERMINAL_CID_PREFIX, build_bot_client_order_id
 from alphalynx_engine.exchanges.base import ExchangeAdapter
-from alphalynx_engine.exchanges.types import OrderRequest, OrderTriggerType
+from alphalynx_engine.exchanges.types import OrderBookSnapshot, OrderRequest, OrderTriggerType
 from alphalynx_engine.execution.shadow import ShadowMatchingEngine
+from alphalynx_engine.execution.smart_pricing import compute_smart_order_pricing
 from alphalynx_engine.risk.models import (
     AccountRiskSnapshot,
     OrderIntent,
@@ -235,8 +237,44 @@ class BotExecutionGateway:
         account: AccountRiskSnapshot,
         resting_orders: tuple[RestingOrderRef, ...] = (),
         risk_context: RiskEvaluationContext | None = None,
+        orderbook: OrderBookSnapshot | OrderBookEvent | None = None,
     ) -> GatewayDispatchOutcome:
-        """强制经过 Lynx Shield 评估与令牌验证后执行下单（支持缩量与 STP 透传）。"""
+        """强制经过智能盘口校准、Lynx Shield 评估与令牌验证后执行下单（支持缩量与 STP 透传）。"""
+        ob_now = orderbook
+        tick_sz: Decimal | None = None
+        if self._adapter is not None and intent.order_type in {
+            OrderType.MARKET,
+            OrderType.LIMIT,
+            OrderType.POST_ONLY,
+        }:
+            if hasattr(self._adapter, "load_markets"):
+                with contextlib.suppress(Exception):
+                    mkts_pre = await self._adapter.load_markets()
+                    if isinstance(mkts_pre, dict) and intent.symbol in mkts_pre:
+                        tick_sz = mkts_pre[intent.symbol].price_tick
+            if ob_now is None and not (intent.metadata or {}).get("disable_smart_pricing"):
+                with contextlib.suppress(Exception):
+                    ob_now = await self._adapter.fetch_orderbook(intent.symbol, limit=5)
+
+        if ob_now is not None:
+            chase_n = int((intent.metadata or {}).get("chase_attempt") or 0)
+            smart_dec = compute_smart_order_pricing(
+                intent,
+                orderbook=ob_now,
+                tick_size=tick_sz,
+                chase_attempt=chase_n,
+            )
+            if smart_dec.adjusted:
+                next_meta = dict(intent.metadata or {})
+                next_meta["smart_pricing_reason"] = smart_dec.reason_zh
+                intent = replace(
+                    intent,
+                    order_type=smart_dec.order_type,
+                    price=smart_dec.price,
+                    reference_price=(smart_dec.price or intent.reference_price),
+                    metadata=next_meta,
+                )
+
         risk_res = await self._shield.evaluate_and_audit(
             intent,
             policy=self._policy,

@@ -1153,6 +1153,21 @@ class MarketMakingStrategy(BaseStrategy[MarketMakingParams]):
         )
         inventory = self.ctx.get_position(symbol)
         reservation, bid_px, ask_px = self.compute_quotes(mid_price, inventory, sigma)
+        ob_live = self.ctx.get_orderbook(symbol)
+        if ob_live is not None and ob_live.bids and ob_live.asks:
+            ob_bid = ob_live.bids[0][0]
+            ob_ask = ob_live.asks[0][0]
+            if ob_bid > ZERO and ob_ask > ob_bid:
+                eff_tick = self.params.tick_size
+                if mid_price > ZERO and eff_tick > mid_price * Decimal("0.005"):
+                    eff_tick = Decimal("0.00001") if mid_price < Decimal("1") else Decimal("0.001")
+                mid_ob = (ob_bid + ob_ask) / Decimal("2")
+                bid_px = _tick_round(min(bid_px, max(eff_tick, ob_ask - eff_tick), mid_ob * Decimal("1.008")), eff_tick)
+                bid_px = max(bid_px, _tick_round(mid_ob * Decimal("0.990"), eff_tick))
+                ask_px = _tick_round(max(ask_px, ob_bid + eff_tick, mid_ob * Decimal("0.992")), eff_tick)
+                ask_px = min(ask_px, _tick_round(mid_ob * Decimal("1.010"), eff_tick))
+                if ask_px <= bid_px:
+                    ask_px = _tick_round(bid_px + eff_tick, eff_tick)
         self.last_reservation_price = reservation
         self.last_bid_price = bid_px
         self.last_ask_price = ask_px

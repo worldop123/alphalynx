@@ -33,6 +33,7 @@ from alphalynx_engine.exchanges.exceptions import (
     ExchangeMaintenanceError,
     ExchangeNetworkError,
     ExchangeRateLimitError,
+    OrderNotFoundError,
     map_exchange_exception,
 )
 from alphalynx_engine.exchanges.precision import validate_and_format_order
@@ -726,17 +727,23 @@ class CcxtAdapter(ExchangeAdapter):
 
     async def cancel_all(self, symbol: str | None = None) -> list[OrderInfo]:
         if hasattr(self._client, "cancel_all_orders") and symbol is not None:
-            raw_list = await self._execute(
-                "cancel_all",
-                lambda: self._client.cancel_all_orders(symbol),
-            )
-            if isinstance(raw_list, list):
-                return [self._parse_order(item) for item in raw_list if isinstance(item, dict)]
+            try:
+                raw_list = await self._execute(
+                    "cancel_all",
+                    lambda: self._client.cancel_all_orders(symbol),
+                )
+                if isinstance(raw_list, list):
+                    return [self._parse_order(item) for item in raw_list if isinstance(item, dict)]
+            except OrderNotFoundError:
+                return []
 
         open_orders = await self.fetch_open_orders(symbol)
         cancelled: list[OrderInfo] = []
         for order in open_orders:
-            cancelled.append(await self.cancel_order(order.order_id, order.symbol))
+            try:
+                cancelled.append(await self.cancel_order(order.order_id, order.symbol))
+            except OrderNotFoundError:
+                continue
         return cancelled
 
     async def amend_order(
