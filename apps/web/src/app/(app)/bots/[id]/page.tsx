@@ -235,6 +235,7 @@ export default function BotDetailPage(): ReactElement {
     };
   }, [accessToken, apiClient, params.id]);
 
+  const botSymbolReady = Boolean(liveBot?.symbol);
   const botSymbol = liveBot?.symbol ?? "BTC/USDT:USDT";
   const botExchange = liveBot?.exchange ?? "okx";
   const configuredTimeframe = asStr(liveBot?.strategy_params?.timeframe, "smart").toLowerCase();
@@ -245,14 +246,14 @@ export default function BotDetailPage(): ReactElement {
     : "15m";
   const sanitizedBotSym = useMemo(() => botSymbol.replace(/[/:]/g, "-"), [botSymbol]);
   const liveTickerStream = useConsoleChannel<{ last?: number }>(
-    `public:ticker.${botExchange}.${sanitizedBotSym}`
+    botSymbolReady ? `public:ticker.${botExchange}.${sanitizedBotSym}` : null
   );
   const liveTradesStream = useConsoleChannel<{
     trades?: Array<{ id?: string; price: number; size?: number; amount?: number; side: "buy" | "sell"; timeLabel?: string }>;
-  }>(`public:trades.${botExchange}.${sanitizedBotSym}`);
+  }>(botSymbolReady ? `public:trades.${botExchange}.${sanitizedBotSym}` : null);
   const liveKlineStream = useConsoleChannel<{
     bars?: Array<{ open_time_ms?: number; open?: number; high?: number; low?: number; close?: number }>;
-  }>(`public:kline.${botExchange}.${sanitizedBotSym}.${chartTimeframe}`);
+  }>(botSymbolReady ? `public:kline.${botExchange}.${sanitizedBotSym}.${chartTimeframe}` : null);
 
   useEffect(() => {
     const incoming = liveTradesStream.data?.trades;
@@ -305,8 +306,11 @@ export default function BotDetailPage(): ReactElement {
     });
   }, [botSymbol, liveBot?.name, params.id, setPageContext]);
 
-  // 根据机器人标的主动拉取真实 K 线与逐笔成交
+  // 根据机器人标的主动拉取真实 K 线与逐笔成交（等 bot.symbol 就绪后再请求，避免闪烁默认 BTC）
   useEffect(() => {
+    if (!botSymbolReady) {
+      return;
+    }
     let cancelled = false;
     void Promise.allSettled([
       apiClient.getMarketKlines(botExchange, botSymbol, chartTimeframe, 48),
@@ -338,7 +342,7 @@ export default function BotDetailPage(): ReactElement {
     return () => {
       cancelled = true;
     };
-  }, [apiClient, botExchange, botSymbol, chartTimeframe]);
+  }, [apiClient, botExchange, botSymbol, botSymbolReady, chartTimeframe]);
 
   const streamBotStatusRaw =
     botStreamPayload?.bot_status ??

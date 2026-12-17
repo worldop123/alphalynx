@@ -71,7 +71,13 @@ export default function AdminFinancePage(): ReactElement {
         promos?: Array<{ code: string; discount_pct: number; max_uses: number }>;
       };
       if (Array.isArray(d.plans)) {
-        setPlans(d.plans);
+        setPlans(
+          d.plans.map((p) => ({
+            ...p,
+            monthly_price_usdt: String(Number(p.monthly_price_usdt || 0)),
+            annual_price_usdt: String(Number(p.annual_price_usdt || 0)),
+          }))
+        );
       }
       if (Array.isArray(d.referral_rules)) {
         const nextRules = { l1: 20, l2: 8, l3: 3 };

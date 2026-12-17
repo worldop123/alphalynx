@@ -836,7 +836,7 @@ export default function ExchangeAccountsPage(): ReactElement {
 
       {/* 已绑定账户实时列表 */}
       <div className="lynx-glass rounded-2xl p-4 sm:p-5">
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+        <div className="mb-4 flex flex-wrap items-center justify-start gap-3">
           <h2 className="text-base font-bold">已绑定的交易所账户</h2>
           <Button
             variant="outline"

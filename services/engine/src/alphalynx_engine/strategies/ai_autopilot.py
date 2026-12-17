@@ -388,6 +388,19 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
             if start >= 0 and end > start:
                 parsed = json.loads(raw[start : end + 1])
                 if isinstance(parsed, dict):
+                    self._reflection["pending_ai_decision"] = {
+                        "symbol": symbol,
+                        "action": str(parsed.get("action") or "HOLD").strip().lower(),
+                        "confidence": str(parsed.get("confidence") or 0),
+                        "reason_zh": str(parsed.get("reason_zh") or ""),
+                        "signal_score": round(signal_score, 3),
+                        "expected_bps": round(expected_bps, 2),
+                        "prob_up": round(prob_up, 4),
+                        "regime": regime,
+                        "close_px": str(close_px),
+                        "ret_4_pct": round(ret_4, 3),
+                        "ret_24_pct": round(ret_24, 3),
+                    }
                     return parsed
         except Exception as exc:
             self._reflection["last_thought_zh"] = f"实盘 DeepSeek 决策暂不可用({type(exc).__name__})，安全保持观望"
@@ -577,7 +590,7 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
         )
         # 实盘由 DeepSeek 主决策，只用温和预过滤（避免被本地模型过严门禁卡死导致零作为）；模拟盘可直接按有效门槛评估
         pre_sig = max(5.5, min_sig * 0.55) if use_deepseek_primary else min_sig
-        pre_edge = max(10.0, min_edge_bps * 0.55) if use_deepseek_primary else min_edge_bps
+        pre_edge = max(6.0, min_edge_bps * 0.40) if use_deepseek_primary else min_edge_bps
         pre_prob = max(0.52, prob_th - 0.03) if use_deepseek_primary else prob_th
 
         if cur_pos != ZERO:

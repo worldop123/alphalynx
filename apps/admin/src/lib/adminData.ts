@@ -55,6 +55,7 @@ export interface AdminUserItem {
   status: "active" | "banned";
   totpEnabled: boolean;
   notes: string;
+  accountsCount?: number;
   maskedAccounts: Array<{ exchange: string; env: string; maskedKey: string; balanceUsdt: number }>;
   botsCount: number;
   loginLogs: Array<{ time: string; ip: string; location: string; status: string }>;

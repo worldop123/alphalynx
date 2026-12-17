@@ -323,20 +323,20 @@ export default function AdminE9OpsPage(): ReactElement {
               {schemes.map((s) => (
                 <tr key={asStr(s.scheme_code)}>
                   <td className="py-2 pr-3 font-medium">{asStr(s.label_zh, asStr(s.scheme_code))}</td>
-                  <td className="lynx-mono-num py-2 pr-3">{asStr(s.max_leverage)}x</td>
-                  <td className="lynx-mono-num py-2 pr-3 text-amber-300">{asStr(s.daily_loss_limit_pct)}%</td>
-                  <td className="lynx-mono-num py-2 pr-3 text-[#EA3943]">{asStr(s.max_drawdown_limit_pct)}%</td>
-                  <td className="lynx-mono-num py-2 pr-3">{asStr(s.min_equity_usdt)} U</td>
+                  <td className="lynx-mono-num py-2 pr-3">{Number(s.max_leverage || 0)}x</td>
+                  <td className="lynx-mono-num py-2 pr-3 text-amber-300">{Number(s.daily_loss_limit_pct || 0)}%</td>
+                  <td className="lynx-mono-num py-2 pr-3 text-[#EA3943]">{Number(s.max_drawdown_limit_pct || 0)}%</td>
+                  <td className="lynx-mono-num py-2 pr-3">{Number(s.min_equity_usdt || 0)} U</td>
                   <td className="py-2">
                     <Button
                       size="sm"
                       variant="outline"
                       onClick={() => {
                         setEditingScheme(s);
-                        setMaxLev(asStr(s.max_leverage));
-                        setDailyLim(asStr(s.daily_loss_limit_pct));
-                        setDdLim(asStr(s.max_drawdown_limit_pct));
-                        setMinCap(asStr(s.min_equity_usdt));
+                        setMaxLev(String(Number(s.max_leverage || 1)));
+                        setDailyLim(String(Number(s.daily_loss_limit_pct || 1)));
+                        setDdLim(String(Number(s.max_drawdown_limit_pct || 5)));
+                        setMinCap(String(Number(s.min_equity_usdt || 10)));
                         setSchemeErr(null);
                       }}
                     >

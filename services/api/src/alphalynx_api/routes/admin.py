@@ -1657,11 +1657,19 @@ async def admin_list_all_bots(
     if strategy_code:
         stmt = stmt.where(Bot.strategy_code == strategy_code)
     rows = (await session.scalars(stmt)).all()
+    user_ids = list({b.user_id for b in rows})
+    user_emails: dict[uuid.UUID, str] = {}
+    if user_ids:
+        u_rows = (
+            await session.execute(select(User.id, User.email).where(User.id.in_(user_ids)))
+        ).all()
+        user_emails = {uid: str(email) for uid, email in u_rows}
     return success_response(
         [
             {
                 "id": str(b.id),
                 "user_id": str(b.user_id),
+                "user_email": user_emails.get(b.user_id, str(b.user_id)),
                 "name": b.name,
                 "exchange": b.exchange,
                 "environment": b.environment,
@@ -1671,6 +1679,9 @@ async def admin_list_all_bots(
                 "status": b.status,
                 "allocated_equity_usdt": format(b.allocated_equity_usdt, "f"),
                 "current_equity_usdt": format(b.current_equity_usdt, "f"),
+                "realized_pnl_usdt": format(b.realized_pnl_usdt, "f"),
+                "unrealized_pnl_usdt": format(b.unrealized_pnl_usdt, "f"),
+                "total_pnl_usdt": format(b.realized_pnl_usdt + b.unrealized_pnl_usdt, "f"),
                 "daily_pnl_usdt": format(b.daily_pnl_usdt, "f"),
                 "max_drawdown_pct": format(b.max_drawdown_pct, "f"),
                 "updated_at": b.updated_at.isoformat() if b.updated_at else None,
@@ -1781,12 +1792,18 @@ async def admin_list_strategies(request: Request) -> ApiResponse[list[dict[str, 
         code = str(item.get("strategy_key") or item.get("code") or "")
         seen_codes.add(code)
         ov = dict(overrides.get(code, {}))
+        desc_fallback = (
+            ov.get("description")
+            or item.get("description")
+            or item.get("summary")
+            or f"{item.get('category', 'quant')} · {', '.join(item.get('suitable_regimes', []) or ['all'])}"
+        )
         merged.append(
             {
                 **item,
                 "is_custom": False,
                 "name": ov.get("name", item.get("name", code)),
-                "description": ov.get("description", item.get("description", "")),
+                "description": desc_fallback,
                 "default_params": ov.get("default_params", item.get("default_params", {})),
                 "enabled": ov.get("enabled", True),
                 "allowed_plans": ov.get("allowed_plans", ["free", "pro", "elite", "team"]),

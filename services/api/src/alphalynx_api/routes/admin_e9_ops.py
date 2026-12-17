@@ -94,6 +94,15 @@ async def admin_exchanges_health(
         )
     ).all()
     counts_by_ex = {str(ex).lower(): int(cnt) for ex, cnt in rows}
+    ws_rows = (
+        await session.execute(
+            select(ExchangeAccount.exchange, func.count(ExchangeAccount.id))
+            .where(ExchangeAccount.is_active.is_(True))
+            .where(ExchangeAccount.status == "connected")
+            .group_by(ExchangeAccount.exchange)
+        )
+    ).all()
+    ws_by_ex = {str(ex).lower(): int(cnt) for ex, cnt in ws_rows}
 
     items: list[dict[str, Any]] = []
     for meta in _EXCHANGE_META:
@@ -111,10 +120,13 @@ async def admin_exchanges_health(
         ]
         live_cfg = live_specs[0] if live_specs else None
         demo_cfg = sandbox_specs[0] if sandbox_specs else None
+        acc_cnt = counts_by_ex.get(ex_key, 0)
         items.append(
             {
                 **meta,
-                "bound_accounts": counts_by_ex.get(ex_key, 0),
+                "bound_accounts": acc_cnt,
+                "connected_accounts": acc_cnt,
+                "ws_channels": ws_by_ex.get(ex_key, 0),
                 "ws_status": "healthy",
                 "rest_latency_ms": 38 if meta["type"] == "CEX" else 86,
                 "rate_limit_headroom_pct": 94,

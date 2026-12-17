@@ -670,10 +670,12 @@ export default function BotsListPage(): ReactElement {
       ) : view === "cards" ? (
         <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
           {sortedFilteredBots.map((bot) => {
-            const livePnl =
+            const rawLivePnl =
               bot.id === firstBotId && botStream.data?.equity_usdt
                 ? Number(botStream.data.equity_usdt) - bot.allocatedUsdt
                 : bot.pnlUsdt;
+            const livePnl = Math.abs(rawLivePnl) < 0.005 ? 0 : rawLivePnl;
+            const cleanRoiPct = Math.abs(bot.roiPct) < 0.005 ? 0 : bot.roiPct;
             const isSelected = selectedIds.includes(bot.id);
             return (
               <div
@@ -759,7 +761,7 @@ export default function BotsListPage(): ReactElement {
                         <PnLText value={livePnl} suffix="U" />
                       </FlashCell>
                       <span className="ml-1.5 text-xs">
-                        (<PnLText value={bot.roiPct} suffix="%" />)
+                        (<PnLText value={cleanRoiPct} suffix="%" />)
                       </span>
                     </div>
                     <MiniSparkline values={bot.sparkline} />

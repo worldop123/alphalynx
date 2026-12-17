@@ -14,6 +14,10 @@ import "./globals.css";
 export const metadata: Metadata = {
   title: "AlphaLynx · 灵犀 管理后台",
   description: "AlphaLynx Admin Console",
+  icons: {
+    icon: "/icon.svg",
+    shortcut: "/favicon.ico",
+  },
 };
 
 export default function AdminLayout({ children }: { children: ReactNode }): ReactElement {

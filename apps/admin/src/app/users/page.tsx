@@ -222,7 +222,7 @@ export default function AdminUsersPage(): ReactElement {
                   </div>
                 </td>
                 <td className="lynx-mono-num py-3 text-[var(--lynx-text-muted)]">
-                  {u.maskedAccounts.length} 账户 · {u.botsCount} 机器人
+                  {u.accountsCount ?? u.maskedAccounts.length} 账户 · {u.botsCount} 机器人
                 </td>
                 <td className="py-3 text-right">
                   <div className="flex justify-end gap-1.5">

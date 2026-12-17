@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import secrets
 import uuid
@@ -11,6 +12,7 @@ from decimal import Decimal
 from typing import Any
 
 from alphalynx_shared.db.models import (
+    AiDecisionRecord,
     Bot,
     BotEvent,
     BotFill,
@@ -474,6 +476,55 @@ class BotInstanceRuntime:
                 await self.strategy.on_bar(event)
                 refl = getattr(self.strategy, "_reflection", None)
                 if isinstance(refl, dict):
+                    pending_ai = refl.pop("pending_ai_decision", None)
+                    if isinstance(pending_ai, dict) and self._session_factory is not None:
+                        try:
+                            reason_txt = str(pending_ai.get("reason_zh") or "")
+                            sum_raw = json.dumps(pending_ai, ensure_ascii=False, sort_keys=True)
+                            sum_hash = hashlib.sha256(sum_raw.encode("utf-8")).hexdigest()
+                            async with self._session_factory() as session, session.begin():
+                                session.add(
+                                    AiDecisionRecord(
+                                        tenant_id=self.bot.tenant_id,
+                                        user_id=self.bot.user_id,
+                                        bot_id=self.bot.id,
+                                        symbol=str(pending_ai.get("symbol") or event.symbol),
+                                        timeframe=event.timeframe,
+                                        regime=str(pending_ai.get("regime") or "range")[:24],
+                                        action=str(pending_ai.get("action") or "hold")[:24],
+                                        confidence=to_decimal(pending_ai.get("confidence"), ZERO),
+                                        summary_hash=sum_hash,
+                                        input_summary_json={
+                                            "close_px": pending_ai.get("close_px"),
+                                            "signal_score": pending_ai.get("signal_score"),
+                                            "expected_bps": pending_ai.get("expected_bps"),
+                                            "prob_up": pending_ai.get("prob_up"),
+                                            "ret_4_pct": pending_ai.get("ret_4_pct"),
+                                            "ret_24_pct": pending_ai.get("ret_24_pct"),
+                                        },
+                                        expert_opinions_json=[
+                                            {
+                                                "expert": "DeepSeek Live Primary",
+                                                "action": pending_ai.get("action"),
+                                                "confidence": pending_ai.get("confidence"),
+                                                "reason": reason_txt,
+                                            },
+                                            {
+                                                "expert": "Local Quant Auxiliary",
+                                                "signal_score": pending_ai.get("signal_score"),
+                                                "expected_bps": pending_ai.get("expected_bps"),
+                                                "prob_up": pending_ai.get("prob_up"),
+                                            },
+                                        ],
+                                        final_decision_json=pending_ai,
+                                        prompt_versions_json={"deepseek": "live-primary-v2"},
+                                        risk_decision="advisory",
+                                        risk_reason=reason_txt,
+                                        fallback_triggered=False,
+                                    )
+                                )
+                        except Exception:
+                            pass
                     thought = str(refl.get("last_thought_zh") or "").strip()
                     if thought:
                         import time as _t
@@ -483,7 +534,7 @@ class BotInstanceRuntime:
                         if thought != prev_t or (now_mono - prev_ts) >= 300.0:
                             self._last_thought_logged[event.symbol] = (thought, now_mono)
                             await self._write_log("INFO", f"[{event.symbol}] {thought}")
-                            await self._save_strategy_state()
+                            await self.persist_strategy_state()
 
             elif isinstance(event, TickEvent):
                 self.ctx.ingest_tick(event)

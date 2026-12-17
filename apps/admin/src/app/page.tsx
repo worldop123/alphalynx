@@ -91,7 +91,7 @@ export default function AdminDashboardPage(): ReactElement {
             exchange: String(row.exchange ?? ""),
             label: String(row.label ?? row.exchange ?? ""),
             type: String(row.type ?? "CEX"),
-            connected_accounts: Number(row.connected_accounts ?? 0),
+            connected_accounts: Number(row.connected_accounts ?? row.bound_accounts ?? 0),
             ws_channels: Number(row.ws_channels ?? 0),
           }))
         );
@@ -189,7 +189,7 @@ export default function AdminDashboardPage(): ReactElement {
       ? dashboardMetrics.recent_risk_events.map((ev) => ({
           id: ev.id,
           level: ev.severity.toUpperCase(),
-          detail: `${ev.rule_name} (${ev.symbol ?? "ALL"}) -> ${ev.decision}: ${ev.reason}`,
+          detail: `${ev.rule_name} (${ev.symbol ?? "ALL"}) -> ${ev.decision}: ${ev.reason.replace(/(\.\d*?[1-9])0+|\.0+(?=[^\d]|$)/g, "$1")}`,
           time: ev.created_at,
         }))
       : []);

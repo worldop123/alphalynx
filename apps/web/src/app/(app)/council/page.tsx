@@ -52,7 +52,7 @@ export default function AiCouncilAssistantPage(): ReactElement {
       id: "init-1",
       role: "assistant",
       content:
-        "你好！我是 AI 助手 **小灵**。我可以读取你的账户持仓、机器人状态、雷达机会与 Lynx Shield 风控日志并生成分析结论。\n\n> 安全原则：小灵仅具备只读查询能力，禁止绕过 Lynx Shield 直接执行下单操作。",
+        "你好！我是 AI 助手「小灵」。我可以读取你的账户持仓、机器人状态、雷达机会与 Lynx Shield 风控日志并生成分析结论。\n\n安全原则：小灵仅具备只读查询能力，禁止绕过 Lynx Shield 直接执行下单操作。",
       includeChart: true,
     },
   ]);
@@ -279,7 +279,22 @@ export default function AiCouncilAssistantPage(): ReactElement {
                     <Bot className="h-3.5 w-3.5" />
                     <span>{msg.role === "user" ? "我" : "小灵 AI（只读助手）"}</span>
                   </div>
-                  <div className="whitespace-pre-wrap text-slate-200">{msg.content}</div>
+                  <div className="space-y-1.5 whitespace-pre-wrap text-slate-200">
+                    {msg.content.split("\n").map((line, i) => {
+                      const trimmed = line.trim();
+                      if (trimmed.startsWith("> ")) {
+                        return (
+                          <div
+                            key={i}
+                            className="border-l-2 border-[#00E5FF]/50 pl-2.5 text-[11px] text-[#00E5FF]/90"
+                          >
+                            {trimmed.slice(2).replace(/\*\*(.+?)\*\*/g, "$1")}
+                          </div>
+                        );
+                      }
+                      return <div key={i}>{line.replace(/\*\*(.+?)\*\*/g, "$1") || "\u00A0"}</div>;
+                    })}
+                  </div>
 
                   {msg.includeChart && liveCurvePoints.length >= 2 ? (
                     <div className="mt-3 rounded-xl border border-[var(--lynx-glass-border)] bg-black/40 p-3">

@@ -68,6 +68,7 @@ export interface AdminDashboardMetrics {
 interface AdminContextValue {
   adminEmail: string;
   adminRole: "super_admin" | "operator" | "support" | "agent";
+  isHydrated: boolean;
   isAuthenticated: boolean;
   isLoadingData: boolean;
   dataError: string | null;
@@ -113,14 +114,17 @@ const AdminContext = createContext<AdminContextValue | null>(null);
 
 export function AdminContextProvider({ children }: { children: ReactNode }): ReactElement {
   const { toast } = useLynxToast();
-  const [accessToken, setAccessToken] = useState<string | null>(() => {
-    if (typeof window === "undefined") {
-      return null;
-    }
-    return window.localStorage.getItem("alphalynx_admin_token");
-  });
+  const [isHydrated, setIsHydrated] = useState(false);
+  const [accessToken, setAccessToken] = useState<string | null>(null);
   const tokenRef = useRef<string | null>(accessToken);
   tokenRef.current = accessToken;
+
+  useEffect(() => {
+    const tok = window.localStorage.getItem("alphalynx_admin_token");
+    tokenRef.current = tok;
+    setAccessToken(tok);
+    setIsHydrated(true);
+  }, []);
 
   const isAuthenticated = Boolean(accessToken);
   const [adminEmail, setAdminEmail] = useState("");
@@ -213,6 +217,9 @@ export function AdminContextProvider({ children }: { children: ReactNode }): Rea
     return new AlphaLynxRealtimeClient({ wsUrl, apiClient });
   }, [apiClient]);
 
+  // 在任意管理后台子页面都保持 admin:metrics 订阅活跃，避免顶栏指示灯掉成「已断开」
+  useRealtime("admin:metrics", { client: isAuthenticated ? realtimeClient : null });
+
   useEffect(() => {
     return () => {
       realtimeClient?.disconnect();
@@ -300,6 +307,7 @@ export function AdminContextProvider({ children }: { children: ReactNode }): Rea
               status: u.is_active === false ? "banned" : "active",
               totpEnabled: Boolean(u.totp_enabled),
               notes: asStr(u.notes, ""),
+              accountsCount: asNum(u.exchange_accounts_count, 0),
               maskedAccounts: [],
               botsCount: asNum(u.bots_count, 0),
               loginLogs: [],
@@ -312,7 +320,7 @@ export function AdminContextProvider({ children }: { children: ReactNode }): Rea
           botsRes.data.map((b) => ({
             id: asStr(b.id),
             name: asStr(b.name),
-            userEmail: asStr(b.user_id),
+            userEmail: asStr((b as Record<string, unknown>).user_email ?? b.user_id),
             exchange: asStr(b.exchange, "okx"),
             env: b.environment === "live" ? "live" : "demo",
             symbol: asStr(b.symbol),
@@ -322,7 +330,7 @@ export function AdminContextProvider({ children }: { children: ReactNode }): Rea
               b.status === "circuit_broken" || b.status === "error"
                 ? `状态异常: ${asStr(b.status)}`
                 : null,
-            pnlUsdt: asNum(b.daily_pnl_usdt, 0),
+            pnlUsdt: asNum((b as Record<string, unknown>).total_pnl_usdt ?? b.daily_pnl_usdt, 0),
             logs: [],
           }))
         );
@@ -372,7 +380,7 @@ export function AdminContextProvider({ children }: { children: ReactNode }): Rea
               target: `${asStr(a.resource_type)}:${asStr(a.resource_id)}`,
               before: det.before ?? {},
               after: det.after ?? {},
-              totpVerified: true,
+              totpVerified: Boolean((a.details as { totp_verified?: boolean } | undefined)?.totp_verified),
             };
           })
         );
@@ -631,6 +639,7 @@ export function AdminContextProvider({ children }: { children: ReactNode }): Rea
     () => ({
       adminEmail,
       adminRole,
+      isHydrated,
       isAuthenticated,
       isLoadingData,
       dataError,
@@ -673,6 +682,7 @@ export function AdminContextProvider({ children }: { children: ReactNode }): Rea
       dataError,
       executeAuditedAction,
       hasRole,
+      isHydrated,
       isAuthenticated,
       isLoadingData,
       killSwitchCloseAll,

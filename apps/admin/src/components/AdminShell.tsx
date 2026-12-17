@@ -47,6 +47,7 @@ export function AdminShell({ children }: { children: ReactNode }): ReactElement 
   const {
     adminEmail,
     adminRole,
+    isHydrated,
     isAuthenticated,
     isLoadingData,
     dataError,
@@ -98,6 +99,14 @@ export function AdminShell({ children }: { children: ReactNode }): ReactElement 
 
   if (pathname === "/design") {
     return <>{children}</>;
+  }
+
+  if (!isHydrated) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#0A0B0F] px-4 text-xs text-[var(--lynx-text-muted)]">
+        正在核验管理员会话权限...
+      </div>
+    );
   }
 
   // 安全门禁：未登录时显示登录门禁；已登录且正在拉取权限时不闪屏；仅在已绑定 2FA 时才要求二次核验

@@ -17,6 +17,10 @@ export const metadata: Metadata = {
     template: "%s | AlphaLynx · 灵犀",
   },
   description: "See the Alpha. Trade with Discipline. 非托管多租户 AI 量化交易 SaaS 平台",
+  icons: {
+    icon: "/icon.svg",
+    shortcut: "/favicon.ico",
+  },
   manifest: "/manifest.webmanifest",
   appleWebApp: {
     capable: true,

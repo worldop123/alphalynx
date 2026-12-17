@@ -10,6 +10,7 @@ import hashlib
 import os
 import re
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -696,9 +697,17 @@ class CcxtAdapter(ExchangeAdapter):
                     client_order_id=parsed.client_order_id,
                 )
                 if settled.filled > ZERO or settled.average_price is not None:
-                    return settled
+                    parsed = settled
             except Exception:
                 pass
+        if parsed.amount <= ZERO and fmt_amount > ZERO:
+            parsed = replace(
+                parsed,
+                amount=fmt_amount,
+                remaining=max(ZERO, fmt_amount - parsed.filled),
+            )
+        if parsed.price is None and fmt_price is not None:
+            parsed = replace(parsed, price=fmt_price)
         return parsed
 
     async def cancel_order(

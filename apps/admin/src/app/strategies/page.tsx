@@ -237,8 +237,8 @@ export default function AdminStrategiesPage(): ReactElement {
                     </Badge>
                     <Badge variant="purple">最低套餐：{s.minTier.toUpperCase()}</Badge>
                   </div>
-                  <div className="text-[var(--lynx-text-muted)]">
-                    文案：{s.copySummary} · 默认参数：{s.defaultParamsSummary}
+                  <div className="break-all text-[var(--lynx-text-muted)]">
+                    文案：{s.copySummary || "核心量化策略模板"} · 默认参数：{s.defaultParamsSummary}
                   </div>
                   <div className="text-[11px] text-slate-400">
                     允许交易模式：{s.allowedModes.join(" / ")}

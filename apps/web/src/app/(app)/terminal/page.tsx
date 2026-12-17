@@ -434,14 +434,19 @@ export default function LynxTerminalPage(): ReactElement {
       if (accRes.status === "fulfilled" && Array.isArray(accRes.value.data)) {
         const rawAccs = accRes.value.data;
         if (rawAccs.length > 0) {
+          const matchIdx = rawAccs.findIndex((a) => {
+            const ae = asStr(a.env, "demo").toLowerCase();
+            return environment === "live" ? ae === "live" : ae !== "live";
+          });
+          const defaultIdx = matchIdx >= 0 ? matchIdx : 0;
           setAccounts(
             rawAccs.map((a, idx) => ({
               id: asStr(a.id),
               label: asStr(a.label ?? a.exchange, "Account"),
               exchange: asStr(a.exchange, "okx"),
               env: asStr(a.env, "demo"),
-              enabled: idx === 0,
-              ratioPct: idx === 0 ? 100 : 0,
+              enabled: idx === defaultIdx,
+              ratioPct: idx === defaultIdx ? 100 : 0,
             }))
           );
         }
@@ -453,7 +458,7 @@ export default function LynxTerminalPage(): ReactElement {
     return () => {
       cancelled = true;
     };
-  }, [accessToken, apiClient, applyWorkspaceSnapshot]);
+  }, [accessToken, apiClient, applyWorkspaceSnapshot, environment]);
 
   const previewMetrics = useMemo(() => {
     const entry = orderType === "market" ? refPrice : Number(priceInput || refPrice);
