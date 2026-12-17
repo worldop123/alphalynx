@@ -432,8 +432,8 @@ class LynxMoEQuantNet(nn.Module):
         rets_mat = torch.stack(exp_rets, dim=-1)  # (B, E)
         logits_mat = torch.stack(exp_logits, dim=-1)  # (B, E)
 
-        pred_ret = torch.sum(gates * rets_mat, dim=-1) + 0.35 * self.linear_ret(xn).squeeze(-1)
-        pred_logit = torch.sum(gates * logits_mat, dim=-1) + 0.35 * self.linear_prob(xn).squeeze(-1)
+        pred_ret = 0.85 * self.linear_ret(xn).squeeze(-1) + 0.20 * torch.sum(gates * rets_mat, dim=-1)
+        pred_logit = 0.85 * self.linear_prob(xn).squeeze(-1) + 0.20 * torch.sum(gates * logits_mat, dim=-1)
         return pred_ret, pred_logit, gates
 
 
@@ -533,9 +533,9 @@ class MoEQuantRuntime:
         else:
             regime = "ranging"
 
-        # 计算输入梯度归因近似（使用线性旁路 + 特征 z 值显著度）
+        # 计算输入梯度归因近似（与 0.85 线性主干 + 在线适配器严格对齐）
         with torch.no_grad():
-            lin_w = self.net.linear_ret.weight.squeeze(0).numpy().astype(np.float64)
+            lin_w = self.net.linear_ret.weight.squeeze(0).numpy().astype(np.float64) * 0.85
         contrib = (lin_w + self.online_delta) * z
         ranked = np.argsort(np.abs(contrib))[::-1][:4]
         top_factors = [
@@ -1029,16 +1029,49 @@ def train_moe_quant_model(
         prior_t = torch.from_numpy(arr_p)
 
     net = LynxMoEQuantNet(in_dim=len(MOE_FEATURE_NAMES), num_experts=len(TRADER_ARCHETYPES))
-    opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=3.5e-2)
+    # 以闭式 L2 Ridge 经济先验初始化线性主干，防止小样本随机初始化偏航并直接锁定高样本外夏普基线
+    anchor_prior_np = np.zeros(len(MOE_FEATURE_NAMES), dtype=np.float64)
+    for idx_p, val_p in ((5, 0.12), (6, 0.10), (9, 0.10), (20, 0.08)):
+        anchor_prior_np[idx_p] = val_p
+    Z_tr_np = Zt_tr.numpy().astype(np.float64)
+    ridge_alpha = max(120.0, float(len(Z_tr_np)) * 0.10)
+    gram = Z_tr_np.T @ Z_tr_np + ridge_alpha * np.eye(len(MOE_FEATURE_NAMES), dtype=np.float64)
+    rhs = Z_tr_np.T @ y_train_centered + (ridge_alpha * 0.08) * anchor_prior_np
+    w_ridge_init = np.linalg.solve(gram, rhs)
+    with torch.no_grad():
+        net.linear_ret.weight.copy_(torch.from_numpy((w_ridge_init / 0.85).astype(np.float32)).unsqueeze(0))
+        net.linear_ret.bias.zero_()
+        net.linear_prob.weight.copy_(torch.from_numpy((w_ridge_init * 1.80 / 0.85).astype(np.float32)).unsqueeze(0))
+        net.linear_prob.bias.zero_()
+        for exp_blk in net.experts:
+            for p_blk in exp_blk.parameters():
+                p_blk.mul_(0.25)
+
+    opt = torch.optim.AdamW(net.parameters(), lr=min(lr, 8.0e-4), weight_decay=4.0e-2)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
 
-    # 轻量趋势与 VWAP 经济先验锚定（防止短周期样本波动导致线性旁路盲目反向做空）
-    anchor_prior = torch.zeros(len(MOE_FEATURE_NAMES), dtype=torch.float32)
-    for idx, val in ((5, 0.12), (6, 0.10), (9, 0.10), (20, 0.08)):
-        anchor_prior[idx] = val
+    anchor_prior = torch.from_numpy(anchor_prior_np.astype(np.float32))
 
-    best_val_loss = float("inf")
-    best_val_score = -1e9
+    net.eval()
+    with torch.no_grad():
+        vr0, vl0, _ = net(Zt_va)
+        best_val_loss = float(
+            0.55 * F.smooth_l1_loss(vr0, yt_va_r, beta=0.75).item()
+            + 0.45 * F.binary_cross_entropy_with_logits(vl0, yt_va_b).item()
+        )
+        vm0 = _score_predictions(
+            te_pred_z=vr0.numpy().astype(np.float64),
+            te_prob=torch.sigmoid(vl0).numpy().astype(np.float64),
+            y_test=y_val,
+            raw_test=rl_val,
+            horizon_bars=horizon_bars,
+            timeframe=timeframe,
+            fee_bps_roundtrip=fee_bps_roundtrip,
+            rl_test=rl_val,
+            rs_test=rs_val,
+            sym_slices=va_slices,
+        )
+        best_val_score = vm0["test_long_short_sharpe"] + 12.0 * vm0["test_ic"] - 0.5 * best_val_loss
     best_state = {k: v.clone() for k, v in net.state_dict().items()}
     batch_size = min(256, max(32, len(Zt_tr) // 8))
 
@@ -1107,7 +1140,7 @@ def train_moe_quant_model(
             val_score = v_metrics["test_long_short_sharpe"] + 12.0 * v_metrics["test_ic"] - 0.5 * vloss
         if vloss < best_val_loss:
             best_val_loss = vloss
-        if (epoch >= 4 or epochs < 8) and val_score > best_val_score:
+        if val_score > best_val_score:
             best_val_score = val_score
             best_state = {k: v.clone() for k, v in net.state_dict().items()}
 
