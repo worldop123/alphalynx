@@ -193,7 +193,25 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
 
                 async def _run_trainer_job() -> None:
                     try:
-                        rep = await run_closed_loop_demo_training_and_benchmark()
+                        from alphalynx_engine.ai.client import DeepSeekClient
+
+                        ds_key = cfg.deepseek_api_key.get_secret_value().strip()
+                        teacher_llm = (
+                            DeepSeekClient(
+                                api_key=ds_key,
+                                base_url=cfg.deepseek_base_url,
+                                model=cfg.deepseek_model,
+                                timeout_seconds=18.0,
+                            )
+                            if (ds_key and cfg.ai_provider == "deepseek")
+                            else None
+                        )
+                        arena_lb = await _refresh_demo_arena_leaderboard()
+                        rep = await run_closed_loop_demo_training_and_benchmark(
+                            demo_arena=arena_lb,
+                            llm_client=teacher_llm,
+                            enable_llm_distill=bool(teacher_llm is not None),
+                        )
                         await redis_client.set(
                             "quant:auto_trainer:latest",
                             json.dumps(rep.to_dict(), ensure_ascii=False, separators=(",", ":")),
@@ -209,7 +227,7 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                     except Exception as exc:  # noqa: BLE001
                         logger.warning("auto_trainer_bg_error", error=str(exc))
 
-                async def _refresh_demo_arena_leaderboard() -> None:
+                async def _refresh_demo_arena_leaderboard() -> dict[str, Any]:
                     async with session_factory() as session:
                         demo_bots = (
                             await session.scalars(
@@ -238,6 +256,7 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                             json.dumps(lb, ensure_ascii=False, indent=2),
                             encoding="utf-8",
                         )
+                    return lb
 
                 while not stop_event.is_set():
                     try:

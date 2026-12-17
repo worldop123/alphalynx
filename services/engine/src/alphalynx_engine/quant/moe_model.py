@@ -471,6 +471,7 @@ class MoETrainingReport:
     test_net_return_pct: float
     expert_avg_weights: dict[str, float]
     deepseek_quant_audit: str = ""
+    distilled_guards: dict[str, Any] = field(default_factory=dict)
 
 
 class MoEQuantRuntime:
@@ -625,23 +626,21 @@ def load_moe_runtime_if_exists(path: Path | None = None) -> MoEQuantRuntime | No
     return None
 
 
-def train_moe_quant_model(
+def _prepare_walkforward_splits(
     datasets_by_symbol: dict[str, dict[str, Any]],
     *,
     horizon_bars: int = 4,
-    timeframe: str = "1h",
-    fee_bps_roundtrip: float = 8.0,
-    data_sources: list[str] | None = None,
-    epochs: int = 45,
-    lr: float = 2.5e-3,
-    seed: int = 2026,
-) -> tuple[MoEQuantRuntime, MoETrainingReport]:
-    """严格 70/15/15 时序 Walk-Forward 训练 DeepSeek-MoE 量化模型（含 Purge Gap 零泄露）。"""
-    from datetime import UTC, datetime
-
-    torch.manual_seed(seed)
-    np.random.seed(seed)
-
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    list[str],
+]:
+    """严格 70/15/15 时序 Walk-Forward 切分（含 Purge Gap 零泄露）。"""
     X_tr, y_tr = [], []
     X_va, y_va = [], []
     X_te, y_te, raw_te = [], [], []
@@ -693,13 +692,112 @@ def train_moe_quant_model(
     if not X_tr or not X_va or not X_te:
         raise ValueError("多币种有效序列样本不足，无法完成 70/15/15 Walk-Forward 切分")
 
-    X_train = np.vstack(X_tr)
-    y_train = np.concatenate(y_tr)
-    X_val = np.vstack(X_va)
-    y_val = np.concatenate(y_va)
-    X_test = np.vstack(X_te)
-    y_test = np.concatenate(y_te)
-    raw_test = np.concatenate(raw_te)
+    return (
+        np.vstack(X_tr),
+        np.concatenate(y_tr),
+        np.vstack(X_va),
+        np.concatenate(y_va),
+        np.vstack(X_te),
+        np.concatenate(y_te),
+        np.concatenate(raw_te),
+        used_symbols,
+    )
+
+
+def _score_predictions(
+    *,
+    te_pred_z: np.ndarray,
+    te_prob: np.ndarray,
+    y_test: np.ndarray,
+    raw_test: np.ndarray,
+    horizon_bars: int,
+    timeframe: str,
+    fee_bps_roundtrip: float,
+) -> dict[str, float]:
+    if np.std(te_pred_z) > 1e-8 and np.std(y_test) > 1e-8:
+        test_ic = float(np.corrcoef(te_pred_z, y_test)[0, 1])
+    else:
+        test_ic = 0.0
+
+    pred_dir = np.where(te_prob >= 0.5, 1.0, -1.0)
+    true_dir = np.where(raw_test >= 0.0, 1.0, -1.0)
+    dir_acc = float(np.mean(pred_dir == true_dir))
+
+    conf_mask = np.abs(te_prob - 0.5) >= 0.04
+    conf_acc = float(np.mean(pred_dir[conf_mask] == true_dir[conf_mask])) if np.any(conf_mask) else dir_acc
+
+    fee_rate = (fee_bps_roundtrip / 2.0) / 10000.0
+    pos_sig = np.where(te_prob >= 0.54, 1.0, np.where(te_prob <= 0.46, -1.0, 0.0))
+    prev_pos = np.concatenate([[0.0], pos_sig[:-1]])
+    turnover = np.abs(pos_sig - prev_pos)
+    step_ret = raw_test / max(horizon_bars, 1)
+    net_ret = (pos_sig * step_ret) - (turnover * fee_rate)
+    if len(net_ret) > 1 and np.std(net_ret) > 1e-8:
+        bars_yr = 35040.0 if timeframe == "15m" else 8760.0
+        test_sharpe = float((np.mean(net_ret) / np.std(net_ret)) * math.sqrt(bars_yr))
+    else:
+        test_sharpe = 0.0
+    test_cum_pct = float((np.prod(1.0 + np.clip(net_ret, -0.2, 0.2)) - 1.0) * 100.0)
+    return {
+        "test_ic": round(test_ic, 4),
+        "test_direction_accuracy": round(dir_acc, 4),
+        "test_confident_accuracy": round(conf_acc, 4),
+        "test_long_short_sharpe": round(test_sharpe, 3),
+        "test_net_return_pct": round(test_cum_pct, 2),
+    }
+
+
+def evaluate_moe_on_datasets(
+    runtime: MoEQuantRuntime,
+    datasets_by_symbol: dict[str, dict[str, Any]],
+    *,
+    horizon_bars: int = 4,
+    timeframe: str = "1h",
+    fee_bps_roundtrip: float = 8.0,
+) -> dict[str, float]:
+    """在同一当前 Walk-Forward 测试集上公平评估已有基线 MoE 模型表现（避免跨期虚高基线锁死）。"""
+    _xtr, _ytr, _xva, _yva, X_test, y_test, raw_test, _syms = _prepare_walkforward_splits(
+        datasets_by_symbol, horizon_bars=horizon_bars
+    )
+    z = np.clip((X_test - runtime.feat_mean) / runtime.feat_std, -4.5, 4.5).astype(np.float32)
+    with torch.no_grad():
+        tr_pred_r, tr_pred_l, _ = runtime.net(torch.from_numpy(z))
+        te_pred_z = tr_pred_r.numpy().astype(np.float64)
+        te_prob = torch.sigmoid(tr_pred_l).numpy().astype(np.float64)
+    return _score_predictions(
+        te_pred_z=te_pred_z,
+        te_prob=te_prob,
+        y_test=y_test,
+        raw_test=raw_test,
+        horizon_bars=horizon_bars,
+        timeframe=timeframe,
+        fee_bps_roundtrip=fee_bps_roundtrip,
+    )
+
+
+def train_moe_quant_model(
+    datasets_by_symbol: dict[str, dict[str, Any]],
+    *,
+    horizon_bars: int = 4,
+    timeframe: str = "1h",
+    fee_bps_roundtrip: float = 8.0,
+    data_sources: list[str] | None = None,
+    epochs: int = 45,
+    lr: float = 2.5e-3,
+    seed: int = 2026,
+    teacher_prior_gates: Sequence[float] | None = None,
+    deepseek_quant_audit: str = "",
+    distilled_guards: dict[str, Any] | None = None,
+) -> tuple[MoEQuantRuntime, MoETrainingReport]:
+    """严格 70/15/15 时序 Walk-Forward 训练 DeepSeek-MoE 量化模型（支持老师先验蒸馏 + 零泄露）。"""
+    from datetime import UTC, datetime
+
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+
+    X_train, y_train, X_val, y_val, X_test, y_test, raw_test, used_symbols = _prepare_walkforward_splits(
+        datasets_by_symbol, horizon_bars=horizon_bars
+    )
 
     feat_mean = np.mean(X_train, axis=0)
     feat_std = np.maximum(np.std(X_train, axis=0), 1e-4)
@@ -716,6 +814,12 @@ def train_moe_quant_model(
     yt_tr_b = torch.from_numpy((y_train > 0.0).astype(np.float32))
     yt_va_r = torch.from_numpy(y_val.astype(np.float32))
     yt_va_b = torch.from_numpy((y_val > 0.0).astype(np.float32))
+
+    prior_t: torch.Tensor | None = None
+    if teacher_prior_gates is not None and len(teacher_prior_gates) == len(TRADER_ARCHETYPES):
+        arr_p = np.asarray([max(1e-3, float(v)) for v in teacher_prior_gates], dtype=np.float32)
+        arr_p = arr_p / float(np.sum(arr_p))
+        prior_t = torch.from_numpy(arr_p)
 
     net = LynxMoEQuantNet(in_dim=len(MOE_FEATURE_NAMES), num_experts=len(TRADER_ARCHETYPES))
     opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=2e-2)
@@ -737,10 +841,15 @@ def train_moe_quant_model(
             pred_r, pred_l, gates = net(xb)
             reg_loss = F.smooth_l1_loss(pred_r, yb_r, beta=0.75)
             cls_loss = F.binary_cross_entropy_with_logits(pred_l, yb_b)
-            # DeepSeek 风格专家负载均衡熵正则（鼓励 8 大交易员流派按行情分化而非坍缩到单一专家）
+            # DeepSeek 风格专家负载均衡熵正则 + 若有盈利策略/DeepSeek蒸馏先验则引导门控流派对齐
             mean_gate = torch.mean(gates, dim=0)
             load_balance_loss = torch.sum(mean_gate * torch.log(mean_gate * len(TRADER_ARCHETYPES) + 1e-6))
-            loss = 0.55 * reg_loss + 0.45 * cls_loss + 0.08 * load_balance_loss
+            distill_loss = (
+                F.kl_div(torch.log(mean_gate + 1e-6), prior_t, reduction="sum")
+                if prior_t is not None
+                else 0.0
+            )
+            loss = 0.55 * reg_loss + 0.45 * cls_loss + 0.06 * load_balance_loss + 0.12 * distill_loss
 
             opt.zero_grad()
             loss.backward()
@@ -767,31 +876,15 @@ def train_moe_quant_model(
         te_prob = torch.sigmoid(tr_pred_l).numpy().astype(np.float64)
         avg_gates = torch.mean(te_gates, dim=0).numpy().astype(np.float64)
 
-    if np.std(te_pred_z) > 1e-8 and np.std(y_test) > 1e-8:
-        test_ic = float(np.corrcoef(te_pred_z, y_test)[0, 1])
-    else:
-        test_ic = 0.0
-
-    pred_dir = np.where(te_prob >= 0.5, 1.0, -1.0)
-    true_dir = np.where(raw_test >= 0.0, 1.0, -1.0)
-    dir_acc = float(np.mean(pred_dir == true_dir))
-
-    conf_mask = np.abs(te_prob - 0.5) >= 0.04
-    conf_acc = float(np.mean(pred_dir[conf_mask] == true_dir[conf_mask])) if np.any(conf_mask) else dir_acc
-
-    # 测试集净手续费（含双向换手滑点费率）回测夏普
-    fee_rate = (fee_bps_roundtrip / 2.0) / 10000.0
-    pos_sig = np.where(te_prob >= 0.54, 1.0, np.where(te_prob <= 0.46, -1.0, 0.0))
-    prev_pos = np.concatenate([[0.0], pos_sig[:-1]])
-    turnover = np.abs(pos_sig - prev_pos)
-    step_ret = raw_test / max(horizon_bars, 1)
-    net_ret = (pos_sig * step_ret) - (turnover * fee_rate)
-    if len(net_ret) > 1 and np.std(net_ret) > 1e-8:
-        bars_yr = 35040.0 if timeframe == "15m" else 8760.0
-        test_sharpe = float((np.mean(net_ret) / np.std(net_ret)) * math.sqrt(bars_yr))
-    else:
-        test_sharpe = 0.0
-    test_cum_pct = float((np.prod(1.0 + np.clip(net_ret, -0.2, 0.2)) - 1.0) * 100.0)
+    eval_metrics = _score_predictions(
+        te_pred_z=te_pred_z,
+        te_prob=te_prob,
+        y_test=y_test,
+        raw_test=raw_test,
+        horizon_bars=horizon_bars,
+        timeframe=timeframe,
+        fee_bps_roundtrip=fee_bps_roundtrip,
+    )
 
     expert_avg_map = {
         TRADER_ARCHETYPES[i].code: round(float(avg_gates[i]), 4)
@@ -810,12 +903,14 @@ def train_moe_quant_model(
         test_samples=int(len(X_test)),
         epochs_run=epochs,
         best_val_loss=round(best_val_loss, 5),
-        test_ic=round(test_ic, 4),
-        test_direction_accuracy=round(dir_acc, 4),
-        test_confident_accuracy=round(conf_acc, 4),
-        test_long_short_sharpe=round(test_sharpe, 3),
-        test_net_return_pct=round(test_cum_pct, 2),
+        test_ic=eval_metrics["test_ic"],
+        test_direction_accuracy=eval_metrics["test_direction_accuracy"],
+        test_confident_accuracy=eval_metrics["test_confident_accuracy"],
+        test_long_short_sharpe=eval_metrics["test_long_short_sharpe"],
+        test_net_return_pct=eval_metrics["test_net_return_pct"],
         expert_avg_weights=expert_avg_map,
+        deepseek_quant_audit=deepseek_quant_audit,
+        distilled_guards=dict(distilled_guards or {}),
     )
     runtime = MoEQuantRuntime(
         net=net,
@@ -885,10 +980,15 @@ def compute_effective_gate(
     entry_prob_threshold: float,
     min_signal_score: float,
     min_expected_edge_bps: float,
+    distilled_guards: dict[str, Any] | None = None,
 ) -> tuple[float, float, float]:
-    """统一信号质量门槛下限，覆盖双边 Taker 手续费与滑点并抑制噪声刷单。"""
+    """统一信号质量门槛下限（融合 DeepSeek/赛马榜蒸馏出的防搓澡阈值），覆盖双边手续费并抑制噪声刷单。"""
+    g = distilled_guards or {}
+    d_prob = float(g.get("recommended_min_entry_prob") or 0.54)
+    d_score = float(g.get("recommended_min_signal_score") or 10.0)
+    d_edge = float(g.get("recommended_min_expected_edge_bps") or 18.0)
     return (
-        max(0.54, float(entry_prob_threshold)),
-        max(10.0, float(min_signal_score)),
-        max(18.0, float(min_expected_edge_bps)),
+        max(0.54, d_prob, float(entry_prob_threshold)),
+        max(10.0, d_score, float(min_signal_score)),
+        max(18.0, d_edge, float(min_expected_edge_bps)),
     )

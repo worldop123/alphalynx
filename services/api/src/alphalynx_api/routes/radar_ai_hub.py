@@ -1074,9 +1074,11 @@ async def get_lightweight_quant_signal(
         extract_global_moe_features,
         load_moe_runtime_if_exists,
     )
+    from alphalynx_engine.quant.teacher_distill import load_distilled_playbook
 
     _ = ctx
     moe = load_moe_runtime_if_exists()
+    playbook = load_distilled_playbook()
     candles = await fetch_live_klines(
         exchange=exchange,
         symbol=symbol,
@@ -1194,6 +1196,7 @@ async def get_lightweight_quant_signal(
             "recommended_strategies": recommended_strategies,
             "data_sources_used": sorted(set(data_sources_used)),
             "oos_report": oos_report,
+            "distilled_playbook": playbook.to_dict() if playbook is not None else None,
         }
     )
 

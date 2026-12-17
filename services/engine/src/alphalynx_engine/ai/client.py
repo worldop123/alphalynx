@@ -245,6 +245,7 @@ class OpenAICompatibleLLMClient:
         self.total_prompt_tokens: int = 0
         self.total_completion_tokens: int = 0
         self.total_cost_usd: Decimal = ZERO
+        self._billing_blocked_until: float = 0.0
 
     @property
     def config(self) -> LLMProviderConfig:
@@ -304,6 +305,8 @@ class OpenAICompatibleLLMClient:
         """执行完整 Chat Completions 调用，统计 Token/成本并解析 tool_calls。"""
         if not self.is_configured:
             raise RuntimeError(f"{self._config.provider} API Key 未配置")
+        if time.monotonic() < self._billing_blocked_until:
+            raise RuntimeError(f"{self._config.provider} 余额/权限不足，已开启本地零消耗熔断冷却")
 
         chosen_model = model_override or self._config.chat_model
         url = f"{self._config.base_url.rstrip('/')}/chat/completions"
@@ -328,6 +331,9 @@ class OpenAICompatibleLLMClient:
             else:
                 async with httpx.AsyncClient(timeout=self._config.timeout_seconds) as client:
                     resp = await client.post(url, headers=headers, json=payload)
+            if resp.status_code in (401, 402, 403):
+                # 余额不足或密钥失效立即进入 1 小时本地熔断冷却，避免任何调用继续重连损耗
+                self._billing_blocked_until = time.monotonic() + 3600.0
             resp.raise_for_status()
             return resp
 

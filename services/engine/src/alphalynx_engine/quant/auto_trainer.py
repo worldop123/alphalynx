@@ -31,9 +31,14 @@ from alphalynx_shared.types import utc_now
 from alphalynx_engine.backtest.engine import BacktestConfig, BacktestEngine
 from alphalynx_engine.exchange_adapters.models import NormalizedKline
 from alphalynx_engine.quant.moe_model import (
+    evaluate_moe_on_datasets,
     get_default_moe_model_path,
     load_moe_runtime_if_exists,
     train_moe_quant_model,
+)
+from alphalynx_engine.quant.teacher_distill import (
+    DEFAULT_PLAYBOOK_PATH,
+    distill_quant_playbook,
 )
 
 logger = get_logger(__name__)
@@ -84,6 +89,7 @@ class ClosedLoopTrainReport:
     benchmarks: tuple[DemoBenchmarkRow, ...] = ()
     best_demo_combo: dict[str, Any] = field(default_factory=dict)
     model_path: str = ""
+    distilled_playbook: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -97,6 +103,7 @@ class ClosedLoopTrainReport:
             "benchmarks": [asdict(b) for b in self.benchmarks],
             "best_demo_combo": dict(self.best_demo_combo),
             "model_path": self.model_path,
+            "distilled_playbook": dict(self.distilled_playbook),
         }
 
 
@@ -495,12 +502,18 @@ async def run_closed_loop_demo_training_and_benchmark(
     gate_policy: AntiLossGatePolicy | None = None,
     model_path: Path | None = None,
     report_path: Path | None = None,
+    playbook_path: Path | None = None,
     epochs: int = 30,
+    demo_arena: dict[str, Any] | None = None,
+    llm_client: Any | None = None,
+    enable_llm_distill: bool = False,
+    force_distill: bool = False,
 ) -> ClosedLoopTrainReport:
-    """运行全策略模拟盘基准 + 候选 MoE 模型训练，并执行严格防亏损晋级裁决。"""
+    """运行全策略模拟盘基准 + 低频老师蒸馏 + 候选 MoE 模型同窗口公平防亏损晋级裁决。"""
     policy = gate_policy or AntiLossGatePolicy()
     target_model = model_path or get_default_moe_model_path()
     target_report = report_path or DEFAULT_REPORT_PATH
+    target_playbook = playbook_path or DEFAULT_PLAYBOOK_PATH
 
     data = datasets if datasets is not None else await fetch_recent_training_datasets()
     if not data:
@@ -517,11 +530,42 @@ async def run_closed_loop_demo_training_and_benchmark(
     benchmarks = await run_all_modes_demo_benchmark(data)
     best_combo = asdict(benchmarks[0]) if benchmarks else {}
 
-    existing_runtime = load_moe_runtime_if_exists(target_model)
-    baseline_metrics = dict(existing_runtime.report) if existing_runtime is not None else {}
-    baseline_sharpe = float(baseline_metrics.get("test_long_short_sharpe", 0.0) or 0.0)
+    playbook = await distill_quant_playbook(
+        arena_leaderboard=demo_arena,
+        benchmarks=[asdict(b) for b in benchmarks],
+        llm_client=llm_client,
+        enable_llm=enable_llm_distill,
+        force_refresh=force_distill,
+        playbook_path=target_playbook,
+    )
 
     train_data = {k: v for k, v in data.items() if "@" not in k} or data
+    existing_runtime = load_moe_runtime_if_exists(target_model)
+    baseline_metrics = dict(existing_runtime.report) if existing_runtime is not None else {}
+    baseline_sharpe = 0.0
+    if existing_runtime is not None:
+        try:
+            same_split_base = evaluate_moe_on_datasets(
+                existing_runtime, train_data, horizon_bars=4, timeframe="1h"
+            )
+            baseline_metrics = {
+                **baseline_metrics,
+                "historical_saved_sharpe": baseline_metrics.get("test_long_short_sharpe"),
+                **same_split_base,
+                "evaluated_on": "current_walkforward_test_split",
+            }
+            baseline_sharpe = float(same_split_base.get("test_long_short_sharpe", 0.0) or 0.0)
+        except Exception:
+            baseline_sharpe = float(baseline_metrics.get("test_long_short_sharpe", 0.0) or 0.0)
+
+    distilled_guards = {
+        "recommended_min_entry_prob": playbook.recommended_min_entry_prob,
+        "recommended_min_signal_score": playbook.recommended_min_signal_score,
+        "recommended_min_expected_edge_bps": playbook.recommended_min_expected_edge_bps,
+        "recommended_min_hold_bars": playbook.recommended_min_hold_bars,
+        "distill_source": playbook.source,
+    }
+
     try:
         runtime, train_rep = await asyncio.to_thread(
             train_moe_quant_model,
@@ -530,6 +574,9 @@ async def run_closed_loop_demo_training_and_benchmark(
             timeframe="1h",
             epochs=epochs,
             seed=int(datetime.now(UTC).timestamp()) % 100000,
+            teacher_prior_gates=playbook.prior_vector(),
+            deepseek_quant_audit=playbook.reasoning_summary_zh,
+            distilled_guards=distilled_guards,
         )
     except Exception as exc:
         rep = ClosedLoopTrainReport(
@@ -542,6 +589,7 @@ async def run_closed_loop_demo_training_and_benchmark(
             benchmarks=tuple(benchmarks),
             best_demo_combo=best_combo,
             model_path=str(target_model),
+            distilled_playbook=playbook.to_dict(),
         )
         return rep
 
@@ -559,14 +607,16 @@ async def run_closed_loop_demo_training_and_benchmark(
         rejections.append(
             f"置信方向准确率 {train_rep.test_confident_accuracy:.4f} < {policy.min_confident_accuracy:.2f}"
         )
+    baseline_net = float(baseline_metrics.get("test_net_return_pct", 0.0) or 0.0)
     if (
         policy.must_beat_baseline_sharpe
         and existing_runtime is not None
         and baseline_sharpe > 0
+        and baseline_net > 0
         and train_rep.test_long_short_sharpe < baseline_sharpe * 0.95
     ):
         rejections.append(
-            f"新模型夏普 {train_rep.test_long_short_sharpe:.3f} 未能跑赢现网基线 ({baseline_sharpe:.3f})"
+            f"新模型夏普 {train_rep.test_long_short_sharpe:.3f} 未能跑赢同窗口现网基线 ({baseline_sharpe:.3f})"
         )
     if benchmarks:
         ai_rows = [b for b in benchmarks if b.strategy_code in ("ai_autopilot_trader", "lightweight_quant_alpha")]
@@ -584,6 +634,7 @@ async def run_closed_loop_demo_training_and_benchmark(
                 "auto_trainer_model_promoted",
                 sharpe=train_rep.test_long_short_sharpe,
                 net_ret_pct=train_rep.test_net_return_pct,
+                distill_source=playbook.source,
                 model_path=str(target_model),
             )
         except Exception as exc:
@@ -608,6 +659,7 @@ async def run_closed_loop_demo_training_and_benchmark(
         benchmarks=tuple(benchmarks),
         best_demo_combo=best_combo,
         model_path=str(target_model),
+        distilled_playbook=playbook.to_dict(),
     )
 
     try:

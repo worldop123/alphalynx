@@ -270,10 +270,20 @@ class LightQuantAlphaStrategy(BaseStrategy[LightQuantAlphaParams]):
                 self._cooldown_until_bar[event.symbol] = bar_idx + self.params.cooldown_bars
                 return
 
+        distilled_guards = (
+            dict(self._moe_runtime.report.get("distilled_guards") or {})
+            if self._moe_runtime is not None and isinstance(self._moe_runtime.report, dict)
+            else {}
+        )
         entry_p, min_score, min_edge_bps = compute_effective_gate(
             entry_prob_threshold=float(self.params.entry_prob_threshold),
             min_signal_score=float(self.params.min_signal_score),
             min_expected_edge_bps=float(self.params.min_expected_edge_bps),
+            distilled_guards=distilled_guards,
+        )
+        eff_min_hold = max(
+            self.params.min_hold_bars,
+            int(distilled_guards.get("recommended_min_hold_bars") or 0),
         )
         exit_p = float(self.params.exit_prob_threshold)
         can_short = self.params.allow_short and self.ctx.market_type != MarketType.SPOT
@@ -281,7 +291,7 @@ class LightQuantAlphaStrategy(BaseStrategy[LightQuantAlphaParams]):
         if pos != ZERO:
             held = self._hold_bars_by_symbol.get(event.symbol, 0) + 1
             self._hold_bars_by_symbol[event.symbol] = held
-            if held >= self.params.min_hold_bars:
+            if held >= eff_min_hold:
                 if pos > ZERO and (pred.prob_up <= exit_p and pred.signal_score <= -min_score * 0.5):
                     await self.ctx.close_position(event.symbol)
                     self._hold_bars_by_symbol[event.symbol] = 0

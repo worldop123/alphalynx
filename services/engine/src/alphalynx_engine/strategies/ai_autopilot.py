@@ -311,10 +311,20 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
             eff_pct = eff_pct * Decimal("0.65")
         eff_pct = max(Decimal("2.0"), min(Decimal("90.0"), eff_pct))
 
+        distilled_guards = (
+            dict(self._moe_runtime.report.get("distilled_guards") or {})
+            if self._moe_runtime is not None and isinstance(self._moe_runtime.report, dict)
+            else {}
+        )
         prob_th, min_sig, min_edge_bps = compute_effective_gate(
             entry_prob_threshold=float(self.params.entry_prob_threshold),
             min_signal_score=float(self.params.min_signal_score),
             min_expected_edge_bps=float(self.params.min_expected_edge_bps),
+            distilled_guards=distilled_guards,
+        )
+        eff_min_hold = max(
+            self.params.min_hold_bars,
+            int(distilled_guards.get("recommended_min_hold_bars") or 0),
         )
 
         # 强负面动荡新闻告警：主动平掉逆风多仓
@@ -328,7 +338,7 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
             held = self._hold_bars_by_symbol.get(event.symbol, 0) + 1
             self._hold_bars_by_symbol[event.symbol] = held
             rev_sig = max(8.0, min_sig * 0.65)
-            if held >= self.params.min_hold_bars:
+            if held >= eff_min_hold:
                 if cur_pos > ZERO and adjusted_prob_up <= 0.44 and pred.signal_score <= -rev_sig:
                     await self.ctx.close_position(event.symbol)
                     self._hold_bars_by_symbol[event.symbol] = 0

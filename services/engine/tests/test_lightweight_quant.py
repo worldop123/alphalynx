@@ -178,3 +178,155 @@ def test_moe_global_features_causal_and_train_roundtrip(tmp_path: Path) -> None:
     assert len(pred.recommended_strategies) > 0
     loaded.online_update(feats_full[-1], realized_return_z=1.2)
     assert loaded.online_updates == 1
+
+
+@pytest.mark.asyncio
+async def test_teacher_distillation_and_fair_same_split_gate(tmp_path: Path) -> None:
+    """验证盈利机器人归因 + DeepSeek 低频蒸馏先验写入本地 MoE 模型，且同窗口公平比较打破历史虚高基线锁死。"""
+    import json
+    from types import SimpleNamespace
+
+    from alphalynx_engine.quant.auto_trainer import (
+        AntiLossGatePolicy,
+        run_closed_loop_demo_training_and_benchmark,
+    )
+    from alphalynx_engine.quant.moe_model import evaluate_moe_on_datasets
+    from alphalynx_engine.quant.teacher_distill import (
+        distill_quant_playbook,
+        load_distilled_playbook,
+    )
+
+    arena_lb = {
+        "rankings": [
+            {
+                "name": "BTC-永续趋势跟踪练习",
+                "strategy_code": "trend_following",
+                "timeframe": "15m",
+                "roi_pct": 27.14,
+                "net_pnl_usdt": 19.0,
+                "total_fees_usdt": 0.34,
+                "trades_7d": 19,
+                "win_rate_pct": 44.4,
+                "max_drawdown_pct": 8.48,
+            },
+            {
+                "name": "SOL-智能网格现货练习",
+                "strategy_code": "spot_grid",
+                "timeframe": "15m",
+                "roi_pct": 13.08,
+                "net_pnl_usdt": 7.85,
+                "total_fees_usdt": 0.18,
+                "trades_7d": 124,
+                "win_rate_pct": 76.0,
+                "max_drawdown_pct": 10.75,
+            },
+            {
+                "name": "SOL-DeepSeek-MoE 永续实战训练",
+                "strategy_code": "lightweight_quant_alpha",
+                "timeframe": "15m",
+                "roi_pct": -4.11,
+                "net_pnl_usdt": -2.88,
+                "total_fees_usdt": 4.96,
+                "trades_7d": 135,
+                "win_rate_pct": 38.0,
+                "max_drawdown_pct": 11.23,
+            },
+        ]
+    }
+
+    calls = {"count": 0}
+
+    class _FakeTeacherLLM:
+        is_configured = True
+
+        async def complete_detailed(self, **kwargs):  # type: ignore[no-untyped-def]
+            _ = kwargs
+            calls["count"] += 1
+            return SimpleNamespace(
+                content=json.dumps(
+                    {
+                        "archetype_prior_weights": {
+                            "cta_trend_follower": 0.28,
+                            "grid_market_maker": 0.24,
+                            "defensive_capital_guard": 0.16,
+                            "mean_reversion_sniper": 0.08,
+                            "cross_venue_arbitrageur": 0.08,
+                            "orderflow_whale_hunter": 0.06,
+                            "options_vol_convexity": 0.05,
+                            "macro_sentiment_contrarian": 0.05,
+                        },
+                        "recommended_min_entry_prob": 0.58,
+                        "recommended_min_signal_score": 14.0,
+                        "recommended_min_expected_edge_bps": 26.0,
+                        "recommended_min_hold_bars": 4,
+                        "quant_lessons_zh": ["顺势低频持有优于频繁反转刷手续费"],
+                        "reasoning_summary_zh": "提高 CTA 趋势与网格门控权重，提升开仓净优势门槛至 26bps 抑制磨损。",
+                    },
+                    ensure_ascii=False,
+                ),
+                total_tokens=420,
+                model="deepseek-chat",
+            )
+
+    pb_path = tmp_path / "playbook.json"
+    pb = await distill_quant_playbook(
+        arena_leaderboard=arena_lb,
+        llm_client=_FakeTeacherLLM(),
+        enable_llm=True,
+        cooldown_seconds=3600,
+        playbook_path=pb_path,
+    )
+    assert pb.source == "deepseek_teacher"
+    assert pb.fee_drag_detected is True
+    assert pb.recommended_min_expected_edge_bps == 26.0
+    assert calls["count"] == 1
+
+    # 冷却期内再次触发蒸馏应命中本地缓存，0 次外部 LLM 调用
+    pb_cached = await distill_quant_playbook(
+        arena_leaderboard=arena_lb,
+        llm_client=_FakeTeacherLLM(),
+        enable_llm=True,
+        cooldown_seconds=3600,
+        playbook_path=pb_path,
+    )
+    assert calls["count"] == 1
+    assert pb_cached.reasoning_summary_zh == pb.reasoning_summary_zh
+    assert load_distilled_playbook(pb_path) is not None
+
+    # 验证当旧模型历史保存夏普虚高 (18.4) 但在当前测试集表现差时，同窗口公平评估允许新蒸馏模型正常晋级
+    old_btc, _ = _make_synthetic_ohlcv(240, seed=5)
+    old_eth, _ = _make_synthetic_ohlcv(240, seed=6)
+    old_rt, _ = train_moe_quant_model({"BTC/USDT:USDT": old_btc, "ETH/USDT:USDT": old_eth}, epochs=4, seed=1)
+    old_rt.report["test_long_short_sharpe"] = 18.412
+    model_path = tmp_path / "moe.pt"
+    report_path = tmp_path / "report.json"
+    old_rt.save(model_path)
+
+    cur_btc, _ = _make_synthetic_ohlcv(240, seed=42)
+    cur_eth, _ = _make_synthetic_ohlcv(240, seed=77)
+    datasets = {"BTC/USDT:USDT": cur_btc, "ETH/USDT:USDT": cur_eth}
+    same_eval = evaluate_moe_on_datasets(old_rt, datasets, horizon_bars=4, timeframe="1h")
+    assert "test_long_short_sharpe" in same_eval
+
+    rep = await run_closed_loop_demo_training_and_benchmark(
+        datasets=datasets,
+        gate_policy=AntiLossGatePolicy(
+            min_net_return_pct=-50.0,
+            min_sharpe=-50.0,
+            max_drawdown_pct=80.0,
+            min_confident_accuracy=0.0,
+            must_beat_baseline_sharpe=True,
+        ),
+        model_path=model_path,
+        report_path=report_path,
+        playbook_path=pb_path,
+        epochs=6,
+        demo_arena=arena_lb,
+        llm_client=_FakeTeacherLLM(),
+        enable_llm_distill=True,
+    )
+    assert calls["count"] == 1
+    assert rep.baseline_metrics.get("historical_saved_sharpe") == 18.412
+    assert rep.distilled_playbook.get("source") == "deepseek_teacher"
+    assert "26bps" in rep.candidate_metrics.get("deepseek_quant_audit", "")
+

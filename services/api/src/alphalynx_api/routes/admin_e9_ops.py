@@ -1,5 +1,6 @@
 """管理后台同步升级接口：7 大交易所/DEX 健康度、8 大方案风控参数编辑与 AI 研究员监控。"""
 
+import contextlib
 import uuid
 from decimal import Decimal
 from typing import Any
@@ -446,6 +447,11 @@ async def admin_get_demo_arena_leaderboard(
     return success_response(lb)
 
 
+class AdminAutoTrainerRunRequest(BaseModel):
+    enable_llm_distill: bool = True
+    force_distill: bool = False
+
+
 @admin_e9_router.post(
     "/auto-trainer/run",
     response_model=ApiResponse[dict[str, Any]],
@@ -456,18 +462,63 @@ async def admin_get_demo_arena_leaderboard(
 )
 async def admin_run_auto_trainer(
     request: Request,
+    body: AdminAutoTrainerRunRequest | None = None,
     ctx: TenantUserContext = Depends(get_current_user),  # noqa: B008
     session: AsyncSession = Depends(get_rls_session),  # noqa: B008
 ) -> ApiResponse[dict[str, Any]]:
-    """管理员触发：运行全部交易模式+策略模拟盘基准回放与防亏损 MoE 自训练晋级校验。"""
+    """管理员触发：运行全部交易模式+策略模拟盘基准、低频 DeepSeek 蒸馏与本地 MoE 防亏损自训练晋级。"""
     import json
 
-    from alphalynx_engine.quant.auto_trainer import run_closed_loop_demo_training_and_benchmark
+    from alphalynx_engine.ai.client import OpenAICompatibleLLMClient
+    from alphalynx_engine.quant.auto_trainer import (
+        DEMO_ARENA_REPORT_PATH,
+        build_demo_arena_leaderboard,
+        run_closed_loop_demo_training_and_benchmark,
+    )
+    from alphalynx_shared.db.models import Bot, BotFill
 
-    report = await run_closed_loop_demo_training_and_benchmark()
+    from alphalynx_api.auth import get_api_settings
+    from alphalynx_api.routes.radar_ai_hub import _resolve_llm_config
+
+    opts = body or AdminAutoTrainerRunRequest()
+    demo_bots = (
+        await session.scalars(select(Bot).where(Bot.exchange == "okx", Bot.environment == "demo"))
+    ).all()
+    demo_ids = [b.id for b in demo_bots]
+    demo_fills = (
+        list((await session.scalars(select(BotFill).where(BotFill.bot_id.in_(demo_ids)))).all())
+        if demo_ids
+        else []
+    )
+    lb = build_demo_arena_leaderboard(demo_bots, demo_fills, window_days=7)
+    with contextlib.suppress(OSError):
+        DEMO_ARENA_REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
+        DEMO_ARENA_REPORT_PATH.write_text(
+            json.dumps(lb, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+    teacher_llm = None
+    if opts.enable_llm_distill:
+        cfg = _resolve_llm_config(request, get_api_settings(request))
+        if cfg.api_key.strip() or cfg.provider == "local":
+            teacher_llm = OpenAICompatibleLLMClient(cfg)
+
+    report = await run_closed_loop_demo_training_and_benchmark(
+        demo_arena=lb,
+        llm_client=teacher_llm,
+        enable_llm_distill=opts.enable_llm_distill,
+        force_distill=opts.force_distill,
+    )
     data = report.to_dict()
+    data["demo_arena_7d"] = lb
     redis_cli = getattr(request.app.state, "redis_client", None)
     if redis_cli is not None:
+        await redis_cli.set(
+            "quant:demo_arena:leaderboard",
+            json.dumps(lb, ensure_ascii=False, separators=(",", ":")),
+            ex=3600,
+        )
         await redis_cli.set(
             "quant:auto_trainer:latest",
             json.dumps(data, ensure_ascii=False, separators=(",", ":")),
@@ -489,6 +540,7 @@ async def admin_run_auto_trainer(
                 "promoted": report.promoted,
                 "gate_status": report.gate_status,
                 "benchmarks_count": len(report.benchmarks),
+                "distill_source": (report.distilled_playbook or {}).get("source"),
             },
         )
     )
