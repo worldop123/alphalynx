@@ -492,7 +492,7 @@ class BotInstanceRuntime:
                                         timeframe=event.timeframe,
                                         regime=str(pending_ai.get("regime") or "range")[:24],
                                         action=str(pending_ai.get("action") or "hold")[:24],
-                                        confidence=to_decimal(pending_ai.get("confidence"), ZERO),
+                                        confidence=to_decimal(pending_ai.get("confidence") or 0),
                                         summary_hash=sum_hash,
                                         input_summary_json={
                                             "close_px": pending_ai.get("close_px"),
@@ -523,8 +523,12 @@ class BotInstanceRuntime:
                                         fallback_triggered=False,
                                     )
                                 )
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            logger.warning(
+                                "persist_ai_decision_failed",
+                                bot_id=str(self.bot.id),
+                                error=str(exc),
+                            )
                     thought = str(refl.get("last_thought_zh") or "").strip()
                     if thought:
                         import time as _t

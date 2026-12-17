@@ -371,9 +371,10 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
                     {
                         "role": "system",
                         "content": (
-                            "你是实盘合约交易主决策官，小资金(10U级别)严禁盲目频繁开单磨损手续费。"
-                            "结合行情动量与自研模型辅助评分，只有明确高胜率且能覆盖双边手续费(>=24bps)才开仓；"
-                            "若已有盈利且动能转弱可果断CLOSE收割。只返回JSON。"
+                            "你是实盘合约交易主决策官，小资金(10U级别)严禁无依据频繁开单。"
+                            "结合行情趋势动量与自研模型辅助评分，OKX合约Maker双边手续费约4bps、Taker双边约10bps；"
+                            "当趋势与动量同向且预期边际(expected_bps)高于8bps、盈亏比占优且可设紧凑止损时，可果断决策BUY或SELL(置信度>=0.62)；"
+                            "无明显方向则HOLD；若已有盈利且动能衰竭可果断CLOSE收割。只返回JSON。"
                         ),
                     },
                     {"role": "user", "content": prompt},
@@ -588,10 +589,10 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
         use_deepseek_primary = is_live_env and (
             self.params.require_deepseek_for_live or not local_live_ready
         )
-        # 实盘由 DeepSeek 主决策，只用温和预过滤（避免被本地模型过严门禁卡死导致零作为）；模拟盘可直接按有效门槛评估
-        pre_sig = max(5.5, min_sig * 0.55) if use_deepseek_primary else min_sig
-        pre_edge = max(6.0, min_edge_bps * 0.40) if use_deepseek_primary else min_edge_bps
-        pre_prob = max(0.52, prob_th - 0.03) if use_deepseek_primary else prob_th
+        # 实盘由 DeepSeek 主决策，预过滤采用温和固定上限（避免被本地模型过严门禁卡死导致信号送不到 DeepSeek）
+        pre_sig = min(5.5, max(4.0, min_sig * 0.45)) if use_deepseek_primary else min_sig
+        pre_edge = min(6.0, max(4.5, float(self.params.min_expected_edge_bps) * 0.40)) if use_deepseek_primary else min_edge_bps
+        pre_prob = max(0.505, prob_th - 0.045) if use_deepseek_primary else prob_th
 
         if cur_pos != ZERO:
             return
