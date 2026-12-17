@@ -76,6 +76,7 @@ export default function BotDetailPage(): ReactElement {
   const { toast } = useLynxToast();
   const { apiClient } = useConsoleRealtime();
   const accessToken = useAppStore((s) => s.accessToken);
+  const userId = useAppStore((s) => s.userId);
   const setPageContext = useAppStore((s) => s.setPageContext);
 
   const [liveBot, setLiveBot] = useState<{
@@ -136,6 +137,12 @@ export default function BotDetailPage(): ReactElement {
   const [healing, setHealing] = useState(false);
 
   const botStream = useConsoleChannel(params.id ? `bot:${params.id}` : null);
+  const userStream = useConsoleChannel<{
+    accounts?: Array<{
+      account_id: string;
+      positions?: Array<Record<string, unknown>>;
+    }>;
+  }>(accessToken && userId && userId !== "demo-user-001" ? `user:${userId}` : null);
   const botStreamPayload = useMemo(() => {
     const raw = botStream.data;
     if (!raw) return null;
@@ -151,75 +158,80 @@ export default function BotDetailPage(): ReactElement {
       return;
     }
     let cancelled = false;
-    void Promise.allSettled([
-      apiClient.getBot(params.id),
-      apiClient.getBotCurve(params.id),
-      apiClient.getBotLogs(params.id),
-      apiClient.getBotEvents(params.id),
-      apiClient.listAiDecisions(),
-    ]).then(([bRes, cRes, lRes, eRes, dRes]) => {
-      if (cancelled) {
-        return;
-      }
-      if (bRes.status === "fulfilled") {
-        const bData = bRes.value.data as typeof liveBot;
-        setLiveBot(bData);
-        if (bData?.strategy_params) {
-          setStopLossFromBot(bData.strategy_params, bData.allocated_equity_usdt);
+    const loadBotDetail = (): void => {
+      void Promise.allSettled([
+        apiClient.getBot(params.id),
+        apiClient.getBotCurve(params.id),
+        apiClient.getBotLogs(params.id),
+        apiClient.getBotEvents(params.id),
+        apiClient.listAiDecisions(),
+      ]).then(([bRes, cRes, lRes, eRes, dRes]) => {
+        if (cancelled) {
+          return;
         }
-        if (bData?.dynamic_position_config) {
-          setDynConfig(bData.dynamic_position_config);
+        if (bRes.status === "fulfilled") {
+          const bData = bRes.value.data as typeof liveBot;
+          setLiveBot(bData);
+          if (bData?.strategy_params) {
+            setStopLossFromBot(bData.strategy_params, bData.allocated_equity_usdt);
+          }
+          if (bData?.dynamic_position_config) {
+            setDynConfig(bData.dynamic_position_config);
+          }
         }
-      }
-      if (cRes.status === "fulfilled" && Array.isArray(cRes.value.data) && cRes.value.data.length > 0) {
-        setApiCurve(
-          cRes.value.data.map((pt, idx) => ({
-            time: Math.floor(new Date(asStr(pt.recorded_at ?? pt.ts)).getTime() / 1000) || Math.floor(Date.now() / 1000) - (cRes.value.data.length - idx) * 3600,
-            value: asNum(pt.equity_usdt ?? pt.value, 0),
-          }))
-        );
-      }
-      if (lRes.status === "fulfilled" && Array.isArray(lRes.value.data)) {
-        const logLines = lRes.value.data.map(
-          (l) => `[${formatFriendlyTime(asStr(l.created_at)).relative}] ${asStr(l.level, "INFO")} ${asStr(l.message)}`
-        );
-        if (eRes.status === "fulfilled" && Array.isArray(eRes.value.data) && eRes.value.data.length > 0) {
-          const evLines = eRes.value.data.map(
-            (ev) =>
-              `[${formatFriendlyTime(asStr(ev.occurred_at)).relative}] [${asStr(ev.event_type, "EVENT")}] ${asStr(ev.reason, "状态更新")}`
+        if (cRes.status === "fulfilled" && Array.isArray(cRes.value.data) && cRes.value.data.length > 0) {
+          setApiCurve(
+            cRes.value.data.map((pt, idx) => ({
+              time: Math.floor(new Date(asStr(pt.recorded_at ?? pt.ts)).getTime() / 1000) || Math.floor(Date.now() / 1000) - (cRes.value.data.length - idx) * 3600,
+              value: asNum(pt.equity_usdt ?? pt.value, 0),
+            }))
           );
-          setLatestDecisionReason(asStr(eRes.value.data[0]?.reason, ""));
-          setApiLogs([...evLines, ...logLines]);
-        } else {
-          setApiLogs(logLines);
         }
-      }
-      if (dRes.status === "fulfilled" && Array.isArray(dRes.value.data)) {
-        setApiDecisions(
-          dRes.value.data.slice(0, 10).map((d) => {
-            const action = asStr(d.action, "hold");
-            const conf = asStr(d.confidence, "0");
-            const verdict = asStr(d.risk_decision, "ALLOW");
-            const reasoning = asStr(d.reasoning);
-            return {
-              id: asStr(d.id),
-              time: formatFriendlyTime(asStr(d.created_at)).exact,
-              action,
-              confidence: conf,
-              shieldVerdict: verdict,
-              plainSummary: reasoning || summarizeDecisionPlain(action, conf, verdict),
-              experts: Array.isArray(d.expert_outputs)
-                ? d.expert_outputs.map((e) => (typeof e === "string" ? e : JSON.stringify(e)))
-                : reasoning
-                  ? [reasoning]
-                  : [],
-            };
-          })
-        );
-      }
-    });
+        if (lRes.status === "fulfilled" && Array.isArray(lRes.value.data)) {
+          const logLines = lRes.value.data.map(
+            (l) => `[${formatFriendlyTime(asStr(l.logged_at ?? l.created_at)).relative}] ${asStr(l.level, "INFO")} ${asStr(l.message)}`
+          );
+          if (eRes.status === "fulfilled" && Array.isArray(eRes.value.data) && eRes.value.data.length > 0) {
+            const evLines = eRes.value.data.map(
+              (ev) =>
+                `[${formatFriendlyTime(asStr(ev.occurred_at)).relative}] [${asStr(ev.event_type, "EVENT")}] ${asStr(ev.reason, "状态更新")}`
+            );
+            setLatestDecisionReason(asStr(eRes.value.data[0]?.reason, ""));
+            setApiLogs([...evLines, ...logLines]);
+          } else {
+            setApiLogs(logLines);
+          }
+        }
+        if (dRes.status === "fulfilled" && Array.isArray(dRes.value.data)) {
+          setApiDecisions(
+            dRes.value.data.slice(0, 10).map((d) => {
+              const action = asStr(d.action, "hold");
+              const conf = asStr(d.confidence, "0");
+              const verdict = asStr(d.risk_decision, "ALLOW");
+              const reasoning = asStr(d.risk_reason ?? d.reasoning);
+              return {
+                id: asStr(d.id),
+                time: formatFriendlyTime(asStr(d.decided_at ?? d.created_at)).exact,
+                action,
+                confidence: conf,
+                shieldVerdict: verdict,
+                plainSummary: reasoning || summarizeDecisionPlain(action, conf, verdict),
+                experts: Array.isArray(d.expert_outputs)
+                  ? d.expert_outputs.map((e) => (typeof e === "string" ? e : JSON.stringify(e)))
+                  : reasoning
+                    ? [reasoning]
+                    : [],
+              };
+            })
+          );
+        }
+      });
+    };
+    loadBotDetail();
+    const timer = window.setInterval(loadBotDetail, 15000);
     return () => {
       cancelled = true;
+      window.clearInterval(timer);
     };
   }, [accessToken, apiClient, params.id]);
 
@@ -338,13 +350,42 @@ export default function BotDetailPage(): ReactElement {
   const rawStatusNow = asStr(streamBotStatusRaw, liveBot?.status ?? "paused");
   const statusNow = rawStatusNow === "paper" ? "running" : rawStatusNow;
   const allocatedUsdt = Number(liveBot?.allocated_equity_usdt ?? 500);
-  const liveEquity = botStreamPayload?.equity_usdt
-    ? Number(botStreamPayload.equity_usdt)
-    : Number(liveBot?.current_equity_usdt ?? allocatedUsdt);
+  const streamEqNum = Number(botStreamPayload?.equity_usdt ?? 0);
+  const livePosUpnlFromUserStream = useMemo(() => {
+    const accs = userStream.data?.accounts ?? [];
+    let sum = 0;
+    let found = false;
+    for (const acc of accs) {
+      for (const p of acc.positions ?? []) {
+        if (asStr(p.bot_id) === params.id) {
+          sum += Number(p.unrealized_pnl_usdt ?? p.gross_unrealized_pnl_usdt ?? 0);
+          found = true;
+        }
+      }
+    }
+    return found && Number.isFinite(sum) ? sum : null;
+  }, [params.id, userStream.data?.accounts]);
+
   const realizedUsdt = Number(liveBot?.realized_pnl_usdt ?? 0);
-  const unrealizedUsdt = botStreamPayload?.unrealized_pnl_usdt
-    ? Number(botStreamPayload.unrealized_pnl_usdt)
-    : Number(liveBot?.unrealized_pnl_usdt ?? 0);
+  const feesUsdt = Math.abs(Number(liveBot?.total_fees_usdt ?? 0));
+  const fundingUsdt = Number(liveBot?.total_funding_usdt ?? 0);
+  const streamUpnlNum =
+    livePosUpnlFromUserStream !== null
+      ? livePosUpnlFromUserStream
+      : botStreamPayload?.unrealized_pnl_usdt !== undefined
+        ? Number(botStreamPayload.unrealized_pnl_usdt)
+        : Number(liveBot?.unrealized_pnl_usdt ?? 0);
+  const unrealizedUsdt = Number.isFinite(streamUpnlNum) ? streamUpnlNum : 0;
+  const derivedNetPnl = realizedUsdt + unrealizedUsdt - feesUsdt - fundingUsdt;
+  const dbCurrentEq = Number(liveBot?.current_equity_usdt ?? allocatedUsdt + derivedNetPnl);
+  const liveEquity =
+    Number.isFinite(streamEqNum) && streamEqNum > 0
+      ? streamEqNum
+      : livePosUpnlFromUserStream !== null
+        ? allocatedUsdt + derivedNetPnl
+        : Number.isFinite(dbCurrentEq)
+          ? dbCurrentEq
+          : allocatedUsdt;
   const totalNetPnlUsdt = liveEquity - allocatedUsdt;
   const pnlUsdt = unrealizedUsdt;
   const netPnlSummary = liveBot?.net_pnl_summary;
