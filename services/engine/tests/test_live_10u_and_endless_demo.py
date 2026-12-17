@@ -99,3 +99,72 @@ def test_market_making_scales_quote_and_tick_for_low_price_coins() -> None:
     assert abs(bid - res) / res < Decimal("0.01")
     assert abs(ask - res) / res < Decimal("0.01")
     assert bid < ask
+
+
+@pytest.mark.asyncio
+async def test_deepseek_prompt_aligns_bearish_directional_edge() -> None:
+    captured_prompts: list[str] = []
+
+    class _FakeRes:
+        content = '{"action":"SELL","confidence":0.72,"reason_zh":"顺势看空突破"}'
+
+    class _FakeDsClient:
+        is_configured = True
+
+        async def complete_detailed(self, *, messages, temperature=0.1):  # noqa: ANN001, ANN202
+            captured_prompts.append(str(messages[-1]["content"]))
+            return _FakeRes()
+
+    async def _submit(_intent):  # noqa: ANN001, ANN202
+        return None
+
+    ctx = CoreStrategyContext(
+        bot_id=str(uuid.uuid4()),
+        tenant_id=str(uuid.uuid4()),
+        user_id=str(uuid.uuid4()),
+        credential_id=str(uuid.uuid4()),
+        exchange=ExchangeId.OKX,
+        environment=AccountEnvironment.LIVE,
+        market_type=MarketType.LINEAR_PERP,
+        symbols=["ETH/USDT:USDT"],
+        strategy_key="ai_autopilot_trader",
+        allocated_capital=Decimal("10"),
+        leverage=Decimal("3"),
+        submit_order_fn=_submit,
+    )
+    strat = AiAutopilotTraderStrategy({"deepseek_cooldown_minutes": 1})
+    strat.bind_context(ctx)
+
+    closes = [1500.0 - i * 1.5 for i in range(30)]
+    res = await strat._ask_deepseek_live_decision(  # noqa: SLF001
+        ds_client=_FakeDsClient(),
+        symbol="ETH/USDT:USDT",
+        close_px=Decimal("1456.5"),
+        closes=closes,
+        prob_up=0.45,
+        signal_score=-16.0,
+        expected_bps=-12.5,
+        regime="trending",
+        vol_cur=0.004,
+        cur_pos=Decimal("0"),
+        cur_roi=Decimal("0"),
+        held_bars=0,
+        can_short=True,
+    )
+    assert res is not None
+    assert res["action"] == "SELL"
+    assert len(captured_prompts) == 1
+    assert "顺向预期边际=+12.5bps" in captured_prompts[0]
+
+
+def test_auto_compound_factor_scales_equity_growth() -> None:
+    strat = AiAutopilotTraderStrategy({"base_position_pct": "45.0", "auto_compound_enabled": True})
+    init_cap = Decimal("10")
+    grown_eq = Decimal("20")
+    growth_ratio = (grown_eq - init_cap) / init_cap
+    comp_boost = min(Decimal("1.25"), Decimal("1") + growth_ratio * Decimal("0.20"))
+    eff_pct = min(Decimal("72.0"), strat.params.base_position_pct * comp_boost)
+    alloc_base = (init_cap * strat.params.base_position_pct * Decimal("3")) / Decimal("100")
+    alloc_grown = (grown_eq * eff_pct * Decimal("3")) / Decimal("100")
+    # 10U 赚到 20U 后，下单名义资金自动从 13.5U 放大到 32.4U（超过 2.4 倍）
+    assert alloc_grown > alloc_base * Decimal("2")

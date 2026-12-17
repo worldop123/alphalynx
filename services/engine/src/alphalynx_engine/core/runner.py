@@ -179,7 +179,8 @@ class BotInstanceRuntime:
         # 预算硬上限保护：禁止单个机器人（尤其现货定投/网格或小资金实盘）超配占用共享钱包资金
         if not intent.reduce_only and intent.reference_price > ZERO and intent.quantity > ZERO:
             is_spot_mkt = str(self.bot.market_type or "").strip().lower() == "spot"
-            max_cap = max(self.pnl_tracker.allocated_capital, self.pnl_tracker.equity_usdt)
+            eq_now = self.pnl_tracker.equity_usdt
+            max_cap = eq_now if eq_now > ZERO else self.pnl_tracker.allocated_capital
             cur_sym_qty = self.ctx.get_position(intent.symbol)
             is_increasing_pos = (
                 cur_sym_qty == ZERO

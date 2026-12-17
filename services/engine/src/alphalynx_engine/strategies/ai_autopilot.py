@@ -124,6 +124,9 @@ class AiAutopilotParams(BaseModel):
     dynamic_harvest_enabled: bool = Field(
         default=True, description="是否由 AI 根据动能衰减与波动率动态决定收割或提前跑路"
     )
+    auto_compound_enabled: bool = Field(
+        default=True, description="是否启用利润智能复利：账户净值增长时自动放大开仓金额（利滚利），回撤时自动收缩"
+    )
     max_concurrent_positions: int = Field(
         default=2, ge=1, le=6, description="动态轮动时最多同时持有的币种数（小资金自动收敛为1）"
     )
@@ -355,13 +358,17 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
 
         ret_4 = ((closes[-1] / closes[-5]) - 1.0) * 100.0 if len(closes) >= 5 and closes[-5] > 0 else 0.0
         ret_24 = ((closes[-1] / closes[-25]) - 1.0) * 100.0 if len(closes) >= 25 and closes[-25] > 0 else 0.0
+        dir_sign = 1.0 if signal_score >= 0 else -1.0
+        dir_edge_bps = expected_bps * dir_sign
+        dir_bias = "偏多" if signal_score >= 0 else "偏空"
+        atr_bps = max(vol_cur * 10000.0, abs(ret_4) * 25.0)
         prompt = (
-            f"实盘标的={symbol} 现价={close_px} 资金={self.ctx.equity_usdt:.2f}U 杠杆={self.ctx.leverage}x "
+            f"实盘标的={symbol} 现价={close_px} 当前可用净值={self.ctx.equity_usdt:.2f}U 杠杆={self.ctx.leverage}x "
             f"允许做空={can_short}\n"
             f"当前持仓={cur_pos} 持仓K线={held_bars} 当前浮盈率={float(cur_roi)*100:+.2f}%\n"
-            f"近4根涨跌={ret_4:+.2f}% 近24根涨跌={ret_24:+.2f}% 波动率={vol_cur*100:.2f}%\n"
+            f"近4根涨跌={ret_4:+.2f}% 近24根涨跌={ret_24:+.2f}% 单K波动(ATR)={atr_bps:.1f}bps ({vol_cur*100:.2f}%)\n"
             f"【自研MoE辅助信号(非主决策)】regime={regime} prob_up={prob_up:.3f} "
-            f"signal_score={signal_score:.2f} exp_edge={expected_bps:.1f}bps\n"
+            f"signal_score={signal_score:+.2f}({dir_bias}) 顺向预期边际={dir_edge_bps:+.1f}bps (原始={expected_bps:+.1f}bps)\n"
             f"新闻情绪={self.params.news_sentiment_score} 仓位风控系数={self.params.news_risk_multiplier}\n"
             '请严格只输出一行JSON: {"action":"BUY|SELL|CLOSE|HOLD","confidence":0.0-1.0,"reason_zh":"不超过25字中文理由"}'
         )
@@ -371,10 +378,11 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
                     {
                         "role": "system",
                         "content": (
-                            "你是实盘合约交易主决策官，小资金(10U级别)严禁无依据频繁开单。"
-                            "结合行情趋势动量与自研模型辅助评分，OKX合约Maker双边手续费约4bps、Taker双边约10bps；"
-                            "当趋势与动量同向且预期边际(expected_bps)高于8bps、盈亏比占优且可设紧凑止损时，可果断决策BUY或SELL(置信度>=0.62)；"
-                            "无明显方向则HOLD；若已有盈利且动能衰竭可果断CLOSE收割。只返回JSON。"
+                            "你是实盘合约交易主决策官，负责为小资金复利增长把关，避免无序磨损。"
+                            "注意：自研信号正在练级中，其中signal_score与顺向预期边际(已按做多/做空方向对齐，正值即表示该方向有利可图)。"
+                            "OKX合约Maker双边手续费约4bps、Taker双边约10bps；当近4根/24根结构出现清晰顺势延续或超跌反转机会，"
+                            "且单K波动空间(ATR)>=20bps足以覆盖手续费、可设定紧凑止损时，可果断给出BUY(做多)或SELL(做空)(置信度>=0.60)；"
+                            "仅当横盘无序波动时给HOLD；持仓已有盈利且动能转弱可果断CLOSE收割。只返回JSON。"
                         ),
                     },
                     {"role": "user", "content": prompt},
@@ -661,7 +669,22 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
 
         # 小资金账户最多集中持有 1 个高胜率币种，避免 10U~25U 被拆散导致够不到最小下单额
         open_positions = self.ctx.get_all_positions()
-        max_pos_limit = 1 if self.ctx.equity_usdt <= Decimal("30") else self.params.max_concurrent_positions
+        eff_equity = self.ctx.equity_usdt
+        init_cap = getattr(self.ctx, "allocated_capital", ZERO)
+        if not isinstance(init_cap, Decimal) or init_cap <= ZERO:
+            init_cap = ZERO
+        if self.params.auto_compound_enabled and init_cap > ZERO and eff_equity > ZERO:
+            growth_ratio = (eff_equity - init_cap) / init_cap
+            if growth_ratio > ZERO:
+                # 利滚利智能加仓：可用净值本身已随利润增加(如 10U->20U)，再温和提升仓位利用率最高至 72%
+                comp_boost = min(Decimal("1.25"), ONE + growth_ratio * Decimal("0.20"))
+                eff_pct = min(Decimal("72.0"), eff_pct * comp_boost)
+            elif growth_ratio < Decimal("-0.05"):
+                # 回撤时保护性缩仓，防止连续磨损
+                draw_scale = max(Decimal("0.70"), ONE + growth_ratio)
+                eff_pct = max(Decimal("15.0"), eff_pct * draw_scale)
+
+        max_pos_limit = 1 if eff_equity <= Decimal("30") else self.params.max_concurrent_positions
         if len(open_positions) >= max_pos_limit and event.symbol not in open_positions:
             return
 
@@ -670,7 +693,7 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
             if self.ctx.market_type != MarketType.SPOT
             else ONE
         )
-        alloc = (self.ctx.equity_usdt * eff_pct * lev_scale) / HUNDRED
+        alloc = (eff_equity * eff_pct * lev_scale) / HUNDRED
         min_notional_floor = Decimal("1.5") if self.ctx.equity_usdt <= Decimal("30") else Decimal("5.0")
         if alloc < min_notional_floor:
             return
