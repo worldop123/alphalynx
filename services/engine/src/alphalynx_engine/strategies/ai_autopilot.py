@@ -129,7 +129,7 @@ class AiAutopilotParams(BaseModel):
         default=True, description="是否启用利润智能复利：账户净值增长时自动放大开仓金额（利滚利），回撤时自动收缩"
     )
     max_concurrent_positions: int = Field(
-        default=2, ge=1, le=6, description="动态轮动时最多同时持有的币种数（小资金自动收敛为1）"
+        default=3, ge=1, le=6, description="动态轮动时最多同时持有的币种数（按剩余可用保证金自动拓展新机会）"
     )
     require_deepseek_for_live: bool = Field(
         default=True,
@@ -196,6 +196,7 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
         self._moe_runtime: MoEQuantRuntime | None = load_moe_runtime_if_exists()
         self._v1_model: LightQuantModel = load_or_default_model()
         self._prev_features_by_symbol: dict[str, tuple[str, Any, float, float, int]] = {}
+        self._entry_features_by_symbol: dict[str, tuple[str, Any, int]] = {}
         self._hold_bars_by_symbol: dict[str, int] = {}
         self._bar_count_by_symbol: dict[str, int] = {}
         self._cooldown_until_bar: dict[str, int] = {}
@@ -671,8 +672,7 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
                 f"{event.symbol} DeepSeek 主决策={act}(置信{conf:.2f}) + 辅助分({pred.signal_score:.1f})：{reason_zh}"
             )
 
-        # 小资金账户最多集中持有 1 个高胜率币种，避免 10U~25U 被拆散导致够不到最小下单额
-        open_positions = self.ctx.get_all_positions()
+        open_positions = {s: q for s, q in self.ctx.get_all_positions().items() if q != ZERO}
         eff_equity = self.ctx.equity_usdt
         init_cap = getattr(self.ctx, "allocated_capital", ZERO)
         if not isinstance(init_cap, Decimal) or init_cap <= ZERO:
@@ -688,7 +688,11 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
                 draw_scale = max(Decimal("0.70"), ONE + growth_ratio)
                 eff_pct = max(Decimal("15.0"), eff_pct * draw_scale)
 
-        max_pos_limit = 1 if eff_equity <= Decimal("30") else self.params.max_concurrent_positions
+        max_pos_limit = (
+            min(max(2, self.params.max_concurrent_positions), 3)
+            if eff_equity <= Decimal("30")
+            else self.params.max_concurrent_positions
+        )
         if len(open_positions) >= max_pos_limit and event.symbol not in open_positions:
             return
 
@@ -697,7 +701,33 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
             if self.ctx.market_type != MarketType.SPOT
             else ONE
         )
-        alloc = (eff_equity * eff_pct * lev_scale) / HUNDRED
+        # 核算已持仓占用的名义敞口与保证金，只要还有剩余资金与优质机会即可自动开新仓而不死盯单仓
+        used_notional = ZERO
+        for pos_sym, pos_qty in open_positions.items():
+            mark_px = ZERO
+            if hasattr(self.ctx, "get_mark_price"):
+                mark_px = self.ctx.get_mark_price(pos_sym)
+            if mark_px <= ZERO:
+                mark_px = self.ctx.get_avg_entry_price(pos_sym)
+            if mark_px > ZERO:
+                used_notional += abs(pos_qty) * mark_px
+        used_margin = used_notional / max(ONE, lev_scale)
+        free_margin = max(ZERO, eff_equity - used_margin)
+        if open_positions and free_margin < Decimal("2.0"):
+            return
+
+        rem_slots = max(1, max_pos_limit - len(open_positions))
+        slot_pct = eff_pct
+        if max_pos_limit >= 2 and eff_equity <= Decimal("30"):
+            # 小资金多机会均衡分仓（每单 ~34%~40% 权益保证金），既能过交易所最小额又可并开 2~3 仓
+            slot_pct = min(eff_pct, Decimal("40.0"))
+        alloc = (eff_equity * slot_pct * lev_scale) / HUNDRED
+        max_slot_notional = (
+            (free_margin * Decimal("0.90") * lev_scale)
+            if rem_slots == 1
+            else max(Decimal("2.0") * lev_scale, free_margin * Decimal("0.65") * lev_scale)
+        )
+        alloc = min(alloc, max_slot_notional)
         min_notional_floor = Decimal("1.5") if self.ctx.equity_usdt <= Decimal("30") else Decimal("5.0")
         if alloc < min_notional_floor:
             return
@@ -731,6 +761,7 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
             self._hwm_by_symbol[event.symbol] = event.close
             self._hold_bars_by_symbol[event.symbol] = 0
             self._entry_ts_ms_by_symbol[event.symbol] = int(event.open_time_ms)
+            self._entry_features_by_symbol[event.symbol] = (engine_tag, x_cur, 1)
             await self.ctx.submit_order(
                 symbol=event.symbol,
                 side=OrderSide.BUY,
@@ -746,6 +777,7 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
             self._lwm_by_symbol[event.symbol] = event.close
             self._hold_bars_by_symbol[event.symbol] = 0
             self._entry_ts_ms_by_symbol[event.symbol] = int(event.open_time_ms)
+            self._entry_features_by_symbol[event.symbol] = (engine_tag, x_cur, -1)
             await self.ctx.submit_order(
                 symbol=event.symbol,
                 side=OrderSide.SELL,
@@ -768,6 +800,17 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
         self._reflection["total_fees_u"] = float(self._reflection.get("total_fees_u", 0.0)) + float(event.fee)
         if event.realized_pnl != ZERO:
             net_trade = float(event.realized_pnl) - float(event.fee)
+            # 基于真实平仓净盈亏对入场特征执行强化学习（赚钱信号加强、亏钱信号惩罚）
+            entry_snap = self._entry_features_by_symbol.pop(event.symbol, None)
+            if self.params.online_learning and entry_snap is not None:
+                e_tag, e_x, e_dir = entry_snap
+                notional = max(1.0, float(event.price) * float(event.amount))
+                net_roi_pct = (net_trade / notional) * 100.0
+                reward_z = max(-2.5, min(2.5, net_roi_pct * 0.8)) * float(e_dir)
+                if e_tag == "moe" and self._moe_runtime is not None:
+                    self._moe_runtime.online_update(e_x, reward_z)
+                else:
+                    self._v1_model.online_update(e_x, reward_z)
             self._reflection["closed_trades"] = int(self._reflection.get("closed_trades", 0)) + 1
             self._reflection["total_realized_u"] = float(self._reflection.get("total_realized_u", 0.0)) + net_trade
             if net_trade > 0:

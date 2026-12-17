@@ -322,9 +322,17 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                                 bid = str(abot.id)
                                 if bid not in manager._runtimes and manager.owns_bot(bid):
                                     try:
-                                        pol = RiskPolicy.from_mode(
-                                            TradingMode(abot.trading_mode or "steady")
-                                        )
+                                        mode_val = TradingMode(abot.trading_mode or "steady")
+                                        if mode_val == TradingMode.AI_MANAGED:
+                                            pol = RiskPolicy.from_mode(
+                                                mode_val,
+                                                max_leverage=Decimal("5"),
+                                                risk_per_trade_pct=Decimal("2.5"),
+                                                daily_loss_limit_pct=Decimal("5"),
+                                                max_drawdown_limit_pct=Decimal("15"),
+                                            )
+                                        else:
+                                            pol = RiskPolicy.from_mode(mode_val)
                                         await manager.start_bot(
                                             abot, policy=pol, reason="worker_auto_sync"
                                         )
@@ -471,13 +479,13 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                                             continue
                                         if s not in bot_syms:
                                             bot_syms.append(s)
-                                        if len(bot_syms) >= 4:
+                                        if len(bot_syms) >= 6:
                                             break
                                 else:
                                     for s in base_syms:
                                         if s not in bot_syms:
                                             bot_syms.append(s)
-                                        if len(bot_syms) >= 4:
+                                        if len(bot_syms) >= 6:
                                             break
                                 if not bot_syms:
                                     bot_syms = ["SOL/USDT:USDT"]
@@ -646,9 +654,10 @@ def create_role_app(role: str, settings: Settings | None = None) -> FastAPI:
                                 if runtime.bot.status not in {"running", "paper"}:
                                     continue
                                 bot_syms = list(
-                                    runtime.bot.symbols_json
+                                    runtime.ctx.symbols
+                                    or runtime.bot.symbols_json
                                     or ([runtime.bot.symbol] if runtime.bot.symbol else [])
-                                )[:4]
+                                )[:6]
                                 for sym in bot_syms:
                                     with contextlib.suppress(Exception):
                                         raw_tk = await redis_client.get(

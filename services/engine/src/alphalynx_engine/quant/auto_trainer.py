@@ -55,6 +55,7 @@ class AntiLossGatePolicy:
     min_sharpe: float = 0.80
     max_drawdown_pct: float = 15.0
     min_confident_accuracy: float = 0.52
+    min_profit_factor: float = 1.05
     must_beat_baseline_sharpe: bool = True
 
 
@@ -130,7 +131,7 @@ async def _fetch_okx_rows(
     """从 OKX 公共行情抓取多页指定周期历史 K 线（支持全区域直连）及当前资金费率。"""
     collected: dict[int, list[Any]] = {}
     after_ts: str | None = None
-    for page in range(4):
+    for page in range(8):
         endpoint = (
             "https://www.okx.com/api/v5/market/candles"
             if page == 0
@@ -183,7 +184,7 @@ async def fetch_recent_training_datasets(
         ("LINK/USDT:USDT", "LINKUSDT"),
     ),
     timeframes: tuple[str, ...] = ("15m", "30m", "1h", "4h"),
-    limit: int = 450,
+    limit: int = 750,
 ) -> dict[str, dict[str, Any]]:
     """拉取多币种、多周期（15m/30m/1h/4h）真实 K 线 + 资金费率（OKX 全局直连优先，Binance 备用）。"""
     datasets: dict[str, dict[str, Any]] = {}
@@ -545,7 +546,7 @@ async def run_closed_loop_demo_training_and_benchmark(
         playbook_path=target_playbook,
     )
 
-    train_data = {k: v for k, v in data.items() if "@" not in k} or data
+    train_data = data
     existing_runtime = load_moe_runtime_if_exists(target_model)
     baseline_metrics = dict(existing_runtime.report) if existing_runtime is not None else {}
     baseline_sharpe = 0.0
@@ -577,7 +578,7 @@ async def run_closed_loop_demo_training_and_benchmark(
             train_moe_quant_model,
             train_data,
             horizon_bars=4,
-            timeframe="1h",
+            timeframe="multi",
             epochs=epochs,
             seed=int(datetime.now(UTC).timestamp()) % 100000,
             teacher_prior_gates=playbook.prior_vector(),
@@ -613,12 +614,22 @@ async def run_closed_loop_demo_training_and_benchmark(
         rejections.append(
             f"置信方向准确率 {train_rep.test_confident_accuracy:.4f} < {policy.min_confident_accuracy:.2f}"
         )
+    if train_rep.test_profit_factor < policy.min_profit_factor:
+        rejections.append(
+            f"样本外盈亏比 {train_rep.test_profit_factor:.3f} < 最低门槛 {policy.min_profit_factor:.2f}"
+        )
+    if train_rep.test_max_drawdown_pct > policy.max_drawdown_pct:
+        rejections.append(
+            f"样本外模型回撤 {train_rep.test_max_drawdown_pct:.2f}% > 上限 {policy.max_drawdown_pct:.2f}%"
+        )
     baseline_net = float(baseline_metrics.get("test_net_return_pct", 0.0) or 0.0)
+    baseline_pf = float(baseline_metrics.get("test_profit_factor", 1.0) or 1.0)
     if (
         policy.must_beat_baseline_sharpe
         and existing_runtime is not None
         and baseline_sharpe > 0
         and baseline_net > 0
+        and baseline_pf >= policy.min_profit_factor
         and train_rep.test_long_short_sharpe < baseline_sharpe * 0.95
     ):
         rejections.append(

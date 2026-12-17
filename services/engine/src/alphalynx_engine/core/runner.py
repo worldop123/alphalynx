@@ -76,8 +76,10 @@ from alphalynx_engine.realtime.normalizer import EventNormalizer
 from alphalynx_engine.risk.models import (
     AccountRiskSnapshot,
     OrderIntent,
+    RiskEvaluationContext,
     RiskEvaluationResult,
     RiskPolicy,
+    RiskRuleConfig,
 )
 from alphalynx_engine.risk.shield import LynxShield
 from alphalynx_engine.streams.pool_manager import ConsistentHashRing, RedisDistributedLock
@@ -264,11 +266,18 @@ class BotInstanceRuntime:
                         intent = replace(intent, stop_loss_price=auto_sl)
         resting = self.shadow_broker.get_resting_refs() if self.shadow_broker is not None else ()
         cached_ob = self.ctx.get_orderbook(intent.symbol)
+        risk_ctx = RiskEvaluationContext(
+            config=RiskRuleConfig(
+                allow_quantity_reduction=True,
+                allow_risk_reduction=True,
+            )
+        )
         try:
             outcome = await self.gateway.execute_intent(
                 intent,
                 account=self.build_risk_snapshot(),
                 resting_orders=resting,
+                risk_context=risk_ctx,
                 orderbook=cached_ob,
             )
         except Exception as exc:  # noqa: BLE001

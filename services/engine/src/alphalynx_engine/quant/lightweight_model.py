@@ -480,9 +480,13 @@ def train_lightweight_quant_model(
             best_score = ic_tmp
             best_alpha = cand_alpha
 
-    w_ridge, b_ridge = _fit_ridge(Z_train, y_train, best_alpha)
+    # 去市场漂移与多空样本均衡：禁止 Ridge/Logistic 靠死背历史单边常数偏置偷懒
+    y_train_zero = y_train - float(np.mean(y_train))
+    w_ridge, _b_drift = _fit_ridge(Z_train, y_train_zero, best_alpha)
+    b_ridge = 0.0
     y_bin_train = (y_train > 0.0).astype(np.float64)
-    w_cls, b_cls = _fit_logistic_l2(Z_train, y_bin_train, l2=max(20.0, best_alpha * 0.6))
+    w_cls, _b_cls_raw = _fit_logistic_l2(Z_train, y_bin_train, l2=max(20.0, best_alpha * 0.6))
+    b_cls = max(-0.08, min(0.08, float(_b_cls_raw) * 0.25))
 
     # 样本外严格评估
     val_pred_z = Z_val @ w_ridge + b_ridge

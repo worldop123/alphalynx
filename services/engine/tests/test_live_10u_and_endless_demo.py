@@ -168,3 +168,176 @@ def test_auto_compound_factor_scales_equity_growth() -> None:
     alloc_grown = (grown_eq * eff_pct * Decimal("3")) / Decimal("100")
     # 10U 赚到 20U 后，下单名义资金自动从 13.5U 放大到 32.4U（超过 2.4 倍）
     assert alloc_grown > alloc_base * Decimal("2")
+
+
+@pytest.mark.asyncio
+async def test_multi_position_opens_new_opportunity_when_free_margin_exists() -> None:
+    """持有第 1 个仓位且仍有空闲保证金时，必须能够继续在其余币种自动开新仓，不死盯单仓。"""
+    import numpy as np
+
+    submitted: list[tuple[str, Decimal]] = []
+
+    async def _submit(intent: object) -> object:
+        sym = str(getattr(intent, "symbol"))
+        qty = Decimal(str(getattr(intent, "quantity")))
+        submitted.append((sym, qty))
+        return None
+
+    ctx = CoreStrategyContext(
+        bot_id=str(uuid.uuid4()),
+        tenant_id=str(uuid.uuid4()),
+        user_id=str(uuid.uuid4()),
+        credential_id=str(uuid.uuid4()),
+        exchange=ExchangeId.OKX,
+        environment=AccountEnvironment.DEMO,
+        market_type=MarketType.LINEAR_PERP,
+        symbols=["SOL/USDT:USDT", "DOGE/USDT:USDT", "SUI/USDT:USDT"],
+        strategy_key="ai_autopilot_trader",
+        allocated_capital=Decimal("10"),
+        leverage=Decimal("3"),
+        submit_order_fn=_submit,
+    )
+    # 模拟已经持有 SOL 多仓 0.16 SOL @ 58U = 9.28U 名义价值 (~3.09U 保证金)，还剩 ~6.91U 空闲保证金
+    ctx.sync_account_state(
+        positions={"SOL/USDT:USDT": Decimal("0.16")},
+        avg_entry_prices={"SOL/USDT:USDT": Decimal("58")},
+    )
+
+    from alphalynx_engine.quant.lightweight_model import LightQuantModel
+
+    strat = AiAutopilotTraderStrategy(
+        {
+            "max_concurrent_positions": 3,
+            "entry_prob_threshold": "0.51",
+            "min_signal_score": "4.0",
+            "min_expected_edge_bps": "5.0",
+            "allow_short": True,
+        }
+    )
+    strat._moe_runtime = None  # noqa: SLF001
+    strat._v1_model = LightQuantModel()  # noqa: SLF001
+    strat.bind_context(ctx)
+
+    # 构造先横盘蓄势后放量强势突破的 DOGE K线
+    for i in range(40):
+        base = 0.040 if i < 24 else 0.040 * (1.012 ** (i - 23))
+        px = Decimal(f"{base:.6f}")
+        vol = 2000 + (i - 23) * 1200 if i >= 24 else 2000
+        bar = BarEvent(
+            exchange="okx",
+            symbol="DOGE/USDT:USDT",
+            timeframe="15m",
+            open_time_ms=1700000000000 + i * 900_000,
+            open=px * Decimal("0.996"),
+            high=px * Decimal("1.003"),
+            low=px * Decimal("0.995"),
+            close=px,
+            volume=Decimal(str(vol)),
+            is_closed=True,
+        )
+        ctx.ingest_bar(bar)
+
+    await strat.on_bar(ctx.get_klines("DOGE/USDT:USDT", limit=1)[-1])
+    assert any(sym == "DOGE/USDT:USDT" and qty > 0 for sym, qty in submitted), f"last_thought={strat._reflection}"
+
+
+def test_single_trade_risk_reduction_scales_order_instead_of_rejecting() -> None:
+    from alphalynx_engine.risk.models import (
+        AccountRiskSnapshot,
+        OrderIntent,
+        RiskEvaluationContext,
+        RiskPolicy,
+        RiskRuleConfig,
+    )
+    from alphalynx_engine.risk.shield import LynxShield
+    from alphalynx_shared.enums import OrderSide, OrderType, TradingMode
+
+    shield = LynxShield(signing_secret="test_secret_key_for_unit_123456")
+    policy = RiskPolicy.from_mode(TradingMode.STEADY)
+    account = AccountRiskSnapshot(
+        current_equity_usdt=Decimal("10"),
+        peak_equity_usdt=Decimal("10"),
+        daily_start_equity_usdt=Decimal("10"),
+        daily_pnl_usdt=Decimal("0"),
+    )
+    intent = OrderIntent(
+        intent_id="intent-1",
+        tenant_id="t1",
+        user_id="u1",
+        bot_id="b1",
+        credential_id="c1",
+        exchange=ExchangeId.OKX,
+        environment=AccountEnvironment.LIVE,
+        market_type=MarketType.LINEAR_PERP,
+        symbol="AAVE/USDT:USDT",
+        side=OrderSide.BUY,
+        order_type=OrderType.MARKET,
+        quantity=Decimal("0.1073"),
+        price=None,
+        reference_price=Decimal("94.3"),
+        leverage=Decimal("3"),
+        stop_loss_price=Decimal("94.3") * Decimal("0.982"),
+    )
+    res = shield.evaluate(
+        intent,
+        policy=policy,
+        account=account,
+        context=RiskEvaluationContext(
+            config=RiskRuleConfig(allow_risk_reduction=True, allow_quantity_reduction=True)
+        ),
+    )
+    assert res.approved is True
+    assert res.adjusted_intent is not None
+    assert res.adjusted_intent.quantity < intent.quantity
+    assert res.adjusted_intent.quantity > Decimal("0")
+
+
+@pytest.mark.asyncio
+async def test_closed_trade_reinforcement_updates_online_model() -> None:
+    from alphalynx_engine.core.events import FillEvent
+    from alphalynx_shared.enums import OrderSide
+    import numpy as np
+
+    async def _submit(_intent):  # noqa: ANN001, ANN202
+        return None
+
+    ctx = CoreStrategyContext(
+        bot_id=str(uuid.uuid4()),
+        tenant_id=str(uuid.uuid4()),
+        user_id=str(uuid.uuid4()),
+        credential_id=str(uuid.uuid4()),
+        exchange=ExchangeId.OKX,
+        environment=AccountEnvironment.DEMO,
+        market_type=MarketType.LINEAR_PERP,
+        symbols=["SOL/USDT:USDT"],
+        strategy_key="ai_autopilot_trader",
+        allocated_capital=Decimal("10"),
+        leverage=Decimal("3"),
+        submit_order_fn=_submit,
+    )
+    strat = AiAutopilotTraderStrategy({"online_learning": True, "self_reflection_enabled": True})
+    strat.bind_context(ctx)
+    strat._moe_runtime = None  # noqa: SLF001
+    strat._entry_features_by_symbol["SOL/USDT:USDT"] = (  # noqa: SLF001
+        "v1",
+        np.ones(8, dtype=np.float64),
+        1,
+    )
+    before_updates = strat._v1_model.online_updates  # noqa: SLF001
+    await strat.on_fill(
+        FillEvent(
+            trade_id="t-win",
+            order_id="o-win",
+            client_order_id="ALX_1",
+            symbol="SOL/USDT:USDT",
+            side=OrderSide.SELL,
+            price=Decimal("60"),
+            amount=Decimal("0.2"),
+            fee=Decimal("0.006"),
+            fee_currency="USDT",
+            realized_pnl=Decimal("0.25"),
+            ts_ms=1700000000000,
+        )
+    )
+    assert strat._v1_model.online_updates > before_updates  # noqa: SLF001
+    assert "SOL/USDT:USDT" not in strat._entry_features_by_symbol  # noqa: SLF001

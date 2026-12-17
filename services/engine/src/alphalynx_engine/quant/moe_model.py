@@ -470,6 +470,9 @@ class MoETrainingReport:
     test_long_short_sharpe: float
     test_net_return_pct: float
     expert_avg_weights: dict[str, float]
+    test_profit_factor: float = 0.0
+    test_win_rate: float = 0.0
+    test_max_drawdown_pct: float = 0.0
     deepseek_quant_audit: str = ""
     distilled_guards: dict[str, Any] = field(default_factory=dict)
 
@@ -626,11 +629,20 @@ def load_moe_runtime_if_exists(path: Path | None = None) -> MoEQuantRuntime | No
     return None
 
 
+def _horizon_for_timeframe(timeframe: str, default_horizon: int) -> int:
+    mapping = {"5m": 8, "15m": 6, "30m": 4, "1h": 4, "4h": 3}
+    return mapping.get(str(timeframe or "").strip().lower(), max(1, int(default_horizon)))
+
+
 def _prepare_walkforward_splits(
     datasets_by_symbol: dict[str, dict[str, Any]],
     *,
     horizon_bars: int = 4,
+    fee_bps_roundtrip: float = 8.0,
 ) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
     np.ndarray,
     np.ndarray,
     np.ndarray,
@@ -640,17 +652,20 @@ def _prepare_walkforward_splits(
     np.ndarray,
     list[str],
 ]:
-    """严格 70/15/15 时序 Walk-Forward 切分（含 Purge Gap 零泄露）。"""
-    X_tr, y_tr = [], []
-    X_va, y_va = [], []
+    """严格 70/15/15 时序 Walk-Forward 切分（含 Purge Gap 零泄露、扣费净优势与 MAE 风险惩罚权重）。"""
+    X_tr, y_tr, cls_tr, w_tr = [], [], [], []
+    X_va, y_va, cls_va = [], [], []
     X_te, y_te, raw_te = [], [], []
     used_symbols: list[str] = []
     warmup = 60
+    fee_hurdle = (fee_bps_roundtrip + 4.0) / 10000.0
 
     for sym, d in datasets_by_symbol.items():
         closes = np.asarray(d["closes"], dtype=np.float64)
         n = len(closes)
-        if n < warmup + horizon_bars + 90:
+        tf = str(d.get("timeframe") or ("1h" if "@" not in sym else sym.split("@", 1)[1]))
+        h_bars = _horizon_for_timeframe(tf, horizon_bars)
+        if n < warmup + h_bars + 90:
             continue
         feats, vol_floor = extract_global_moe_features(
             opens=d["opens"],
@@ -667,23 +682,54 @@ def _prepare_walkforward_splits(
             dxy_values=d.get("dxy_values"),
             btc_dominance=d.get("btc_dominance"),
         )
-        end_idx = n - horizon_bars
-        valid_sl = slice(warmup, end_idx)
-        fwd_raw = (closes[warmup + horizon_bars : n] / np.maximum(closes[warmup:end_idx], _EPS)) - 1.0
-        fwd_z = np.clip(fwd_raw / (vol_floor[valid_sl] * math.sqrt(horizon_bars)), -4.0, 4.0)
-        X_sym = feats[valid_sl]
+        end_idx = n - h_bars
+        m_len = end_idx - warmup
+        fwd_raw = (closes[warmup + h_bars : n] / np.maximum(closes[warmup:end_idx], _EPS)) - 1.0
+
+        # 计算持仓窗口内的最大不利波动 MAE，防止模型学习暴跌插针前的虚假短多信号
+        mae_pen = np.zeros(m_len, dtype=np.float64)
+        for k in range(m_len):
+            t = warmup + k
+            c0 = max(closes[t], _EPS)
+            win = closes[t + 1 : t + h_bars + 1]
+            if fwd_raw[k] >= 0.0:
+                adverse = min(0.0, float(np.min(win) / c0 - 1.0))
+                mae_pen[k] = 0.30 * adverse
+            else:
+                adverse = min(0.0, float(1.0 - np.max(win) / c0))
+                mae_pen[k] = -0.30 * adverse
+
+        risk_adj_raw = fwd_raw + mae_pen
+        fwd_z = np.clip(risk_adj_raw / (vol_floor[warmup:end_idx] * math.sqrt(h_bars)), -4.0, 4.0)
+
+        # 扣费门槛标签：超出双边手续费死区才赋予强方向标签与高训练权重，抹平刷手续费震荡噪音
+        cls_target = np.where(
+            fwd_raw > fee_hurdle,
+            1.0,
+            np.where(fwd_raw < -fee_hurdle, 0.0, np.clip(0.5 + 0.4 * (fwd_raw / max(fee_hurdle, 1e-4)), 0.1, 0.9)),
+        )
+        edge_ratio = np.abs(fwd_raw) / max(fee_hurdle, 1e-4)
+        quality_w = np.where(
+            np.abs(fwd_raw) > fee_hurdle,
+            np.clip(1.0 + 0.25 * (edge_ratio - 1.0), 1.0, 2.0),
+            0.25,
+        )
+        X_sym = feats[warmup:end_idx]
 
         m = len(X_sym)
         s1 = int(m * 0.70)
         s2 = int(m * 0.85)
-        purge = horizon_bars
+        purge = h_bars
         if s1 < 20 or s2 - (s1 + purge) < 10 or m - (s2 + purge) < 10:
             continue
 
         X_tr.append(X_sym[:s1])
         y_tr.append(fwd_z[:s1])
+        cls_tr.append(cls_target[:s1])
+        w_tr.append(quality_w[:s1])
         X_va.append(X_sym[s1 + purge : s2])
         y_va.append(fwd_z[s1 + purge : s2])
+        cls_va.append(cls_target[s1 + purge : s2])
         X_te.append(X_sym[s2 + purge :])
         y_te.append(fwd_z[s2 + purge :])
         raw_te.append(fwd_raw[s2 + purge :])
@@ -695,8 +741,11 @@ def _prepare_walkforward_splits(
     return (
         np.vstack(X_tr),
         np.concatenate(y_tr),
+        np.concatenate(cls_tr),
+        np.concatenate(w_tr),
         np.vstack(X_va),
         np.concatenate(y_va),
+        np.concatenate(cls_va),
         np.vstack(X_te),
         np.concatenate(y_te),
         np.concatenate(raw_te),
@@ -726,24 +775,48 @@ def _score_predictions(
     conf_mask = np.abs(te_prob - 0.5) >= 0.04
     conf_acc = float(np.mean(pred_dir[conf_mask] == true_dir[conf_mask])) if np.any(conf_mask) else dir_acc
 
-    fee_rate = (fee_bps_roundtrip / 2.0) / 10000.0
-    pos_sig = np.where(te_prob >= 0.54, 1.0, np.where(te_prob <= 0.46, -1.0, 0.0))
+    # 使用非重叠步进评估真实持仓收益与换手成本，彻底杜绝滑窗重叠导致的虚高夏普假象
+    step_h = max(1, int(horizon_bars))
+    prob_step = te_prob[::step_h]
+    raw_step = raw_test[::step_h]
+    pos_sig = np.where(prob_step >= 0.54, 1.0, np.where(prob_step <= 0.46, -1.0, 0.0))
     prev_pos = np.concatenate([[0.0], pos_sig[:-1]])
     turnover = np.abs(pos_sig - prev_pos)
-    step_ret = raw_test / max(horizon_bars, 1)
-    net_ret = (pos_sig * step_ret) - (turnover * fee_rate)
+    fee_rate_half = (fee_bps_roundtrip / 2.0) / 10000.0
+    net_ret = (pos_sig * raw_step) - (turnover * fee_rate_half)
+
     if len(net_ret) > 1 and np.std(net_ret) > 1e-8:
         bars_yr = 35040.0 if timeframe == "15m" else 8760.0
-        test_sharpe = float((np.mean(net_ret) / np.std(net_ret)) * math.sqrt(bars_yr))
+        periods_yr = max(1.0, bars_yr / step_h)
+        test_sharpe = float((np.mean(net_ret) / np.std(net_ret)) * math.sqrt(periods_yr))
     else:
         test_sharpe = 0.0
-    test_cum_pct = float((np.prod(1.0 + np.clip(net_ret, -0.2, 0.2)) - 1.0) * 100.0)
+
+    eq_curve = np.cumprod(1.0 + np.clip(net_ret, -0.25, 0.25))
+    test_cum_pct = float((eq_curve[-1] - 1.0) * 100.0) if len(eq_curve) > 0 else 0.0
+    peaks = np.maximum.accumulate(np.concatenate([[1.0], eq_curve]))[1:]
+    drawdowns = (peaks - eq_curve) / np.maximum(peaks, 1e-8)
+    max_dd_pct = float(np.max(drawdowns) * 100.0) if len(drawdowns) > 0 else 0.0
+
+    active_trades = net_ret[pos_sig != 0.0]
+    if len(active_trades) > 0:
+        gross_win = float(np.sum(active_trades[active_trades > 0.0]))
+        gross_loss = float(abs(np.sum(active_trades[active_trades < 0.0])))
+        profit_factor = gross_win / max(gross_loss, 1e-6) if gross_win > 0 else 0.0
+        win_rate = float(np.mean(active_trades > 0.0))
+    else:
+        profit_factor = 1.0
+        win_rate = 0.0
+
     return {
         "test_ic": round(test_ic, 4),
         "test_direction_accuracy": round(dir_acc, 4),
         "test_confident_accuracy": round(conf_acc, 4),
         "test_long_short_sharpe": round(test_sharpe, 3),
         "test_net_return_pct": round(test_cum_pct, 2),
+        "test_profit_factor": round(min(profit_factor, 20.0), 3),
+        "test_win_rate": round(win_rate, 4),
+        "test_max_drawdown_pct": round(max_dd_pct, 2),
     }
 
 
@@ -756,8 +829,8 @@ def evaluate_moe_on_datasets(
     fee_bps_roundtrip: float = 8.0,
 ) -> dict[str, float]:
     """在同一当前 Walk-Forward 测试集上公平评估已有基线 MoE 模型表现（避免跨期虚高基线锁死）。"""
-    _xtr, _ytr, _xva, _yva, X_test, y_test, raw_test, _syms = _prepare_walkforward_splits(
-        datasets_by_symbol, horizon_bars=horizon_bars
+    _xtr, _ytr, _ctr, _wtr, _xva, _yva, _cva, X_test, y_test, raw_test, _syms = _prepare_walkforward_splits(
+        datasets_by_symbol, horizon_bars=horizon_bars, fee_bps_roundtrip=fee_bps_roundtrip
     )
     z = np.clip((X_test - runtime.feat_mean) / runtime.feat_std, -4.5, 4.5).astype(np.float32)
     with torch.no_grad():
@@ -789,14 +862,28 @@ def train_moe_quant_model(
     deepseek_quant_audit: str = "",
     distilled_guards: dict[str, Any] | None = None,
 ) -> tuple[MoEQuantRuntime, MoETrainingReport]:
-    """严格 70/15/15 时序 Walk-Forward 训练 DeepSeek-MoE 量化模型（支持老师先验蒸馏 + 零泄露）。"""
+    """严格 70/15/15 时序 Walk-Forward 训练 DeepSeek-MoE 量化模型（扣费门槛 + MAE惩罚 + 老师蒸馏）。"""
     from datetime import UTC, datetime
 
     torch.manual_seed(seed)
     np.random.seed(seed)
 
-    X_train, y_train, X_val, y_val, X_test, y_test, raw_test, used_symbols = _prepare_walkforward_splits(
-        datasets_by_symbol, horizon_bars=horizon_bars
+    (
+        X_train,
+        y_train,
+        cls_train,
+        w_train,
+        X_val,
+        y_val,
+        cls_val,
+        X_test,
+        y_test,
+        raw_test,
+        used_symbols,
+    ) = _prepare_walkforward_splits(
+        datasets_by_symbol,
+        horizon_bars=horizon_bars,
+        fee_bps_roundtrip=fee_bps_roundtrip,
     )
 
     feat_mean = np.mean(X_train, axis=0)
@@ -810,10 +897,22 @@ def train_moe_quant_model(
     Zt_va = norm(X_val)
     Zt_te = norm(X_test)
 
-    yt_tr_r = torch.from_numpy(y_train.astype(np.float32))
-    yt_tr_b = torch.from_numpy((y_train > 0.0).astype(np.float32))
-    yt_va_r = torch.from_numpy(y_val.astype(np.float32))
-    yt_va_b = torch.from_numpy((y_val > 0.0).astype(np.float32))
+    # 训练集去漂移与正负样本均衡加权：严禁模型靠死记硬背“近期大盘下跌/上涨常数偏置”偷懒
+    y_train_centered = y_train - float(np.mean(y_train))
+    pos_mask = cls_train >= 0.65
+    neg_mask = cls_train <= 0.35
+    n_pos = max(1, int(np.sum(pos_mask)))
+    n_neg = max(1, int(np.sum(neg_mask)))
+    bal_factor = np.ones_like(w_train)
+    bal_factor[pos_mask] = float(n_pos + n_neg) / (2.0 * float(n_pos))
+    bal_factor[neg_mask] = float(n_pos + n_neg) / (2.0 * float(n_neg))
+    w_train_bal = w_train * np.clip(bal_factor, 0.5, 2.0)
+
+    yt_tr_r = torch.from_numpy(y_train_centered.astype(np.float32))
+    yt_tr_b = torch.from_numpy(cls_train.astype(np.float32))
+    wt_tr = torch.from_numpy(w_train_bal.astype(np.float32))
+    yt_va_r = torch.from_numpy((y_val - float(np.mean(y_val))).astype(np.float32))
+    yt_va_b = torch.from_numpy(cls_val.astype(np.float32))
 
     prior_t: torch.Tensor | None = None
     if teacher_prior_gates is not None and len(teacher_prior_gates) == len(TRADER_ARCHETYPES):
@@ -822,7 +921,7 @@ def train_moe_quant_model(
         prior_t = torch.from_numpy(arr_p)
 
     net = LynxMoEQuantNet(in_dim=len(MOE_FEATURE_NAMES), num_experts=len(TRADER_ARCHETYPES))
-    opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=2e-2)
+    opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=2.5e-2)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
 
     best_val_loss = float("inf")
@@ -837,11 +936,14 @@ def train_moe_quant_model(
             xb = Zt_tr[idx]
             yb_r = yt_tr_r[idx]
             yb_b = yt_tr_b[idx]
+            wb = wt_tr[idx]
 
             pred_r, pred_l, gates = net(xb)
-            reg_loss = F.smooth_l1_loss(pred_r, yb_r, beta=0.75)
-            cls_loss = F.binary_cross_entropy_with_logits(pred_l, yb_b)
-            # DeepSeek 风格专家负载均衡熵正则 + 若有盈利策略/DeepSeek蒸馏先验则引导门控流派对齐
+            reg_vec = F.smooth_l1_loss(pred_r, yb_r, beta=0.75, reduction="none")
+            cls_vec = F.binary_cross_entropy_with_logits(pred_l, yb_b, reduction="none")
+            reg_loss = torch.mean(reg_vec * wb)
+            cls_loss = torch.mean(cls_vec * wb)
+            # DeepSeek 风格专家负载均衡熵正则 + 盈利策略/DeepSeek蒸馏先验门控对齐
             mean_gate = torch.mean(gates, dim=0)
             load_balance_loss = torch.sum(mean_gate * torch.log(mean_gate * len(TRADER_ARCHETYPES) + 1e-6))
             distill_loss = (
@@ -849,7 +951,16 @@ def train_moe_quant_model(
                 if prior_t is not None
                 else 0.0
             )
-            loss = 0.55 * reg_loss + 0.45 * cls_loss + 0.06 * load_balance_loss + 0.12 * distill_loss
+            bias_reg = 0.08 * (
+                torch.sum(net.linear_ret.bias ** 2) + torch.sum(net.linear_prob.bias ** 2)
+            )
+            loss = (
+                0.55 * reg_loss
+                + 0.45 * cls_loss
+                + 0.06 * load_balance_loss
+                + 0.12 * distill_loss
+                + bias_reg
+            )
 
             opt.zero_grad()
             loss.backward()
@@ -909,6 +1020,9 @@ def train_moe_quant_model(
         test_long_short_sharpe=eval_metrics["test_long_short_sharpe"],
         test_net_return_pct=eval_metrics["test_net_return_pct"],
         expert_avg_weights=expert_avg_map,
+        test_profit_factor=eval_metrics["test_profit_factor"],
+        test_win_rate=eval_metrics["test_win_rate"],
+        test_max_drawdown_pct=eval_metrics["test_max_drawdown_pct"],
         deepseek_quant_audit=deepseek_quant_audit,
         distilled_guards=dict(distilled_guards or {}),
     )
