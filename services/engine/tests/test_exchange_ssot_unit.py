@@ -774,3 +774,85 @@ async def test_spot_vs_swap_isolation_and_okx_net_side(tmp_path: Path) -> None:
     assert rt.bot.status == BotStatus.PAPER.value
     assert rt.pnl_tracker.positions["ETH/USDT"].signed_qty == Decimal("0.054")
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_private_stream_reacquires_expired_lock_without_infinite_disconnect_loop() -> None:
+    """当分布式锁因 REST 偶发慢响应短暂过期（Redis 键空）时，连接监督协程必须自动重新抢锁并恢复绿灯，而非陷入死循环丢锁。"""
+    acc_id = uuid.uuid4()
+    user_id = uuid.uuid4()
+    tenant_id = uuid.uuid4()
+    from types import SimpleNamespace
+
+    acc = SimpleNamespace(
+        id=acc_id,
+        tenant_id=tenant_id,
+        user_id=user_id,
+        exchange="okx",
+        env="demo",
+        label="OKX Demo",
+        status="active",
+        permissions={},
+    )
+    redis = _FakeRedis()
+    bus = RedisEventBus(redis)  # type: ignore[arg-type]
+    norm = EventNormalizer(
+        bus=bus,
+        seq_tracker=ChannelSequenceTracker(),
+        snapshot_store=AccountStateSnapshotStore(redis),  # type: ignore[arg-type]
+    )
+    snapshots = AccountStateSnapshotStore(redis)  # type: ignore[arg-type]
+
+    class _FakeDecryptor:
+        async def decrypt_account(self, _acc):  # noqa: ANN001, ANN202
+            return type("Secret", (), {"api_key": "k", "api_secret": "s", "passphrase": "p"})()
+
+    adapter = AsyncMock()
+    adapter.fetch_balance.return_value = {"USDT": BalanceItem("USDT", Decimal("100"), ZERO, Decimal("100"))}
+    adapter.fetch_positions.return_value = []
+    adapter.fetch_open_orders.return_value = []
+    adapter.fetch_my_trades.return_value = []
+    adapter.fetch_all_wallet_balances.return_value = []
+    adapter.fetch_account_bills.return_value = []
+
+    class _HealthyWs:
+        def __init__(self) -> None:
+            self.starts = 0
+
+        async def listen(self, stop_ev: asyncio.Event):  # noqa: ANN202
+            self.starts += 1
+            if self.starts == 1:
+                # 首次连接模拟此前锁在慢 REST 期间短暂过期，触发重连后应自动重抢锁并保持稳态在线
+                redis.kv.pop(f"lock:private_ws:{acc_id}", None)
+            while not stop_ev.is_set():
+                await asyncio.sleep(0.02)
+            if False:
+                yield None
+
+    fake_ws = _HealthyWs()
+    statuses: list[str] = []
+
+    async def _on_ev(ev):  # noqa: ANN001, ANN202
+        if ev.type == "private_stream_status":
+            statuses.append(str(ev.payload.get("ws_status")))
+
+    pool = PrivateStreamPoolManager(
+        worker_id="w-lock-heal",
+        cluster_nodes=["w-lock-heal"],
+        redis_client=redis,  # type: ignore[arg-type]
+        decryptor=_FakeDecryptor(),  # type: ignore[arg-type]
+        normalizer=norm,
+        snapshots=snapshots,
+        lock_ttl_seconds=1,
+        reconnect_base_delay=0.05,
+        reconcile_interval_seconds=60.0,
+        wallet_scan_interval_seconds=60.0,
+        ws_client_factory=lambda *_args: [fake_ws],
+        rest_adapter_factory=lambda *_args: adapter,
+        on_event=_on_ev,
+    )
+    await pool.sync_accounts([acc])  # type: ignore[list-item]
+    await asyncio.sleep(0.95)
+    await pool.shutdown()
+    assert statuses[-1] == "connected"
+    assert f"lock:private_ws:{acc_id}" not in redis.kv

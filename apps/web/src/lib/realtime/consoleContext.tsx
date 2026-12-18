@@ -30,6 +30,7 @@ export interface ExchangeSyncHealthItem {
   exchange: string;
   env: string;
   label?: string | undefined;
+  is_standby?: boolean | undefined;
   ws_status: string;
   last_msg_ts_ms?: number | undefined;
   last_reconcile_ts_ms?: number | undefined;
@@ -48,6 +49,58 @@ interface ConsoleRealtimeContextValue {
 }
 
 const ConsoleRealtimeContext = createContext<ConsoleRealtimeContextValue | null>(null);
+
+export function computeExchangeLiveBadgeState(params: {
+  status: RealtimeConnectionStatus;
+  environment: string;
+  exchangeHealthList: ExchangeSyncHealthItem[];
+  nowTickMs: number;
+}): { wsBadgeState: WsConnectionState; wsStatusDetail: string | null } {
+  const { status, environment, exchangeHealthList, nowTickMs } = params;
+  if (status === "disconnected") {
+    return { wsBadgeState: "disconnected", wsStatusDetail: null };
+  }
+  if (status !== "connected") {
+    return { wsBadgeState: "reconnecting", wsStatusDetail: null };
+  }
+  const exactEnvHealth =
+    environment === "live"
+      ? exchangeHealthList.filter((h) => h.env === "live")
+      : exchangeHealthList.filter((h) => h.env === environment);
+  const scopedHealth =
+    exactEnvHealth.length > 0
+      ? exactEnvHealth
+      : environment === "live"
+        ? exchangeHealthList.filter((h) => h.env === "live")
+        : exchangeHealthList.filter((h) => h.env === "demo" || h.env === "testnet");
+  const rawList = scopedHealth.length > 0 ? scopedHealth : exchangeHealthList;
+  const primaryList = rawList.filter((h) => !h.is_standby);
+  const checkList = primaryList.length > 0 ? primaryList : rawList;
+  for (const h of checkList) {
+    const st = (h.ws_status || "").toLowerCase();
+    if (st === "invalid" || st === "disconnected" || st === "reconnecting") {
+      const exName = h.exchange.toUpperCase();
+      const envName = h.env === "live" ? "实盘" : "模拟盘";
+      const lastTs = Math.max(h.last_msg_ts_ms || 0, h.last_reconcile_ts_ms || 0);
+      const ageSec = lastTs > 0 ? Math.max(1, Math.round((nowTickMs - lastTs) / 1000)) : null;
+      const staleHint = ageSec !== null ? ` · 数据停留在 ${String(ageSec)} 秒前` : "";
+      if (st === "reconnecting") {
+        return {
+          wsBadgeState: "reconnecting",
+          wsStatusDetail: `${exName} ${envName}连接中断，正在重连${staleHint}`,
+        };
+      }
+      return {
+        wsBadgeState: "disconnected",
+        wsStatusDetail:
+          st === "invalid"
+            ? `${exName} ${envName} API Key 失效，请重新绑定`
+            : `${exName} ${envName}连接中断${staleHint}`,
+      };
+    }
+  }
+  return { wsBadgeState: "connected", wsStatusDetail: null };
+}
 
 export function ConsoleRealtimeProvider({ children }: { children: ReactNode }): ReactElement {
   const accessToken = useAppStore((s) => s.accessToken);
@@ -180,14 +233,19 @@ export function ConsoleRealtimeProvider({ children }: { children: ReactNode }): 
         for (const row of res.data) {
           const aid = asStr(row.id, "");
           if (!aid) continue;
+          const accStatus = asStr(row.status, "active").toLowerCase();
+          if (accStatus !== "active") continue;
           const sh = (row.sync_health ?? {}) as Record<string, unknown>;
           const envVal = asStr(row.env, "demo");
           if (envVal === "shadow") continue;
+          const labelStr = row.label ? asStr(row.label) : "";
+          const isStandby = labelStr.includes("待命");
           next[aid] = {
             account_id: aid,
             exchange: asStr(row.exchange, "okx"),
             env: envVal,
-            ...(row.label ? { label: asStr(row.label) } : {}),
+            ...(labelStr ? { label: labelStr } : {}),
+            is_standby: isStandby,
             ws_status: asStr(sh.ws_status ?? row.status, "active"),
             last_msg_ts_ms: Number(sh.last_msg_ts_ms ?? 0),
             last_reconcile_ts_ms: Number(sh.last_reconcile_ts_ms ?? 0),
@@ -246,27 +304,27 @@ export function ConsoleRealtimeProvider({ children }: { children: ReactNode }): 
       if (evType === "private_stream_status" || evType === "api_key_invalid") {
         const aid = asStr(payload.account_id ?? doc.account_id, "");
         if (!aid) return;
-        setHealthMap((prev) => ({
-          ...prev,
-          [aid]: {
-            account_id: aid,
-            exchange: asStr(payload.exchange, prev[aid]?.exchange ?? "okx"),
-            env: asStr(payload.env, prev[aid]?.env ?? "demo"),
-            ...(payload.label
-              ? { label: asStr(payload.label) }
-              : prev[aid]?.label
-                ? { label: prev[aid].label }
-                : {}),
-            ws_status: evType === "api_key_invalid" ? "invalid" : asStr(payload.ws_status, "connected"),
-            last_msg_ts_ms: Number(payload.last_msg_ts_ms ?? Date.now()),
-            last_reconcile_ts_ms: Number(payload.last_reconcile_ts_ms ?? prev[aid]?.last_reconcile_ts_ms ?? 0),
-            last_error: payload.last_error
-              ? asStr(payload.last_error)
-              : payload.reason
-                ? asStr(payload.reason)
-                : null,
-          },
-        }));
+        setHealthMap((prev) => {
+          const cur = prev[aid];
+          if (!cur) return prev;
+          return {
+            ...prev,
+            [aid]: {
+              ...cur,
+              account_id: aid,
+              exchange: asStr(payload.exchange, cur.exchange),
+              env: asStr(payload.env, cur.env),
+              ws_status: evType === "api_key_invalid" ? "invalid" : asStr(payload.ws_status, "connected"),
+              last_msg_ts_ms: Number(payload.last_msg_ts_ms ?? Date.now()),
+              last_reconcile_ts_ms: Number(payload.last_reconcile_ts_ms ?? cur.last_reconcile_ts_ms ?? 0),
+              last_error: payload.last_error
+                ? asStr(payload.last_error)
+                : payload.reason
+                  ? asStr(payload.reason)
+                  : null,
+            },
+          };
+        });
       } else if (
         evType === "balance_update" ||
         evType === "position_update" ||
@@ -317,53 +375,16 @@ export function ConsoleRealtimeProvider({ children }: { children: ReactNode }): 
 
   const environment = useAppStore((s) => s.environment);
 
-  const { wsBadgeState, wsStatusDetail } = useMemo<{
-    wsBadgeState: WsConnectionState;
-    wsStatusDetail: string | null;
-  }>(() => {
-    if (status === "disconnected") {
-      return { wsBadgeState: "disconnected", wsStatusDetail: null };
-    }
-    if (status !== "connected") {
-      return { wsBadgeState: "reconnecting", wsStatusDetail: null };
-    }
-    // 按当前运行环境筛选对应交易所连接健康度（OKX Demo 视图仅检查 demo 账户，避免未绑定的待命密钥或停用测试网干扰），且绝不隐瞒所选环境断线
-    const exactEnvHealth =
-      environment === "live"
-        ? exchangeHealthList.filter((h) => h.env === "live")
-        : exchangeHealthList.filter((h) => h.env === environment);
-    const scopedHealth =
-      exactEnvHealth.length > 0
-        ? exactEnvHealth
-        : environment === "live"
-          ? exchangeHealthList.filter((h) => h.env === "live")
-          : exchangeHealthList.filter((h) => h.env === "demo" || h.env === "testnet");
-    const checkList = scopedHealth.length > 0 ? scopedHealth : exchangeHealthList;
-    for (const h of checkList) {
-      const st = (h.ws_status || "").toLowerCase();
-      if (st === "invalid" || st === "disconnected" || st === "reconnecting") {
-        const exName = h.exchange.toUpperCase();
-        const envName = h.env === "live" ? "实盘" : "模拟盘";
-        const lastTs = Math.max(h.last_msg_ts_ms || 0, h.last_reconcile_ts_ms || 0);
-        const ageSec = lastTs > 0 ? Math.max(1, Math.round((nowTickMs - lastTs) / 1000)) : null;
-        const staleHint = ageSec !== null ? ` · 数据停留在 ${String(ageSec)} 秒前` : "";
-        if (st === "reconnecting") {
-          return {
-            wsBadgeState: "reconnecting",
-            wsStatusDetail: `${exName} ${envName}连接中断，正在重连${staleHint}`,
-          };
-        }
-        return {
-          wsBadgeState: "disconnected",
-          wsStatusDetail:
-            st === "invalid"
-              ? `${exName} ${envName} API Key 失效，请重新绑定`
-              : `${exName} ${envName}连接中断${staleHint}`,
-        };
-      }
-    }
-    return { wsBadgeState: "connected", wsStatusDetail: null };
-  }, [environment, exchangeHealthList, nowTickMs, status]);
+  const { wsBadgeState, wsStatusDetail } = useMemo(
+    () =>
+      computeExchangeLiveBadgeState({
+        status,
+        environment,
+        exchangeHealthList,
+        nowTickMs,
+      }),
+    [environment, exchangeHealthList, nowTickMs, status]
+  );
 
   const contextValue = useMemo<ConsoleRealtimeContextValue>(
     () => ({

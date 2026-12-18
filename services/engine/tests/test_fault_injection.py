@@ -300,10 +300,17 @@ async def test_fault_websocket_disconnect_reconnects_and_reconciles() -> None:
         async def fetch_positions(self) -> list[PositionItem]:
             return []
 
-        async def fetch_open_orders(self) -> list[OrderInfo]:
+        async def fetch_open_orders(self, symbol: str | None = None) -> list[OrderInfo]:
+            _ = symbol
             if rest_pulls <= 1:
                 return []
             return [_make_order_info(oid="rest-missed-1", cid="c-missed-1")]
+
+        async def fetch_my_trades(
+            self, symbol: str | None = None, since: int | None = None, limit: int = 100
+        ) -> list[Any]:
+            _ = (symbol, since, limit)
+            return []
 
         async def close(self) -> None:
             return None
@@ -651,7 +658,8 @@ async def test_fault_worker_killed_failover_and_reconcile(tmp_path: Path) -> Non
         orphan_row = await session.scalar(
             select(BotOrder).where(BotOrder.exchange_order_id == "ex-live-orphan-2")
         )
-        assert orphan_row is not None
+        # 无 ALX 前缀的交易所挂单属于账户真实层的外部手动单，按 SSOT 设计不得被误认领进机器人订单账本
+        assert orphan_row is None
         evs = (await session.scalars(select(BotEvent).where(BotEvent.bot_id == bid))).all()
         assert any(e.event_type == "ghost_position_detected" for e in evs)
 

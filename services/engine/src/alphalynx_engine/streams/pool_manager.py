@@ -4,6 +4,7 @@ import asyncio
 import bisect
 import contextlib
 import hashlib
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -144,7 +145,7 @@ class PrivateStreamPoolManager:
         reconcile_interval_seconds: float = 60.0,
         wallet_scan_interval_seconds: float = 20.0,
         bills_interval_seconds: float = 600.0,
-        lock_ttl_seconds: int = 30,
+        lock_ttl_seconds: int = 60,
         reconnect_base_delay: float = 0.5,
         ws_client_factory: WsClientFactory | None = None,
         rest_adapter_factory: RestAdapterFactory | None = None,
@@ -902,8 +903,15 @@ class PrivateStreamPoolManager:
 
                 attempt = 0
                 has_connected_once = False
+                session_started_at = 0.0
                 while not stop_event.is_set():
                     try:
+                        # 确保持有分布式锁：若此前因长耗时 REST 对账导致本地 TTL 过期（键已空），主动重新抢锁而非死循环报 lost_redis
+                        if not await lock.refresh():
+                            reacquired = await lock.acquire()
+                            if not reacquired:
+                                logger.info("private_stream_lock_held_elsewhere", account_id=acc_id)
+                                break
                         if not has_connected_once:
                             await self._pull_rest_snapshot(account, adapter)
                             with contextlib.suppress(Exception):
@@ -919,13 +927,14 @@ class PrivateStreamPoolManager:
                                 since_ms=since_window,
                                 pull_bills=True,
                             )
-                        attempt = 0
+                        await lock.refresh()
                         await self._publish_health_status(
                             account,
                             ws_status="connected",
                             last_error=None,
                             reconnect_attempts=0,
                         )
+                        session_started_at = time.monotonic()
                         await self._run_clients_and_reconcile(
                             account=account,
                             adapter=adapter,
@@ -933,6 +942,7 @@ class PrivateStreamPoolManager:
                             lock=lock,
                             stop_event=stop_event,
                         )
+                        attempt = 0
                     except asyncio.CancelledError:
                         raise
                     except ExchangeAuthError as auth_exc:
@@ -945,6 +955,9 @@ class PrivateStreamPoolManager:
                         )
                         break
                     except Exception as exc:  # noqa: BLE001
+                        if session_started_at > 0 and (time.monotonic() - session_started_at) >= 20.0:
+                            attempt = 0
+                        session_started_at = 0.0
                         attempt += 1
                         PRIVATE_WS_RECONNECT_TOTAL.labels(
                             exchange=account.exchange,
@@ -961,6 +974,9 @@ class PrivateStreamPoolManager:
                             30.0,
                             self._reconnect_base * (2 ** min(attempt - 1, 6)),
                         )
+                        if isinstance(exc, ExchangeMaintenanceError):
+                            # 地区限制(451)或交易所维护退避放大至 120s~300s，避免高频重连拖垮事件循环
+                            delay = min(300.0, max(delay, 120.0 * min(attempt, 3)))
                         logger.warning(
                             "private_stream_reconnecting",
                             account_id=acc_id,
@@ -969,7 +985,15 @@ class PrivateStreamPoolManager:
                             delay_seconds=delay,
                             error_type=type(exc).__name__,
                         )
-                        await asyncio.sleep(delay)
+                        # 分段休眠并在休眠期间保持分布式锁心跳，防止长退避期间锁过期被误判丢锁
+                        slept = 0.0
+                        step_sleep = max(1.0, min(5.0, self._lock_ttl / 4.0))
+                        while slept < delay and not stop_event.is_set():
+                            chunk = min(step_sleep, delay - slept)
+                            await asyncio.sleep(chunk)
+                            slept += chunk
+                            if not await lock.refresh():
+                                await lock.acquire()
         finally:
             self._account_adapters.pop(acc_id, None)
             if not stop_event.is_set():
@@ -1021,10 +1045,16 @@ class PrivateStreamPoolManager:
                     return
                 raise
 
-        async def _reconcile_and_lock_loop() -> None:
+        async def _lock_heartbeat_loop() -> None:
             lock_refresh_interval = max(1.0, self._lock_ttl / 3.0)
+            while not stop_event.is_set() and not local_stop.is_set():
+                await asyncio.sleep(lock_refresh_interval)
+                if not await lock.refresh():
+                    raise ConnectionError("lost_redis_distributed_lock")
+
+        async def _reconcile_and_lock_loop() -> None:
             step_interval = min(
-                lock_refresh_interval,
+                max(1.0, self._lock_ttl / 3.0),
                 self._reconcile_interval,
                 self._wallet_scan_interval,
             )
@@ -1033,8 +1063,6 @@ class PrivateStreamPoolManager:
             elapsed_since_bills = 0.0
             while not stop_event.is_set() and not local_stop.is_set():
                 await asyncio.sleep(step_interval)
-                if not await lock.refresh():
-                    raise ConnectionError("lost_redis_distributed_lock")
                 elapsed_since_reconcile += step_interval
                 elapsed_since_wallet_scan += step_interval
                 elapsed_since_bills += step_interval
@@ -1051,6 +1079,7 @@ class PrivateStreamPoolManager:
                     await self.reconcile_account_once(account, adapter)
 
         tasks = [asyncio.create_task(_stream_reader(c)) for c in ws_clients]
+        tasks.append(asyncio.create_task(_lock_heartbeat_loop()))
         tasks.append(asyncio.create_task(_reconcile_and_lock_loop()))
         try:
             done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
