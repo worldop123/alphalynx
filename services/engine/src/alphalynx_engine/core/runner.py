@@ -63,6 +63,7 @@ from alphalynx_engine.ssot import (
     detect_bot_external_conflicts,
     fetch_account_bills_compat,
     fetch_all_open_orders_compat,
+    normalize_fee_to_usdt,
     symbol_match_key,
 )
 from alphalynx_engine.core.registry import StrategyRegistry, get_strategy_registry
@@ -982,6 +983,8 @@ class BotWorkerManager:
                         )
 
                 # 2. 仅依据所属机器人订单的真实成交与费用归因更新 BotPnlTracker
+                matching_trades: list[tuple[Any, str]] = []
+                seen_tr_ids_batch: set[str] = set()
                 for tr in ex_trades:
                     if symbol_match_key(tr.symbol) not in tracked_keys:
                         continue
@@ -998,6 +1001,146 @@ class BotWorkerManager:
                         continue
                     if attr.bot_id != bot_id and tr.order_id not in all_bot_order_ids:
                         continue
+                    if tr.trade_id and tr.trade_id in seen_tr_ids_batch:
+                        continue
+                    if tr.trade_id:
+                        seen_tr_ids_batch.add(tr.trade_id)
+                    matching_trades.append((tr, raw_cid))
+
+                trades_by_order: dict[str, list[tuple[Any, str]]] = {}
+                for tr, raw_cid in matching_trades:
+                    if tr.order_id:
+                        trades_by_order.setdefault(tr.order_id, []).append((tr, raw_cid))
+
+                handled_prov_orders: set[str] = set()
+                defer_prov_orders: set[str] = set()
+                for ord_id, grp in trades_by_order.items():
+                    provisional_fill = await session.scalar(
+                        select(BotFill).where(
+                            BotFill.bot_id == runtime.bot.id,
+                            BotFill.exchange_trade_id == f"ordfill:{ord_id}",
+                        )
+                    )
+                    if provisional_fill is None:
+                        continue
+                    prov_amt = provisional_fill.amount or ZERO
+                    sum_grp_amt = sum((t.amount * _ct_mult(t.symbol) for t, _ in grp), ZERO)
+                    if sum_grp_amt + Decimal("1e-8") < prov_amt:
+                        defer_prov_orders.add(ord_id)
+                        continue
+                    handled_prov_orders.add(ord_id)
+                    t0, _cid0 = grp[0]
+                    t0_base = t0.amount * _ct_mult(t0.symbol)
+                    old_prov_fee = provisional_fill.fee or ZERO
+                    old_prov_fee_ccy = provisional_fill.fee_currency or "USDT"
+                    old_prov_rpnl = provisional_fill.realized_pnl or ZERO
+                    has_ex_rpnl = any(
+                        Decimal(str((t.raw or {}).get("realizedPnl") or "0")) != ZERO for t, _ in grp
+                    )
+                    t0_rpnl = (
+                        Decimal(str((t0.raw or {}).get("realizedPnl") or "0"))
+                        if has_ex_rpnl
+                        else (
+                            (old_prov_rpnl * t0_base / sum_grp_amt)
+                            if sum_grp_amt > ZERO
+                            else old_prov_rpnl
+                        )
+                    )
+                    provisional_fill.exchange_trade_id = t0.trade_id
+                    provisional_fill.amount = t0_base
+                    provisional_fill.price = t0.price
+                    if t0.fee > ZERO:
+                        provisional_fill.fee = t0.fee
+                    if t0.fee_currency:
+                        provisional_fill.fee_currency = t0.fee_currency
+                    provisional_fill.realized_pnl = t0_rpnl
+                    provisional_fill.executed_at = t0.timestamp
+                    runtime.pnl_tracker._seen_trade_ids.add(t0.trade_id)
+
+                    total_real_fee_usdt = sum(
+                        (
+                            normalize_fee_to_usdt(
+                                t.fee, t.fee_currency, runtime.pnl_tracker.asset_prices_usdt
+                            )
+                            for t, _ in grp
+                        ),
+                        ZERO,
+                    )
+                    old_fee_usdt = normalize_fee_to_usdt(
+                        old_prov_fee,
+                        old_prov_fee_ccy,
+                        runtime.pnl_tracker.asset_prices_usdt,
+                    )
+                    if total_real_fee_usdt > old_fee_usdt:
+                        runtime.pnl_tracker.total_fees += total_real_fee_usdt - old_fee_usdt
+
+                    for sub_t, _sub_cid in grp[1:]:
+                        existing_sub = await session.scalar(
+                            select(BotFill).where(
+                                BotFill.bot_id == runtime.bot.id,
+                                BotFill.exchange_trade_id == sub_t.trade_id,
+                            )
+                        )
+                        if existing_sub is None:
+                            sub_base = sub_t.amount * _ct_mult(sub_t.symbol)
+                            sub_rpnl = (
+                                Decimal(str((sub_t.raw or {}).get("realizedPnl") or "0"))
+                                if has_ex_rpnl
+                                else (
+                                    (old_prov_rpnl * sub_base / sum_grp_amt)
+                                    if sum_grp_amt > ZERO
+                                    else ZERO
+                                )
+                            )
+                            session.add(
+                                BotFill(
+                                    tenant_id=runtime.bot.tenant_id,
+                                    user_id=runtime.bot.user_id,
+                                    order_id=provisional_fill.order_id,
+                                    bot_id=runtime.bot.id,
+                                    exchange_trade_id=sub_t.trade_id,
+                                    exchange=runtime.bot.exchange,
+                                    symbol=sub_t.symbol,
+                                    side=sub_t.side.value,
+                                    price=sub_t.price,
+                                    amount=sub_base,
+                                    fee=sub_t.fee,
+                                    fee_currency=sub_t.fee_currency,
+                                    realized_pnl=sub_rpnl,
+                                    funding_fee=ZERO,
+                                    executed_at=sub_t.timestamp,
+                                )
+                            )
+                        runtime.pnl_tracker._seen_trade_ids.add(sub_t.trade_id)
+
+                    excess_qty = sum_grp_amt - prov_amt
+                    if excess_qty > Decimal("1e-8") and sum_grp_amt > ZERO:
+                        avg_px = (
+                            sum(((t.amount * _ct_mult(t.symbol)) * t.price for t, _ in grp), ZERO)
+                            / sum_grp_amt
+                        )
+                        runtime.pnl_tracker.apply_fill(
+                            FillEvent(
+                                trade_id="",
+                                order_id="",
+                                client_order_id=None,
+                                symbol=t0.symbol,
+                                side=t0.side,
+                                price=avg_px,
+                                amount=excess_qty,
+                                fee=ZERO,
+                                fee_currency=t0.fee_currency,
+                                realized_pnl=ZERO,
+                                ts_ms=to_utc_ms(t0.timestamp),
+                            )
+                        )
+                    await session.flush()
+
+                for tr, raw_cid in matching_trades:
+                    if tr.order_id and (
+                        tr.order_id in handled_prov_orders or tr.order_id in defer_prov_orders
+                    ):
+                        continue
                     existing_fill = await session.scalar(
                         select(BotFill).where(
                             BotFill.bot_id == runtime.bot.id,
@@ -1005,25 +1148,6 @@ class BotWorkerManager:
                         )
                     )
                     if existing_fill is not None:
-                        runtime.pnl_tracker._seen_trade_ids.add(tr.trade_id)
-                        continue
-                    provisional_fill = (
-                        await session.scalar(
-                            select(BotFill).where(
-                                BotFill.bot_id == runtime.bot.id,
-                                BotFill.exchange_trade_id == f"ordfill:{tr.order_id}",
-                            )
-                        )
-                        if tr.order_id
-                        else None
-                    )
-                    if provisional_fill is not None:
-                        # 原地将确定性占位符升级为真实 trade_id，禁止双倍记录同一笔成交
-                        provisional_fill.exchange_trade_id = tr.trade_id
-                        if tr.fee > ZERO:
-                            provisional_fill.fee = tr.fee
-                            if tr.fee_currency:
-                                provisional_fill.fee_currency = tr.fee_currency
                         runtime.pnl_tracker._seen_trade_ids.add(tr.trade_id)
                         continue
                     fills_recovered += 1

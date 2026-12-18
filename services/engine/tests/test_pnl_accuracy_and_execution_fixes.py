@@ -802,6 +802,143 @@ async def test_reconcile_upgrades_provisional_ordfill_without_duplicating_db_fil
     await engine.dispose()
 
 
+@pytest.mark.asyncio
+async def test_reconcile_splits_provisional_ordfill_across_multiple_subfills_without_double_count() -> None:
+    """多笔分批成交的 ordfill:{order_id} 占位记录在对账拆分为真实子成交时严禁重复加倍持仓。"""
+    from datetime import UTC, datetime
+    from alphalynx_engine.exchanges.types import TradeFill
+    from alphalynx_shared.db.base import Base
+    from alphalynx_shared.db.models import Bot, BotFill, Tenant, User
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    sf = async_sessionmaker(engine, expire_on_commit=False)
+
+    t_id, u_id, bot_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    ts = datetime.now(UTC)
+    async with sf() as s, s.begin():
+        s.add(Tenant(id=t_id, slug=f"t-{t_id.hex[:6]}", name="T"))
+        s.add(User(id=u_id, tenant_id=t_id, email=f"u-{u_id.hex[:6]}@ex.com", display_name="Test", password_hash="x"))
+        bot = Bot(
+            id=bot_id,
+            tenant_id=t_id,
+            user_id=u_id,
+            credential_id=uuid.uuid4(),
+            profile_id=uuid.uuid4(),
+            exchange_account_id=uuid.uuid4(),
+            name="XRP-MultiFill",
+            exchange="okx",
+            environment="live",
+            market_type="linear_perp",
+            symbol="XRP/USDT:USDT",
+            symbols_json=["XRP/USDT:USDT"],
+            strategy_code="unit_dummy_bot",
+            trading_mode="aggressive",
+            status=BotStatus.RUNNING.value,
+            allocated_equity_usdt=Decimal("10"),
+            current_equity_usdt=Decimal("10"),
+            peak_equity_usdt=Decimal("10"),
+        )
+        s.add(bot)
+        # 模拟先开 -18 空单，再用 18 张 buy 市价平仓（写入 ordfill 占位 amount=18）
+        s.add(
+            BotFill(
+                tenant_id=t_id,
+                user_id=u_id,
+                bot_id=bot_id,
+                exchange_trade_id="open-short-18",
+                exchange="okx",
+                symbol="XRP/USDT:USDT",
+                side="sell",
+                price=Decimal("0.7659"),
+                amount=Decimal("18"),
+                fee=Decimal("0.006"),
+                fee_currency="USDT",
+                realized_pnl=Decimal("0"),
+                funding_fee=Decimal("0"),
+                executed_at=ts,
+            )
+        )
+        s.add(
+            BotFill(
+                tenant_id=t_id,
+                user_id=u_id,
+                bot_id=bot_id,
+                exchange_trade_id="ordfill:ex-ord-xrp-close",
+                exchange="okx",
+                symbol="XRP/USDT:USDT",
+                side="buy",
+                price=Decimal("0.7610"),
+                amount=Decimal("18"),
+                fee=Decimal("0"),
+                fee_currency="USDT",
+                realized_pnl=Decimal("0.0882"),
+                funding_fee=Decimal("0"),
+                executed_at=ts,
+            )
+        )
+
+    cid = build_bot_client_order_id(str(bot_id))
+    sub_fills = [
+        TradeFill(
+            trade_id=f"sub-{idx}",
+            order_id="ex-ord-xrp-close",
+            symbol="XRP/USDT:USDT",
+            side=OrderSide.BUY,
+            price=Decimal("0.7610"),
+            amount=qty,
+            cost=qty * Decimal("0.7610"),
+            fee=qty * Decimal("0.00038"),
+            fee_currency="USDT",
+            taker_or_maker="taker",
+            timestamp=ts,
+            raw={"clientOrderId": cid, "tradeId": f"sub-{idx}"},
+        )
+        for idx, qty in enumerate(
+            [Decimal("1"), Decimal("3"), Decimal("6"), Decimal("6"), Decimal("2")],
+            start=1,
+        )
+    ]
+
+    reg = StrategyRegistry()
+    reg.register(_DummyBotStrategy)
+    redis = _FakeRedis()
+    norm = EventNormalizer(
+        bus=RedisEventBus(redis),  # type: ignore[arg-type]
+        seq_tracker=ChannelSequenceTracker(),
+        snapshot_store=AccountStateSnapshotStore(redis),  # type: ignore[arg-type]
+    )
+    mock_adapter = AsyncMock()
+    mock_adapter.fetch_open_orders.return_value = []
+    # 交易所实际净持仓已归 0；若双倍记账就会得出 +17 幽灵多单并触发 pause 冲突！
+    mock_adapter.fetch_positions.return_value = []
+    mock_adapter.fetch_account_bills.return_value = []
+    mock_adapter.fetch_my_trades.return_value = sub_fills
+
+    mgr = BotWorkerManager(
+        worker_id="w-multifill",
+        redis_client=redis,  # type: ignore[arg-type]
+        session_factory=sf,
+        registry=reg,
+        normalizer=norm,
+        adapter_override=mock_adapter,
+    )
+    rt = await mgr.start_bot(bot, policy=RiskPolicy.from_mode(TradingMode.AGGRESSIVE))
+    assert rt.bot.status == BotStatus.RUNNING.value
+    pos_book = rt.pnl_tracker.positions.get("XRP/USDT:USDT")
+    assert (pos_book.signed_qty if pos_book is not None else Decimal("0")) == Decimal("0")
+    async with sf() as s:
+        rows = (await s.scalars(select(BotFill).where(BotFill.bot_id == bot_id))).all()
+        buy_rows = [r for r in rows if r.side == "buy"]
+        assert len(buy_rows) == 5
+        assert sum((r.amount for r in buy_rows), Decimal("0")) == Decimal("18")
+        assert abs(sum((r.realized_pnl for r in buy_rows), Decimal("0")) - Decimal("0.0882")) < Decimal("1e-6")
+    await engine.dispose()
+
+
 def test_causal_trend_filter_and_effective_gate() -> None:
     """强上涨突破禁止盲目做空摸顶，强下跌禁止接飞刀，过低噪声阈值被抬升。"""
     from alphalynx_engine.quant.moe_model import compute_effective_gate, passes_causal_trend_filter
