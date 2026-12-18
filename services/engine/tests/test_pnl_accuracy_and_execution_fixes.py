@@ -938,6 +938,59 @@ async def test_reconcile_splits_provisional_ordfill_across_multiple_subfills_wit
         assert abs(sum((r.realized_pnl for r in buy_rows), Decimal("0")) - Decimal("0.0882")) < Decimal("1e-6")
     await engine.dispose()
 
+    # 回归验证：重启回放两条同毫秒/同价/同数量(如 6+6 XRP)、不同 exchange_trade_id 的真实子成交，严禁被误去重丢单
+    eng2 = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with eng2.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    sf2 = async_sessionmaker(eng2, expire_on_commit=False)
+    t2, u2, b2 = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    async with sf2() as s, s.begin():
+        s.add(Tenant(id=t2, slug=f"t-{t2.hex[:6]}", name="T2"))
+        s.add(User(id=u2, tenant_id=t2, email=f"u-{u2.hex[:6]}@ex.com", display_name="T2", password_hash="x"))
+        bot2 = Bot(
+            id=b2,
+            tenant_id=t2,
+            user_id=u2,
+            credential_id=uuid.uuid4(),
+            profile_id=uuid.uuid4(),
+            exchange_account_id=uuid.uuid4(),
+            name="XRP-SameMsSubfill",
+            exchange="okx",
+            environment="live",
+            market_type="linear_perp",
+            symbol="XRP/USDT:USDT",
+            symbols_json=["XRP/USDT:USDT"],
+            strategy_code="unit_dummy_bot",
+            trading_mode="aggressive",
+            status=BotStatus.RUNNING.value,
+            allocated_equity_usdt=Decimal("10"),
+            current_equity_usdt=Decimal("10"),
+            peak_equity_usdt=Decimal("10"),
+        )
+        s.add(bot2)
+        s.add(BotFill(tenant_id=t2, user_id=u2, bot_id=b2, exchange_trade_id="t-sell-12", exchange="okx", symbol="XRP/USDT:USDT", side="sell", price=Decimal("0.7659"), amount=Decimal("12"), fee=Decimal("0.004"), fee_currency="USDT", realized_pnl=Decimal("0"), funding_fee=Decimal("0"), executed_at=ts))
+        s.add(BotFill(tenant_id=t2, user_id=u2, bot_id=b2, exchange_trade_id="t-buy-6a", exchange="okx", symbol="XRP/USDT:USDT", side="buy", price=Decimal("0.7610"), amount=Decimal("6"), fee=Decimal("0.002"), fee_currency="USDT", realized_pnl=Decimal("0"), funding_fee=Decimal("0"), executed_at=ts))
+        s.add(BotFill(tenant_id=t2, user_id=u2, bot_id=b2, exchange_trade_id="t-buy-6b", exchange="okx", symbol="XRP/USDT:USDT", side="buy", price=Decimal("0.7610"), amount=Decimal("6"), fee=Decimal("0.002"), fee_currency="USDT", realized_pnl=Decimal("0"), funding_fee=Decimal("0"), executed_at=ts))
+
+    m2 = AsyncMock()
+    m2.fetch_open_orders.return_value = []
+    m2.fetch_positions.return_value = []
+    m2.fetch_account_bills.return_value = []
+    m2.fetch_my_trades.return_value = []
+    mgr2 = BotWorkerManager(
+        worker_id="w-samems",
+        redis_client=redis,  # type: ignore[arg-type]
+        session_factory=sf2,
+        registry=reg,
+        normalizer=norm,
+        adapter_override=m2,
+    )
+    rt2 = await mgr2.start_bot(bot2, policy=RiskPolicy.from_mode(TradingMode.AGGRESSIVE))
+    assert rt2.bot.status == BotStatus.RUNNING.value
+    pb2 = rt2.pnl_tracker.positions.get("XRP/USDT:USDT")
+    assert (pb2.signed_qty if pb2 is not None else Decimal("0")) == Decimal("0")
+    await eng2.dispose()
+
 
 def test_causal_trend_filter_and_effective_gate() -> None:
     """强上涨突破禁止盲目做空摸顶，强下跌禁止接飞刀，过低噪声阈值被抬升。"""

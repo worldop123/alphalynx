@@ -1807,7 +1807,20 @@ class BotWorkerManager:
                             cutoff_ms = int(
                                 (bot.strategy_state_json or {}).get("_reconciled_fills_before_ms") or 0
                             )
-                            seen_sig: set[tuple[str, str, str, str, int]] = set()
+                            real_sigs = {
+                                (
+                                    hf.symbol,
+                                    hf.side,
+                                    str(hf.price),
+                                    str(hf.amount),
+                                    to_utc_ms(hf.executed_at),
+                                )
+                                for hf in hist_fills
+                                if hf.exchange_trade_id
+                                and not str(hf.exchange_trade_id).startswith("ordfill:")
+                                and (cutoff_ms <= 0 or to_utc_ms(hf.executed_at) > cutoff_ms)
+                            }
+                            seen_empty_sigs: set[tuple[str, str, str, str, int]] = set()
                             for hf in hist_fills:
                                 hf_ts_ms = to_utc_ms(hf.executed_at)
                                 if cutoff_ms > 0 and hf_ts_ms <= cutoff_ms:
@@ -1817,16 +1830,20 @@ class BotWorkerManager:
                                     hf.side,
                                     str(hf.price),
                                     str(hf.amount),
-                                    to_utc_ms(hf.executed_at),
+                                    hf_ts_ms,
                                 )
                                 tid = str(hf.exchange_trade_id or "")
-                                if tid.startswith("ordfill:") and sig in seen_sig:
-                                    pnl_tracker._seen_trade_ids.add(tid)
-                                    continue
-                                if not tid.startswith("ordfill:") and sig in seen_sig:
-                                    pnl_tracker._seen_trade_ids.add(tid)
-                                    continue
-                                seen_sig.add(sig)
+                                if tid.startswith("ordfill:"):
+                                    if sig in real_sigs or tid in pnl_tracker._seen_trade_ids:
+                                        pnl_tracker._seen_trade_ids.add(tid)
+                                        continue
+                                elif tid:
+                                    if tid in pnl_tracker._seen_trade_ids:
+                                        continue
+                                else:
+                                    if sig in seen_empty_sigs:
+                                        continue
+                                    seen_empty_sigs.add(sig)
                                 pnl_tracker.apply_fill(
                                     FillEvent(
                                         trade_id=tid or str(hf.id),
@@ -1839,7 +1856,7 @@ class BotWorkerManager:
                                         fee=hf.fee,
                                         fee_currency=hf.fee_currency,
                                         realized_pnl=hf.realized_pnl,
-                                        ts_ms=to_utc_ms(hf.executed_at),
+                                        ts_ms=hf_ts_ms,
                                     )
                                 )
                             pnl_tracker.realized_pnl = saved_r
