@@ -217,6 +217,7 @@ async def test_multi_position_opens_new_opportunity_when_free_margin_exists() ->
     strat._moe_runtime = None  # noqa: SLF001
     strat._v1_model = LightQuantModel()  # noqa: SLF001
     strat.bind_context(ctx)
+    ctx.set_auxiliary_data("local_moe_live_ready", True)
 
     # 构造先横盘蓄势后放量强势突破的 DOGE K线
     for i in range(40):
@@ -432,6 +433,7 @@ async def test_open_order_guard_blocks_duplicate_entry_and_clamps_policy_leverag
     strat._moe_runtime = None  # noqa: SLF001
     strat._v1_model = LightQuantModel()  # noqa: SLF001
     strat.bind_context(ctx)
+    ctx.set_auxiliary_data("local_moe_live_ready", True)
 
     for i in range(40):
         base = 0.040 if i < 24 else 0.040 * (1.015 ** (i - 23))
@@ -530,6 +532,7 @@ async def test_live_open_position_consults_deepseek_for_close_and_persists_lwm()
     strat._moe_runtime = None  # noqa: SLF001
     strat._v1_model = LightQuantModel()  # noqa: SLF001
     strat.bind_context(ctx)
+    ctx.set_auxiliary_data("local_moe_live_ready", True)
 
     for i in range(30):
         px = Decimal("1468") - Decimal(str(i)) * Decimal("1.1")
@@ -687,6 +690,7 @@ async def test_anti_chop_er_blocks_sideways_whipsaw_and_sl_reanchors() -> None:
     strat._moe_runtime = None  # noqa: SLF001
     strat._v1_model = LightQuantModel()  # noqa: SLF001
     strat.bind_context(ctx)
+    ctx.set_auxiliary_data("local_moe_live_ready", True)
 
     # 构造来回剧烈锯齿震荡但净位移接近 0 的横盘 K 线
     for i in range(36):
@@ -789,6 +793,118 @@ async def test_anti_chop_er_blocks_sideways_whipsaw_and_sl_reanchors() -> None:
     assert out.approved is True
     assert out.risk_result.adjusted_intent is not None
     assert out.risk_result.adjusted_intent.stop_loss_price < Decimal("0.0458")
+
+
+@pytest.mark.asyncio
+async def test_3bar_spike_exhaustion_blocks_chasing_and_respects_single_pos() -> None:
+    """近3根K线已脉冲急涨超 2.2% 时主动防追高；同时 10U 小资金配置 max_concurrent_positions=1 时必须严格生效。"""
+    submitted: list[object] = []
+
+    async def _submit(intent: object) -> object:
+        submitted.append(intent)
+        return None
+
+    ctx = CoreStrategyContext(
+        bot_id=str(uuid.uuid4()),
+        tenant_id=str(uuid.uuid4()),
+        user_id=str(uuid.uuid4()),
+        credential_id=str(uuid.uuid4()),
+        exchange=ExchangeId.OKX,
+        environment=AccountEnvironment.LIVE,
+        market_type=MarketType.LINEAR_PERP,
+        symbols=["SOL/USDT:USDT"],
+        strategy_key="ai_autopilot_trader",
+        allocated_capital=Decimal("9"),
+        leverage=Decimal("5"),
+        submit_order_fn=_submit,
+    )
+    from alphalynx_engine.quant.lightweight_model import LightQuantModel
+
+    strat = AiAutopilotTraderStrategy(
+        {
+            "max_concurrent_positions": 1,
+            "entry_prob_threshold": "0.51",
+            "min_signal_score": "3.0",
+            "min_expected_edge_bps": "3.0",
+            "require_deepseek_for_live": False,
+        }
+    )
+    strat._moe_runtime = None  # noqa: SLF001
+    strat._v1_model = LightQuantModel()  # noqa: SLF001
+    strat.bind_context(ctx)
+    ctx.set_auxiliary_data("local_moe_live_ready", True)
+
+    # 30 根平稳上涨 + 末3根暴拉 +4% 制造脉冲末端
+    for i in range(33):
+        px = Decimal("50.0") + Decimal(str(i * 0.05))
+        if i >= 30:
+            px = Decimal("51.5") + Decimal(str((i - 29) * 0.8))
+        ctx.ingest_bar(
+            BarEvent(
+                exchange="okx",
+                symbol="SOL/USDT:USDT",
+                timeframe="15m",
+                open_time_ms=1700000000000 + i * 900_000,
+                open=px,
+                high=px * Decimal("1.002"),
+                low=px * Decimal("0.998"),
+                close=px,
+                volume=Decimal("10000"),
+                is_closed=True,
+            )
+        )
+    await strat.on_bar(ctx.get_klines("SOL/USDT:USDT", limit=1)[-1])
+    assert submitted == []
+    assert "防脉冲追高" in str(strat._reflection.get("last_thought_zh"))  # noqa: SLF001
+
+    # 已持 1 仓 (ETH) 时，max_concurrent_positions=1 的 9U 账户禁止再开第 2 仓
+    ctx2 = CoreStrategyContext(
+        bot_id=str(uuid.uuid4()),
+        tenant_id=str(uuid.uuid4()),
+        user_id=str(uuid.uuid4()),
+        credential_id=str(uuid.uuid4()),
+        exchange=ExchangeId.OKX,
+        environment=AccountEnvironment.DEMO,
+        market_type=MarketType.LINEAR_PERP,
+        symbols=["SOL/USDT:USDT", "ETH/USDT:USDT"],
+        strategy_key="ai_autopilot_trader",
+        allocated_capital=Decimal("9"),
+        leverage=Decimal("5"),
+        submit_order_fn=_submit,
+    )
+    strat2 = AiAutopilotTraderStrategy(
+        {
+            "max_concurrent_positions": 1,
+            "entry_prob_threshold": "0.51",
+            "min_signal_score": "3.0",
+            "min_expected_edge_bps": "3.0",
+        }
+    )
+    strat2._moe_runtime = None  # noqa: SLF001
+    strat2._v1_model = LightQuantModel()  # noqa: SLF001
+    strat2.bind_context(ctx2)
+    ctx2.sync_account_state(positions={"ETH/USDT:USDT": Decimal("0.02")}, avg_entry_prices={"ETH/USDT:USDT": Decimal("1450")})
+    for i in range(40):
+        base = 50.0 if i < 20 else 50.0 * (1.011 ** (i - 19))
+        px = Decimal(f"{base:.4f}")
+        vol = 2000 + max(0, i - 19) * 1500
+        ctx2.ingest_bar(
+            BarEvent(
+                exchange="okx",
+                symbol="SOL/USDT:USDT",
+                timeframe="15m",
+                open_time_ms=1700050000000 + i * 900_000,
+                open=px * Decimal("0.995"),
+                high=px * Decimal("1.006"),
+                low=px * Decimal("0.992"),
+                close=px,
+                volume=Decimal(str(vol)),
+                is_closed=True,
+            )
+        )
+    await strat2.on_bar(ctx2.get_klines("SOL/USDT:USDT", limit=1)[-1])
+    assert submitted == []
+    assert "(1/1)" in str(strat2._reflection.get("last_thought_zh"))  # noqa: SLF001
 
 
 

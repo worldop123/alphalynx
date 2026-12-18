@@ -542,3 +542,12 @@ async def test_ccxt_adapter_fetch_order_book_and_max_3_entry_chases() -> None:
     assert chased_4 == 1
     assert len(created_requests) == 1  # No new order placed!
 
+    # 开启防追高杀跌偏移上限 max_entry_chase_drift_pct=0.25 时，行情已下跌 -1.5% 的卖单直接撤单放弃，绝不杀跌开空
+    rt.bot.strategy_params = {"stop_loss_pct": "2.8", "max_entry_chase_drift_pct": "0.25"}
+    rt._order_chase_counts.clear()  # noqa: SLF001
+    cancelled_before = len(cancelled_ids)
+    chased_guard = await mgr._chase_stale_bot_orders(rt, [eo])  # noqa: SLF001
+    assert chased_guard == 1
+    assert len(cancelled_ids) == cancelled_before + 1
+    assert len(created_requests) == 1  # 严禁在杀跌地板价重挂新卖单!
+

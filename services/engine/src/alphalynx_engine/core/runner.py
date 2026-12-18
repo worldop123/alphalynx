@@ -1530,13 +1530,18 @@ class BotWorkerManager:
                         if row is not None:
                             row.status = "canceled"
 
+            sp = runtime.bot.strategy_params or {}
+            max_entry_chases = 3
+            if sp.get("max_entry_chases") is not None:
+                with contextlib.suppress(Exception):
+                    max_entry_chases = max(1, int(sp.get("max_entry_chases")))
             chase_n = runtime._order_chase_counts.get(eo.symbol, 0) + 1
-            # 开仓限价/Post-Only 最多追价 3 次（~3分钟）；超时仍未成交说明窗口已过，自动撤单释放保证金等下次机会
-            if not eo.reduce_only and chase_n > 3:
+            # 开仓限价/Post-Only 超过最大追价次数自动撤单释放保证金等下次机会
+            if not eo.reduce_only and chase_n > max_entry_chases:
                 runtime._order_chase_counts.pop(eo.symbol, None)
                 await runtime._write_log(
                     "INFO",
-                    f"[{eo.symbol}] 入场委托追价 3 次仍未成交，已自动撤单释放保证金，等待下一轮优质信号",
+                    f"[{eo.symbol}] 入场委托追价 {max_entry_chases} 次仍未成交，已自动撤单释放保证金，等待下一轮优质信号",
                 )
                 chased += 1
                 continue
@@ -1577,8 +1582,24 @@ class BotWorkerManager:
             if ref_px <= ZERO:
                 continue
 
+            raw_drift_pct = sp.get("max_entry_chase_drift_pct")
+            if not eo.reduce_only and raw_drift_pct is not None and eo.price is not None and eo.price > ZERO:
+                drift_ratio = ZERO
+                with contextlib.suppress(Exception):
+                    drift_ratio = max(ZERO, to_decimal(raw_drift_pct)) / HUNDRED
+                if drift_ratio > ZERO:
+                    adverse_buy = eo.side == OrderSide.BUY and ref_px > eo.price * (ONE + drift_ratio)
+                    adverse_sell = eo.side == OrderSide.SELL and ref_px < eo.price * (ONE - drift_ratio)
+                    if adverse_buy or adverse_sell:
+                        runtime._order_chase_counts.pop(eo.symbol, None)
+                        await runtime._write_log(
+                            "INFO",
+                            f"[{eo.symbol}] 盘口已偏离信号挂单价 {eo.price} -> {ref_px} (超追价上限 {raw_drift_pct}%)，防追高杀跌已撤单放弃本次入场",
+                        )
+                        chased += 1
+                        continue
+
             mkt_type = MarketType(str(runtime.bot.market_type or "linear_perp").lower())
-            sp = runtime.bot.strategy_params or {}
             raw_sl_pct = sp.get("stop_loss_pct") if sp.get("stop_loss_pct") is not None else sp.get("probe_stop_loss_pct")
             sl_pct = Decimal("2.5")
             if raw_sl_pct is not None:

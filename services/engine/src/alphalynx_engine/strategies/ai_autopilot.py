@@ -633,13 +633,16 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
                         self._hold_bars_by_symbol[event.symbol] = 0
                         self._cooldown_until_bar[event.symbol] = bar_idx + self.params.cooldown_bars
                         return
-            # 3. 实盘持仓同步咨询 DeepSeek 是否应该收割落袋（CLOSE）
+            # 3. 实盘持仓同步咨询 DeepSeek 是否应该收割落袋（CLOSE），防 +0.3%/-0.7% 微利/噪音反复换手
             local_live_ready_pos = bool(self.ctx.get_auxiliary_data("local_moe_live_ready", False))
             if (
                 is_live_env
                 and (self.params.require_deepseek_for_live or not local_live_ready_pos)
                 and event.is_closed
-                and (cur_roi >= Decimal("0.006") or held >= max(2, eff_min_hold))
+                and (
+                    cur_roi >= Decimal("0.012")
+                    or (held >= max(3, eff_min_hold) and cur_roi <= Decimal("-0.015"))
+                )
             ):
                 ds_client = self.ctx.get_auxiliary_data("deepseek_live_client")
                 ds_hold_dec = await self._ask_deepseek_live_decision(
@@ -663,7 +666,7 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
                     h_reason = str(ds_hold_dec.get("reason_zh") or "")
                     rev_act = (cur_pos > ZERO and h_act == "SELL") or (cur_pos < ZERO and h_act == "BUY")
                     if (h_act == "CLOSE" or rev_act) and h_conf >= float(self.params.deepseek_min_confidence):
-                        if cur_roi >= Decimal("0.003") or rev_act or cur_roi <= Decimal("-0.007"):
+                        if cur_roi >= Decimal("0.010") or cur_roi <= Decimal("-0.015"):
                             self._reflection["last_thought_zh"] = (
                                 f"{event.symbol} DeepSeek 主决策建议平仓({h_act} 置信{h_conf:.2f} 浮盈{float(cur_roi)*100:+.2f}%)：{h_reason}"
                             )
@@ -676,10 +679,14 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
         use_deepseek_primary = is_live_env and (
             self.params.require_deepseek_for_live or not local_live_ready
         )
-        # 实盘由 DeepSeek 主决策，预过滤采用温和固定上限（避免被本地模型过严门禁卡死导致信号送不到 DeepSeek）
-        pre_sig = min(5.5, max(4.0, min_sig * 0.45)) if use_deepseek_primary else min_sig
-        pre_edge = min(6.0, max(4.5, float(self.params.min_expected_edge_bps) * 0.40)) if use_deepseek_primary else min_edge_bps
-        pre_prob = max(0.505, prob_th - 0.045) if use_deepseek_primary else prob_th
+        # 实盘由 DeepSeek 主决策，预过滤保留合理质量底线防止低边际信号送去频繁换手
+        pre_sig = min(7.5, max(5.0, min_sig * 0.70)) if use_deepseek_primary else min_sig
+        pre_edge = (
+            min(9.5, max(6.0, float(self.params.min_expected_edge_bps) * 0.65))
+            if use_deepseek_primary
+            else min_edge_bps
+        )
+        pre_prob = max(0.515, prob_th - 0.03) if use_deepseek_primary else prob_th
 
         if cur_pos != ZERO:
             return
@@ -699,14 +706,32 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
             return
         if bar_idx <= self._cooldown_until_bar.get(event.symbol, -1):
             return
-        # 防往返震荡磨损门禁（Kaufman Efficiency Ratio）：近12根K线净位移占总路径不足24%属典型来回拉锯盘，禁止新开方向单
-        if len(closes) >= 13 and sig_abs < 28.0:
+        # 防往返震荡磨损门禁（Kaufman Efficiency Ratio）：近12根K线净位移占总路径不足24%属典型来回拉锯盘，禁止脉冲假突破开仓
+        if len(closes) >= 13:
             net_move = abs(closes[-1] - closes[-13])
             path_sum = sum(abs(closes[i] - closes[i - 1]) for i in range(len(closes) - 12, len(closes)))
             eff_ratio = (net_move / path_sum) if path_sum > 1e-12 else 0.0
             if eff_ratio < 0.24:
                 self._reflection["last_thought_zh"] = (
                     f"{event.symbol} 处于横盘来回拉锯区间(方向效率 {eff_ratio:.2f} < 0.24)，主动空仓避开反复止损磨损。"
+                )
+                return
+        # 防短线脉冲追高杀跌：近3根K线突发脉冲超过 2.2% 且占近12根总位移 >60%（或效率偏低）属脉冲末端，放行平滑稳健趋势
+        if len(closes) >= 13 and closes[-4] > 0 and closes[-13] > 0:
+            move_3bar = (closes[-1] - closes[-4]) / closes[-4]
+            move_12bar_abs = abs((closes[-1] - closes[-13]) / closes[-13])
+            spike_share = (abs(move_3bar) / move_12bar_abs) if move_12bar_abs > 1e-9 else 1.0
+            is_isolated_spike = spike_share > 0.60 or (
+                (abs(closes[-1] - closes[-13]) / max(1e-12, sum(abs(closes[i] - closes[i - 1]) for i in range(len(closes) - 12, len(closes))))) < 0.55
+            )
+            if pred.signal_score > 0 and move_3bar > 0.022 and is_isolated_spike:
+                self._reflection["last_thought_zh"] = (
+                    f"{event.symbol} 近3根K线突发急涨 {move_3bar*100:+.2f}%（占比 {spike_share*100:.0f}%），防脉冲追高主动等回踩。"
+                )
+                return
+            if pred.signal_score < 0 and move_3bar < -0.022 and is_isolated_spike:
+                self._reflection["last_thought_zh"] = (
+                    f"{event.symbol} 近3根K线突发急跌 {move_3bar*100:+.2f}%（占比 {spike_share*100:.0f}%），防杀跌在地板空仓观望。"
                 )
                 return
 
@@ -722,8 +747,8 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
                 (want_dir_long and (not local_live_ready or adjusted_prob_up >= pre_prob) and passes_causal_trend_filter(closes, is_long=True))
                 or (want_dir_short and (not local_live_ready or (1.0 - adjusted_prob_up) >= pre_prob) and passes_causal_trend_filter(closes, is_long=False))
             )
-            # 强信号(|signal| >= 10)直接交由 DeepSeek 主决策，避免被本地短均线滞后误杀
-            if not trend_ok and abs(pred.signal_score) >= max(10.0, pre_sig * 1.8):
+            # 仅极端共识爆发(|signal| >= 75)可豁免短均线滞后，普通 35~70 脉冲必须过趋势一致性过滤
+            if not trend_ok and abs(pred.signal_score) >= 75.0:
                 trend_ok = want_dir_long or want_dir_short
             if not trend_ok:
                 self._reflection["last_thought_zh"] = (
@@ -795,11 +820,7 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
             | set(self.ctx.get_open_order_symbols())
             | {s for s, ts in self._pending_entry_until.items() if ts > time.monotonic()}
         )
-        max_pos_limit = (
-            min(max(2, self.params.max_concurrent_positions), 3)
-            if eff_equity <= Decimal("30")
-            else self.params.max_concurrent_positions
-        )
+        max_pos_limit = max(1, int(self.params.max_concurrent_positions))
         if len(occupied_slots) >= max_pos_limit and event.symbol not in open_positions:
             self._reflection["last_thought_zh"] = (
                 f"{event.symbol} 已达最大并发持仓上限({len(occupied_slots)}/{max_pos_limit})，控制总敞口暂不新增。"
