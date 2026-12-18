@@ -289,7 +289,7 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
                 portfolio_upl += (ppx - pentry) * pqty
         portfolio_dd_hit = (
             self.ctx.equity_usdt > ZERO
-            and (portfolio_upl / self.ctx.equity_usdt) <= Decimal("-0.038")
+            and (portfolio_upl / self.ctx.equity_usdt) <= Decimal("-0.055")
         )
 
         if pos > ZERO:
@@ -297,19 +297,19 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
             self._hwm_by_symbol[symbol] = hwm
             ret = (price - entry) / entry
             gain_hwm = (hwm - entry) / entry
-            # 保本护利盾：实盘 +0.55% / 模拟盘 +0.65%（覆盖双边费率）后回吐立即锁盈平仓
+            # 宽容保本护利盾：浮盈 >= +1.10% 后回吐至 +0.35% 锁盈平仓（让利润先跑起来，不被 0.5% 噪音震出）
             breakeven_shield = (
-                (is_live_env and gain_hwm >= Decimal("0.0055") and ret <= Decimal("0.0022"))
-                or (not is_live_env and gain_hwm >= Decimal("0.0065") and ret <= Decimal("0.0020"))
+                (is_live_env and gain_hwm >= Decimal("0.011") and ret <= Decimal("0.0035"))
+                or (not is_live_env and gain_hwm >= Decimal("0.012") and ret <= Decimal("0.0035"))
             )
-            # 盈利 >= 1.2% 后若利润回撤超过峰值的 35%~40% 或触发移动止盈，立即落袋收割
+            # 盈利 >= 2.0% 后若利润回撤超过峰值的 35%~40% 或触发移动止盈，立即落袋收割
             peak_giveback = (
                 self.params.dynamic_harvest_enabled
-                and gain_hwm >= Decimal("0.012")
+                and gain_hwm >= Decimal("0.020")
                 and ret <= gain_hwm * (Decimal("0.65") if is_live_env else Decimal("0.60"))
             )
-            trail_hit = (gain_hwm >= Decimal("0.015") and price <= hwm * (ONE - dyn_trail)) or peak_giveback
-            port_trim = portfolio_dd_hit and ret <= Decimal("-0.008")
+            trail_hit = (gain_hwm >= Decimal("0.022") and price <= hwm * (ONE - dyn_trail)) or peak_giveback
+            port_trim = portfolio_dd_hit and ret <= Decimal("-0.010")
             if ret <= -sl_ratio or ret >= tp_ratio or trail_hit or breakeven_shield or port_trim:
                 reason_tag = (
                     "保本护利锁盈"
@@ -332,16 +332,16 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
             ret = (entry - price) / entry
             gain_lwm = (entry - lwm) / entry
             breakeven_shield = (
-                (is_live_env and gain_lwm >= Decimal("0.0055") and ret <= Decimal("0.0022"))
-                or (not is_live_env and gain_lwm >= Decimal("0.0065") and ret <= Decimal("0.0020"))
+                (is_live_env and gain_lwm >= Decimal("0.011") and ret <= Decimal("0.0035"))
+                or (not is_live_env and gain_lwm >= Decimal("0.012") and ret <= Decimal("0.0035"))
             )
             peak_giveback = (
                 self.params.dynamic_harvest_enabled
-                and gain_lwm >= Decimal("0.012")
+                and gain_lwm >= Decimal("0.020")
                 and ret <= gain_lwm * (Decimal("0.65") if is_live_env else Decimal("0.60"))
             )
-            trail_hit = (gain_lwm >= Decimal("0.015") and price >= lwm * (ONE + dyn_trail)) or peak_giveback
-            port_trim = portfolio_dd_hit and ret <= Decimal("-0.008")
+            trail_hit = (gain_lwm >= Decimal("0.022") and price >= lwm * (ONE + dyn_trail)) or peak_giveback
+            port_trim = portfolio_dd_hit and ret <= Decimal("-0.010")
             if ret <= -sl_ratio or ret >= tp_ratio or trail_hit or breakeven_shield or port_trim:
                 reason_tag = (
                     "保本护利锁盈"
@@ -609,11 +609,11 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
                     self._hold_bars_by_symbol[event.symbol] = 0
                     self._cooldown_until_bar[event.symbol] = bar_idx + self.params.cooldown_bars
                     return
-                # 2. 动态收割 / 动能衰竭提前跑路
+                # 2. 动态收割 / 动能衰竭（提高盈利门槛至 +0.9%，避免微利频繁换手）
                 if self.params.dynamic_harvest_enabled:
-                    if cur_roi >= Decimal("0.0045") and (
-                        (cur_pos > ZERO and pred.expected_return_bps < 4.0)
-                        or (cur_pos < ZERO and pred.expected_return_bps > -4.0)
+                    if cur_roi >= Decimal("0.009") and (
+                        (cur_pos > ZERO and pred.expected_return_bps < 3.0)
+                        or (cur_pos < ZERO and pred.expected_return_bps > -3.0)
                     ):
                         self._reflection["last_thought_zh"] = (
                             f"{event.symbol} 已有净利 {float(cur_roi)*100:+.2f}% 且预期边际衰减，AI 决定落袋收割"
@@ -622,30 +622,14 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
                         self._hold_bars_by_symbol[event.symbol] = 0
                         self._cooldown_until_bar[event.symbol] = bar_idx + self.params.cooldown_bars
                         return
-                    if cur_roi <= Decimal("-0.008") and (
-                        (cur_pos > ZERO and adjusted_prob_up < 0.47 and pred.signal_score < -6.0)
-                        or (cur_pos < ZERO and adjusted_prob_up > 0.53 and pred.signal_score > 6.0)
+                    if cur_roi <= Decimal("-0.015") and (
+                        (cur_pos > ZERO and adjusted_prob_up < 0.45 and pred.signal_score < -10.0)
+                        or (cur_pos < ZERO and adjusted_prob_up > 0.55 and pred.signal_score > 10.0)
                     ):
                         self._reflection["last_thought_zh"] = (
-                            f"{event.symbol} 逆势浮亏 {float(cur_roi)*100:+.2f}% 且动能恶化，AI 提前跑路止损"
+                            f"{event.symbol} 逆势浮亏 {float(cur_roi)*100:+.2f}% 且信号彻底反转，AI 提前跑路止损"
                         )
                         await self.ctx.close_position(event.symbol, urgent=True, reason="逆势止损")
-                        self._hold_bars_by_symbol[event.symbol] = 0
-                        self._cooldown_until_bar[event.symbol] = bar_idx + self.params.cooldown_bars
-                        return
-                    # 短线结构反转止损：连抬两段/连破两段且浮亏已超 -0.9% 时果断认错，防止多币同方向共振扛单
-                    struct_against = len(closes) >= 5 and (
-                        (cur_pos > ZERO and closes[-1] < closes[-3] < closes[-5])
-                        or (cur_pos < ZERO and closes[-1] > closes[-3] > closes[-5])
-                    )
-                    if (
-                        held >= 2
-                        and ((cur_roi <= Decimal("-0.009") and struct_against) or (held >= 3 and cur_roi <= Decimal("-0.0115") and closes[-1] != closes[-2] and ((cur_pos < ZERO and closes[-1] > closes[-2]) or (cur_pos > ZERO and closes[-1] < closes[-2]))))
-                    ):
-                        self._reflection["last_thought_zh"] = (
-                            f"{event.symbol} 逆势结构转弱(浮亏 {float(cur_roi)*100:+.2f}%，已持 {held} 根K线)，果断剪除亏损单"
-                        )
-                        await self.ctx.close_position(event.symbol, urgent=True, reason="逆势结构转弱止损")
                         self._hold_bars_by_symbol[event.symbol] = 0
                         self._cooldown_until_bar[event.symbol] = bar_idx + self.params.cooldown_bars
                         return
@@ -715,6 +699,16 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
             return
         if bar_idx <= self._cooldown_until_bar.get(event.symbol, -1):
             return
+        # 防往返震荡磨损门禁（Kaufman Efficiency Ratio）：近12根K线净位移占总路径不足24%属典型来回拉锯盘，禁止新开方向单
+        if len(closes) >= 13 and sig_abs < 28.0:
+            net_move = abs(closes[-1] - closes[-13])
+            path_sum = sum(abs(closes[i] - closes[i - 1]) for i in range(len(closes) - 12, len(closes)))
+            eff_ratio = (net_move / path_sum) if path_sum > 1e-12 else 0.0
+            if eff_ratio < 0.24:
+                self._reflection["last_thought_zh"] = (
+                    f"{event.symbol} 处于横盘来回拉锯区间(方向效率 {eff_ratio:.2f} < 0.24)，主动空仓避开反复止损磨损。"
+                )
+                return
 
         ds_action_override: str | None = None
         ds_conf_val: float | None = None
@@ -909,7 +903,7 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
 
         entry_order_type = (
             OrderType.POST_ONLY
-            if (is_live_env and self.params.use_maker_entry and self._ctx is not None)
+            if (self.params.use_maker_entry and self._ctx is not None)
             else OrderType.MARKET
         )
         entry_px = event.close if entry_order_type == OrderType.POST_ONLY else None

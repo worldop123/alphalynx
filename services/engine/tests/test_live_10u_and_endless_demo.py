@@ -73,13 +73,13 @@ async def test_live_breakeven_shield_locks_profit_above_fees() -> None:
     strat = AiAutopilotTraderStrategy({"stop_loss_pct": "1.8", "trailing_stop_pct": "0.8"})
     strat.bind_context(ctx)
 
-    # 1. 上涨至 +0.65%，激活实盘保本护利盾（未平仓）
-    hit1 = await strat._check_risk_exits("SOL/USDT:USDT", Decimal("100.65"), ts_ms=10_000)  # noqa: SLF001
+    # 1. 上涨至 +1.25%（超过抗插针 +1.10% 阈值），激活实盘保本护利盾（未平仓）
+    hit1 = await strat._check_risk_exits("SOL/USDT:USDT", Decimal("101.25"), ts_ms=10_000)  # noqa: SLF001
     assert hit1 is False
     assert closed == []
 
-    # 2. 回吐至 +0.20%，触及 +0.22% 扣费保本线，立即锁定正收益
-    hit2 = await strat._check_risk_exits("SOL/USDT:USDT", Decimal("100.20"), ts_ms=20_000)  # noqa: SLF001
+    # 2. 回吐至 +0.30%，触及 +0.35% 扣费保本线，立即锁定正收益
+    hit2 = await strat._check_risk_exits("SOL/USDT:USDT", Decimal("100.30"), ts_ms=20_000)  # noqa: SLF001
     assert hit2 is True
     assert closed == ["SOL/USDT:USDT"]
 
@@ -654,6 +654,142 @@ async def test_portfolio_drawdown_trim_and_correlated_throttle() -> None:
     hit = await strat._check_risk_exits("LINK/USDT:USDT", Decimal("7.580"), ts_ms=1700000000000)  # noqa: SLF001
     assert hit is True
     assert "LINK/USDT:USDT" in closes_called
+
+
+@pytest.mark.asyncio
+async def test_anti_chop_er_blocks_sideways_whipsaw_and_sl_reanchors() -> None:
+    """横盘拉锯盘 (ER < 0.24) 必须拒绝开仓；智能改价后止损价必须随新挂单价同步缩放重锚。"""
+    submitted: list[object] = []
+
+    async def _submit(intent: object) -> object:
+        submitted.append(intent)
+        return None
+
+    ctx = CoreStrategyContext(
+        bot_id=str(uuid.uuid4()),
+        tenant_id=str(uuid.uuid4()),
+        user_id=str(uuid.uuid4()),
+        credential_id=str(uuid.uuid4()),
+        exchange=ExchangeId.OKX,
+        environment=AccountEnvironment.DEMO,
+        market_type=MarketType.LINEAR_PERP,
+        symbols=["DOGE/USDT:USDT"],
+        strategy_key="ai_autopilot_trader",
+        allocated_capital=Decimal("100"),
+        leverage=Decimal("8"),
+        submit_order_fn=_submit,
+    )
+    from alphalynx_engine.quant.lightweight_model import LightQuantModel
+
+    strat = AiAutopilotTraderStrategy(
+        {"entry_prob_threshold": "0.51", "min_signal_score": "3.0", "min_expected_edge_bps": "3.0"}
+    )
+    strat._moe_runtime = None  # noqa: SLF001
+    strat._v1_model = LightQuantModel()  # noqa: SLF001
+    strat.bind_context(ctx)
+
+    # 构造来回剧烈锯齿震荡但净位移接近 0 的横盘 K 线
+    for i in range(36):
+        px = Decimal("0.0460") if i % 2 == 0 else Decimal("0.0452")
+        ctx.ingest_bar(
+            BarEvent(
+                exchange="okx",
+                symbol="DOGE/USDT:USDT",
+                timeframe="15m",
+                open_time_ms=1700000000000 + i * 900_000,
+                open=px,
+                high=Decimal("0.0461"),
+                low=Decimal("0.0451"),
+                close=px,
+                volume=Decimal("12000"),
+                is_closed=True,
+            )
+        )
+    await strat.on_bar(ctx.get_klines("DOGE/USDT:USDT", limit=1)[-1])
+    assert submitted == []
+    assert "横盘来回拉锯区间" in str(strat._reflection.get("last_thought_zh"))  # noqa: SLF001
+
+    # 验证 execution_gateway 智能改价后止损价重锚（如 DOGE bar_close=0.04697 调价到买一 0.04580）
+    from types import SimpleNamespace
+    from datetime import UTC, datetime
+    from alphalynx_engine.core.execution_gateway import BotExecutionGateway
+    from alphalynx_engine.exchanges.types import OrderInfo
+    from alphalynx_engine.risk.models import AccountRiskSnapshot, OrderIntent, RiskPolicy
+    from alphalynx_engine.risk.shield import LynxShield
+    from alphalynx_shared.enums import OrderSide, OrderType, TradingMode
+
+    placed: list[object] = []
+
+    class _FakeObAdapter:
+        async def load_markets(self):  # noqa: ANN202
+            return {"DOGE/USDT:USDT": SimpleNamespace(contract_size=Decimal("1"), tick_size=Decimal("0.0001"))}
+
+        async def fetch_order_book(self, symbol: str, limit: int = 5):  # noqa: ANN001, ANN202
+            return SimpleNamespace(
+                bids=[SimpleNamespace(price=Decimal("0.0458"), amount=Decimal("1000"))],
+                asks=[SimpleNamespace(price=Decimal("0.0459"), amount=Decimal("1000"))],
+            )
+
+        async def create_order(self, req):  # noqa: ANN001, ANN202
+            placed.append(req)
+            now = datetime.now(UTC)
+            return OrderInfo(
+                order_id="o1",
+                client_order_id=req.client_order_id,
+                symbol=req.symbol,
+                side=req.side,
+                order_type="limit",
+                status="open",
+                amount=req.amount,
+                filled=Decimal("0"),
+                remaining=req.amount,
+                price=req.price,
+                average_price=None,
+                stop_price=None,
+                created_at=now,
+                updated_at=now,
+                raw={},
+            )
+
+    pol = RiskPolicy.from_mode(TradingMode.AGGRESSIVE, allowed_strategies=("ai_autopilot_trader",), max_leverage=Decimal("15"))
+    gw = BotExecutionGateway(
+        shield=LynxShield(signing_secret="test-reanchor-sl-32bytes-valid!"),
+        policy=pol,
+        environment=AccountEnvironment.DEMO,
+        adapter=_FakeObAdapter(),  # type: ignore[arg-type]
+    )
+    intent = OrderIntent(
+        intent_id=uuid.uuid4().hex,
+        tenant_id=str(uuid.uuid4()),
+        user_id=str(uuid.uuid4()),
+        bot_id=str(uuid.uuid4()),
+        credential_id=str(uuid.uuid4()),
+        exchange=ExchangeId.OKX,
+        environment=AccountEnvironment.DEMO,
+        market_type=MarketType.LINEAR_PERP,
+        symbol="DOGE/USDT:USDT",
+        side=OrderSide.BUY,
+        order_type=OrderType.POST_ONLY,
+        quantity=Decimal("1000"),
+        price=Decimal("0.04697"),
+        reference_price=Decimal("0.04697"),
+        stop_loss_price=Decimal("0.04622"),
+        leverage=Decimal("8"),
+        strategy_code="ai_autopilot_trader",
+    )
+    out = await gw.execute_intent(
+        intent,
+        account=AccountRiskSnapshot(
+            current_equity_usdt=Decimal("100"),
+            peak_equity_usdt=Decimal("100"),
+            daily_start_equity_usdt=Decimal("100"),
+            daily_pnl_usdt=Decimal("0"),
+        ),
+    )
+    assert out.approved is True
+    assert out.risk_result.adjusted_intent is not None
+    assert out.risk_result.adjusted_intent.stop_loss_price < Decimal("0.0458")
+
 
 
 

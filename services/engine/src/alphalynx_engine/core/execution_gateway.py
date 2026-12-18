@@ -13,6 +13,7 @@ from alphalynx_shared.enums import (
     AccountEnvironment,
     ExchangeId,
     MarketType,
+    OrderSide,
     OrderStatus,
     OrderType,
 )
@@ -282,11 +283,28 @@ class BotExecutionGateway:
             if smart_dec.adjusted:
                 next_meta = dict(intent.metadata or {})
                 next_meta["smart_pricing_reason"] = smart_dec.reason_zh
+                adj_sl = intent.stop_loss_price
+                if (
+                    not intent.reduce_only
+                    and adj_sl is not None
+                    and adj_sl > ZERO
+                    and smart_dec.price is not None
+                    and smart_dec.price > ZERO
+                    and intent.reference_price > ZERO
+                ):
+                    sl_dist_ratio = abs(intent.reference_price - adj_sl) / intent.reference_price
+                    sl_dist_ratio = max(Decimal("0.003"), min(Decimal("0.30"), sl_dist_ratio))
+                    adj_sl = (
+                        smart_dec.price * (ONE - sl_dist_ratio)
+                        if intent.side == OrderSide.BUY
+                        else smart_dec.price * (ONE + sl_dist_ratio)
+                    )
                 intent = replace(
                     intent,
                     order_type=smart_dec.order_type,
                     price=smart_dec.price,
                     reference_price=(smart_dec.price or intent.reference_price),
+                    stop_loss_price=adj_sl,
                     metadata=next_meta,
                 )
 
