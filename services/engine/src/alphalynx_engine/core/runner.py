@@ -868,6 +868,17 @@ class BotWorkerManager:
             return ONE
 
         tracked_symbols = set(runtime.bot.symbols_json or ([runtime.bot.symbol] if runtime.bot.symbol else []))
+        tracked_symbols.update(s for s in runtime.ctx.symbols if s)
+        tracked_symbols.update(s for s in runtime.pnl_tracker.positions if s)
+        if self._session_factory is not None:
+            with contextlib.suppress(Exception):
+                async with self._session_factory() as pre_sess:
+                    hist_syms = (
+                        await pre_sess.scalars(
+                            select(BotOrder.symbol).where(BotOrder.bot_id == runtime.bot.id).distinct()
+                        )
+                    ).all()
+                    tracked_symbols.update(s for s in hist_syms if s)
         tracked_keys = {symbol_match_key(s) for s in tracked_symbols}
         bot_prefix = "".join(ch for ch in bot_id if ch.isalnum())[:10]
         bot_prefix_map = {bot_prefix: bot_id}
@@ -906,7 +917,26 @@ class BotWorkerManager:
                 for lo in local_open:
                     if lo.exchange_order_id and lo.exchange_order_id not in ex_order_ids:
                         order_diffs += 1
-                        lo.status = "reconciled_closed"
+                        settled_status = "reconciled_closed"
+                        if hasattr(runtime.adapter, "fetch_order"):
+                            with contextlib.suppress(Exception):
+                                settled = await runtime.adapter.fetch_order(
+                                    lo.exchange_order_id,
+                                    lo.symbol,
+                                    client_order_id=lo.client_order_id,
+                                )
+                                st_s = str(getattr(settled, "status", "") or "").lower()
+                                filled_d = getattr(settled, "filled", ZERO) or ZERO
+                                avg_d = getattr(settled, "average_price", None)
+                                if st_s in {"closed", "filled"} and filled_d > ZERO:
+                                    settled_status = "filled"
+                                elif st_s in {"canceled", "cancelled", "rejected", "expired"}:
+                                    settled_status = "canceled"
+                                if filled_d > ZERO:
+                                    lo.filled = filled_d * _ct_mult(lo.symbol)
+                                if avg_d is not None and avg_d > ZERO:
+                                    lo.avg_price = avg_d
+                        lo.status = settled_status
 
                 for eo in ex_orders:
                     if symbol_match_key(eo.symbol) not in tracked_keys:
@@ -955,7 +985,14 @@ class BotWorkerManager:
                 for tr in ex_trades:
                     if symbol_match_key(tr.symbol) not in tracked_keys:
                         continue
-                    raw_cid = str((tr.raw or {}).get("clientOrderId") or (tr.raw or {}).get("clOrdId") or "")
+                    raw_dict = tr.raw or {}
+                    info_dict = raw_dict.get("info") if isinstance(raw_dict.get("info"), dict) else {}
+                    raw_cid = str(
+                        raw_dict.get("clientOrderId")
+                        or raw_dict.get("clOrdId")
+                        or info_dict.get("clOrdId")
+                        or ""
+                    )
                     attr = classify_order_source(raw_cid or None, bot_id_by_prefix=bot_prefix_map)
                     if attr.source_kind == "bot" and attr.bot_id != bot_id:
                         continue
@@ -1229,6 +1266,8 @@ class BotWorkerManager:
                             book = runtime.pnl_tracker.positions.setdefault(sym, _make_book(sym))
                             book.signed_qty = ex_qty
                             book.avg_entry_price = ex_entry_map.get(sym, book.avg_entry_price)
+                            if sym not in runtime.ctx.symbols:
+                                runtime.ctx.symbols.append(sym)
 
                 await runtime.pnl_tracker.persist_snapshot_and_bot_stats(session)
 

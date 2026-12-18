@@ -4,6 +4,7 @@
 期权链与 Greeks (`/api/v5/public/opt-summary`) 以及模拟盘请求头 (`x-simulated-trading: 1`) 的支持。
 """
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -35,6 +36,7 @@ from alphalynx_engine.exchanges.types import (
     OrderRequest,
     OrderTriggerType,
     PositionMode,
+    TradeFill,
     UnifiedMarginSnapshot,
     WalletBalanceItem,
 )
@@ -556,6 +558,46 @@ class OkxAdapter(CcxtAdapter):
                     )
                 )
         return regular
+
+    async def fetch_my_trades(
+        self,
+        symbol: str | None = None,
+        *,
+        since: datetime | None = None,
+        limit: int = 50,
+    ) -> list[TradeFill]:
+        """覆盖 CCXT 默认仅查 SPOT 的行为：无 symbol 时并查 SWAP + SPOT 真实成交明细。"""
+        if symbol is not None:
+            return await super().fetch_my_trades(symbol, since=since, limit=limit)
+        since_ms = int(since.timestamp() * 1000) if since is not None else None
+
+        async def _fetch_inst(inst_type: str) -> list[dict[str, Any]]:
+            return await self._execute(
+                "fetch_my_trades",
+                lambda: self._client.fetch_my_trades(None, since_ms, limit, {"instType": inst_type}),
+            )
+
+        batches = await asyncio.gather(
+            _fetch_inst("SWAP"),
+            _fetch_inst("SPOT"),
+            return_exceptions=True,
+        )
+        merged: list[TradeFill] = []
+        seen_ids: set[str] = set()
+        for batch in batches:
+            if not isinstance(batch, list):
+                continue
+            for item in batch:
+                if not isinstance(item, dict):
+                    continue
+                fill = self._parse_trade_fill(item)
+                dedup_k = fill.trade_id or f"{fill.order_id}:{fill.timestamp.isoformat()}:{fill.amount}"
+                if dedup_k in seen_ids:
+                    continue
+                seen_ids.add(dedup_k)
+                merged.append(fill)
+        merged.sort(key=lambda x: x.timestamp, reverse=True)
+        return merged[:limit] if len(merged) > limit else merged
 
     async def fetch_account_bills(
         self,

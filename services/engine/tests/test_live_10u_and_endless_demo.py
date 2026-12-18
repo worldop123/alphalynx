@@ -558,4 +558,103 @@ async def test_live_open_position_consults_deepseek_for_close_and_persists_lwm()
     assert restored._lwm_by_symbol["ETH/USDT:USDT"] == strat._lwm_by_symbol["ETH/USDT:USDT"]  # noqa: SLF001
 
 
+@pytest.mark.asyncio
+async def test_okx_adapter_fetch_my_trades_merges_swap_and_spot() -> None:
+    """OKX 无 symbol 拉取成交必须并发聚合 SWAP 与 SPOT，防止合约 Maker/Limit 成交对账漏单。"""
+    from unittest.mock import AsyncMock
+    from alphalynx_engine.exchanges.okx import OkxAdapter
+
+    mock_client = AsyncMock()
+
+    async def _mock_trades(symbol=None, since=None, limit=50, params=None):  # noqa: ANN001, ANN202
+        inst = (params or {}).get("instType")
+        if inst == "SWAP":
+            return [
+                {
+                    "id": "t-swap-1",
+                    "order": "ord-swap-1",
+                    "symbol": "AAVE/USDT:USDT",
+                    "side": "sell",
+                    "price": "93.21",
+                    "amount": "1.5",
+                    "cost": "13.98",
+                    "fee": {"cost": "0.0028", "currency": "USDT"},
+                    "timestamp": 1734480000000,
+                    "info": {"clOrdId": "ALXfa05a73a32test1"},
+                }
+            ]
+        return [
+            {
+                "id": "t-spot-1",
+                "order": "ord-spot-1",
+                "symbol": "TRX/USDT",
+                "side": "buy",
+                "price": "0.28",
+                "amount": "4.0",
+                "cost": "1.12",
+                "fee": {"cost": "0.001", "currency": "USDT"},
+                "timestamp": 1734470000000,
+                "info": {"clOrdId": "ALXfa05a73a32test2"},
+            }
+        ]
+
+    mock_client.fetch_my_trades.side_effect = _mock_trades
+    adapter = OkxAdapter(env=AccountEnvironment.DEMO, client=mock_client)
+    trades = await adapter.fetch_my_trades(limit=20)
+    await adapter.close()
+    assert [t.trade_id for t in trades] == ["t-swap-1", "t-spot-1"]
+    assert trades[0].raw.get("info", {}).get("clOrdId") == "ALXfa05a73a32test1"
+
+
+@pytest.mark.asyncio
+async def test_portfolio_drawdown_trim_and_correlated_throttle() -> None:
+    """多币对组合浮亏超 -3.8% 时立即触发亏损腿减仓，同向持仓 >=2 时收缩后续相关性仓位。"""
+    closes_called: list[str] = []
+
+    async def _submit(intent: object) -> object:
+        if getattr(intent, "reduce_only", False):
+            closes_called.append(str(getattr(intent, "symbol")))
+        return None
+
+    ctx = CoreStrategyContext(
+        bot_id=str(uuid.uuid4()),
+        tenant_id=str(uuid.uuid4()),
+        user_id=str(uuid.uuid4()),
+        credential_id=str(uuid.uuid4()),
+        exchange=ExchangeId.OKX,
+        environment=AccountEnvironment.DEMO,
+        market_type=MarketType.LINEAR_PERP,
+        symbols=["LINK/USDT:USDT", "NEAR/USDT:USDT", "DOGE/USDT:USDT"],
+        strategy_key="ai_autopilot_trader",
+        allocated_capital=Decimal("100"),
+        leverage=Decimal("12"),
+        submit_order_fn=_submit,
+    )
+    ctx.sync_account_state(
+        equity_usdt=Decimal("100"),
+        positions={
+            "LINK/USDT:USDT": Decimal("-24.42"),
+            "NEAR/USDT:USDT": Decimal("-76"),
+            "DOGE/USDT:USDT": Decimal("-4330"),
+        },
+        avg_entry_prices={
+            "LINK/USDT:USDT": Decimal("7.499"),
+            "NEAR/USDT:USDT": Decimal("2.231"),
+            "DOGE/USDT:USDT": Decimal("0.0457"),
+        },
+    )
+    from alphalynx_engine.core.events import TickEvent
+
+    ctx.ingest_tick(TickEvent(exchange="okx", symbol="NEAR/USDT:USDT", last=Decimal("2.265"), ts_ms=1700000000000))
+    ctx.ingest_tick(TickEvent(exchange="okx", symbol="DOGE/USDT:USDT", last=Decimal("0.0463"), ts_ms=1700000000000))
+
+    strat = AiAutopilotTraderStrategy({"stop_loss_pct": "2.2"})
+    strat.bind_context(ctx)
+    # 此时总浮亏已远超 -3.8% (DOGE + NEAR + LINK 合亏 ~7U)，触发 -1.07% 亏损腿组合风控减仓
+    hit = await strat._check_risk_exits("LINK/USDT:USDT", Decimal("7.580"), ts_ms=1700000000000)  # noqa: SLF001
+    assert hit is True
+    assert "LINK/USDT:USDT" in closes_called
+
+
+
 

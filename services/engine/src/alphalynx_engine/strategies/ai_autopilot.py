@@ -275,29 +275,46 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
             elif vol_est <= 0.008:
                 dyn_trail = min(Decimal("0.06"), trail_ratio * Decimal("1.15"))
 
+        # 组合浮亏保护：同策略多币对同时逆风浮亏时，优先减掉亏损腿防连环触发日亏损熔断
+        portfolio_upl = ZERO
+        for psym, pqty in self.ctx.get_all_positions().items():
+            if pqty == ZERO:
+                continue
+            pentry = self.ctx.get_avg_entry_price(psym)
+            ptick = self.ctx.get_tick(psym)
+            ppx = ptick.last if (ptick is not None and ptick.last > ZERO) else pentry
+            if psym == symbol:
+                ppx = price
+            if pentry > ZERO and ppx > ZERO:
+                portfolio_upl += (ppx - pentry) * pqty
+        portfolio_dd_hit = (
+            self.ctx.equity_usdt > ZERO
+            and (portfolio_upl / self.ctx.equity_usdt) <= Decimal("-0.038")
+        )
+
         if pos > ZERO:
             hwm = max(self._hwm_by_symbol.get(symbol, entry), price)
             self._hwm_by_symbol[symbol] = hwm
             ret = (price - entry) / entry
             gain_hwm = (hwm - entry) / entry
-            # 实盘保本护利盾：浮盈 >= +0.55%（已覆盖双边手续费）后，一旦回吐至 +0.22% 立即保本锁盈平仓
+            # 保本护利盾：实盘 +0.55% / 模拟盘 +0.65%（覆盖双边费率）后回吐立即锁盈平仓
             breakeven_shield = (
-                is_live_env
-                and gain_hwm >= Decimal("0.0055")
-                and ret <= Decimal("0.0022")
+                (is_live_env and gain_hwm >= Decimal("0.0055") and ret <= Decimal("0.0022"))
+                or (not is_live_env and gain_hwm >= Decimal("0.0065") and ret <= Decimal("0.0020"))
             )
-            # 盈利 >= 1.2% 后若利润回撤超过峰值的 40% 或触发移动止盈，立即落袋收割
+            # 盈利 >= 1.2% 后若利润回撤超过峰值的 35%~40% 或触发移动止盈，立即落袋收割
             peak_giveback = (
                 self.params.dynamic_harvest_enabled
                 and gain_hwm >= Decimal("0.012")
                 and ret <= gain_hwm * (Decimal("0.65") if is_live_env else Decimal("0.60"))
             )
             trail_hit = (gain_hwm >= Decimal("0.015") and price <= hwm * (ONE - dyn_trail)) or peak_giveback
-            if ret <= -sl_ratio or ret >= tp_ratio or trail_hit or breakeven_shield:
+            port_trim = portfolio_dd_hit and ret <= Decimal("-0.008")
+            if ret <= -sl_ratio or ret >= tp_ratio or trail_hit or breakeven_shield or port_trim:
                 reason_tag = (
-                    "实盘保本护利锁盈"
+                    "保本护利锁盈"
                     if breakeven_shield
-                    else ("智能落袋收割" if ret > ZERO else "硬止损风控")
+                    else ("组合浮亏风控减仓" if port_trim else ("智能落袋收割" if ret > ZERO else "硬止损风控"))
                 )
                 self._reflection["last_thought_zh"] = (
                     f"{symbol} 多单触发{reason_tag}（净收益率 {float(ret)*100:+.2f}%，峰值 {float(gain_hwm)*100:+.2f}%）"
@@ -315,9 +332,8 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
             ret = (entry - price) / entry
             gain_lwm = (entry - lwm) / entry
             breakeven_shield = (
-                is_live_env
-                and gain_lwm >= Decimal("0.0055")
-                and ret <= Decimal("0.0022")
+                (is_live_env and gain_lwm >= Decimal("0.0055") and ret <= Decimal("0.0022"))
+                or (not is_live_env and gain_lwm >= Decimal("0.0065") and ret <= Decimal("0.0020"))
             )
             peak_giveback = (
                 self.params.dynamic_harvest_enabled
@@ -325,11 +341,12 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
                 and ret <= gain_lwm * (Decimal("0.65") if is_live_env else Decimal("0.60"))
             )
             trail_hit = (gain_lwm >= Decimal("0.015") and price >= lwm * (ONE + dyn_trail)) or peak_giveback
-            if ret <= -sl_ratio or ret >= tp_ratio or trail_hit or breakeven_shield:
+            port_trim = portfolio_dd_hit and ret <= Decimal("-0.008")
+            if ret <= -sl_ratio or ret >= tp_ratio or trail_hit or breakeven_shield or port_trim:
                 reason_tag = (
-                    "实盘保本护利锁盈"
+                    "保本护利锁盈"
                     if breakeven_shield
-                    else ("智能落袋收割" if ret > ZERO else "硬止损风控")
+                    else ("组合浮亏风控减仓" if port_trim else ("智能落袋收割" if ret > ZERO else "硬止损风控"))
                 )
                 self._reflection["last_thought_zh"] = (
                     f"{symbol} 空单触发{reason_tag}（净收益率 {float(ret)*100:+.2f}%，峰值 {float(gain_lwm)*100:+.2f}%）"
@@ -616,6 +633,22 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
                         self._hold_bars_by_symbol[event.symbol] = 0
                         self._cooldown_until_bar[event.symbol] = bar_idx + self.params.cooldown_bars
                         return
+                    # 短线结构反转止损：连抬两段/连破两段且浮亏已超 -0.9% 时果断认错，防止多币同方向共振扛单
+                    struct_against = len(closes) >= 5 and (
+                        (cur_pos > ZERO and closes[-1] < closes[-3] < closes[-5])
+                        or (cur_pos < ZERO and closes[-1] > closes[-3] > closes[-5])
+                    )
+                    if (
+                        held >= 2
+                        and ((cur_roi <= Decimal("-0.009") and struct_against) or (held >= 3 and cur_roi <= Decimal("-0.0115") and closes[-1] != closes[-2] and ((cur_pos < ZERO and closes[-1] > closes[-2]) or (cur_pos > ZERO and closes[-1] < closes[-2]))))
+                    ):
+                        self._reflection["last_thought_zh"] = (
+                            f"{event.symbol} 逆势结构转弱(浮亏 {float(cur_roi)*100:+.2f}%，已持 {held} 根K线)，果断剪除亏损单"
+                        )
+                        await self.ctx.close_position(event.symbol, urgent=True, reason="逆势结构转弱止损")
+                        self._hold_bars_by_symbol[event.symbol] = 0
+                        self._cooldown_until_bar[event.symbol] = bar_idx + self.params.cooldown_bars
+                        return
             # 3. 实盘持仓同步咨询 DeepSeek 是否应该收割落袋（CLOSE）
             local_live_ready_pos = bool(self.ctx.get_auxiliary_data("local_moe_live_ready", False))
             if (
@@ -774,6 +807,9 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
             else self.params.max_concurrent_positions
         )
         if len(occupied_slots) >= max_pos_limit and event.symbol not in open_positions:
+            self._reflection["last_thought_zh"] = (
+                f"{event.symbol} 已达最大并发持仓上限({len(occupied_slots)}/{max_pos_limit})，控制总敞口暂不新增。"
+            )
             return
 
         if self.ctx.market_type == MarketType.SPOT:
@@ -855,6 +891,21 @@ class AiAutopilotTraderStrategy(BaseStrategy[AiAutopilotParams]):
                 and passes_causal_trend_filter(closes, is_long=False)
             )
         )
+        # 同向相关性节流：同方向已有 >= 2 个持仓时减半第 3+ 仓且提高信号门槛，防止山寨共振反抽引发组合大幅回撤
+        same_dir_cnt = sum(
+            1
+            for q in open_positions.values()
+            if (want_long and q > ZERO) or (want_short and q < ZERO)
+        )
+        if (want_long or want_short) and same_dir_cnt >= 2:
+            if ds_action_override is None and abs(pred.signal_score) < (min_sig * 1.25):
+                self._reflection["last_thought_zh"] = (
+                    f"{event.symbol} 已有 {same_dir_cnt} 个同向持仓，当前信号({pred.signal_score:+.1f})不足以加开关联仓位。"
+                )
+                return
+            qty = _step_down(qty * Decimal("0.5"), self.params.qty_step)
+            if qty <= ZERO:
+                return
 
         entry_order_type = (
             OrderType.POST_ONLY

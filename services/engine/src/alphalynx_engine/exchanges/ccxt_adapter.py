@@ -824,6 +824,24 @@ class CcxtAdapter(ExchangeAdapter):
         )
         return [self._parse_order(item) for item in raw_list]
 
+    def _parse_trade_fill(self, item: dict[str, Any]) -> TradeFill:
+        fee_obj = item.get("fee") or {}
+        side = OrderSide.SELL if str(item.get("side")).lower() == "sell" else OrderSide.BUY
+        return TradeFill(
+            trade_id=str(item.get("id") or ""),
+            order_id=str(item.get("order") or ""),
+            symbol=str(item.get("symbol") or ""),
+            side=side,
+            price=_to_dec_req(item.get("price")),
+            amount=_to_dec_req(item.get("amount")),
+            cost=_to_dec_req(item.get("cost")),
+            fee=_to_dec_req(fee_obj.get("cost")),
+            fee_currency=fee_obj.get("currency"),
+            taker_or_maker=item.get("takerOrMaker"),
+            timestamp=_to_dt(item.get("timestamp")),
+            raw=dict(item),
+        )
+
     async def fetch_my_trades(
         self,
         symbol: str | None = None,
@@ -836,27 +854,7 @@ class CcxtAdapter(ExchangeAdapter):
             "fetch_my_trades",
             lambda: self._client.fetch_my_trades(symbol, since_ms, limit),
         )
-        fills: list[TradeFill] = []
-        for item in raw_list:
-            fee_obj = item.get("fee") or {}
-            side = OrderSide.SELL if str(item.get("side")).lower() == "sell" else OrderSide.BUY
-            fills.append(
-                TradeFill(
-                    trade_id=str(item.get("id") or ""),
-                    order_id=str(item.get("order") or ""),
-                    symbol=str(item.get("symbol") or ""),
-                    side=side,
-                    price=_to_dec_req(item.get("price")),
-                    amount=_to_dec_req(item.get("amount")),
-                    cost=_to_dec_req(item.get("cost")),
-                    fee=_to_dec_req(fee_obj.get("cost")),
-                    fee_currency=fee_obj.get("currency"),
-                    taker_or_maker=item.get("takerOrMaker"),
-                    timestamp=_to_dt(item.get("timestamp")),
-                    raw=dict(item),
-                )
-            )
-        return fills
+        return [self._parse_trade_fill(item) for item in raw_list]
 
     # ------------------------------------------------------------------
     # 行情数据
